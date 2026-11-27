@@ -8,6 +8,7 @@ use mybox_immich_sync::pipeline::{
     run_repair_nextcloud_anomalies_with_limit, spawn_auto_sync_scheduler, SyncPipeline,
 };
 use mybox_immich_sync::state::AppState;
+use mybox_immich_sync::trash_audit::run_audit_immich_trash_with_limit;
 use mybox_immich_sync::web::{build_router, verify_all_configured};
 use std::net::SocketAddr;
 
@@ -69,6 +70,8 @@ enum Commands {
         album: String,
         #[arg(long, default_value_t = false)]
         merge_duplicates: bool,
+        #[arg(long, default_value_t = false)]
+        audit_trash: bool,
         #[arg(long, default_value_t = false)]
         dry_run: bool,
         #[arg(long)]
@@ -160,10 +163,18 @@ async fn main() -> Result<()> {
         Commands::Repair {
             album,
             merge_duplicates,
+            audit_trash,
             dry_run,
             limit,
         } => {
-            if merge_duplicates {
+            if audit_trash {
+                let count =
+                    run_audit_immich_trash_with_limit(state, cfg, dry_run, limit).await?;
+                println!(
+                    "Immich trash reverse-audit (dry_run={}) completed: count={}",
+                    dry_run, count
+                );
+            } else if merge_duplicates {
                 let merged =
                     run_merge_immich_duplicates_with_limit(state, cfg, dry_run, limit).await?;
                 println!(

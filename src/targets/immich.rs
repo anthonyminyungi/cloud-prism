@@ -28,6 +28,7 @@ const ENDPOINT_ALBUMS: &str = "/api/albums";
 const ENDPOINT_DUPLICATES: &str = "/api/duplicates";
 const ENDPOINT_TAGS: &str = "/api/tags";
 const ENDPOINT_SEARCH_METADATA: &str = "/api/search/metadata";
+const ENDPOINT_SEARCH_SMART: &str = "/api/search/smart";
 const ENDPOINT_TRASH_RESTORE_ASSETS: &str = "/api/trash/restore/assets";
 const ENDPOINT_TIMELINE_BUCKETS: &str = "/api/timeline/buckets";
 const ENDPOINT_TIMELINE_BUCKET: &str = "/api/timeline/bucket";
@@ -190,6 +191,8 @@ pub struct ImmichDuplicateAssetDto {
     pub visibility: Option<String>,
     #[serde(default)]
     pub is_visible: Option<bool>,
+    #[serde(default)]
+    pub duplicate_id: Option<String>,
     #[serde(default)]
     pub checksum: Option<String>,
     #[serde(default)]
@@ -938,6 +941,16 @@ pub fn asset_capture_epoch_secs(asset: &ImmichDuplicateAssetDto) -> Option<i64> 
     asset_primary_capture_dt(asset).map(|(_, dt)| dt.timestamp())
 }
 
+pub fn asset_capture_iso(asset: &ImmichDuplicateAssetDto) -> Option<String> {
+    asset_primary_capture_dt(asset).map(|(iso, _)| iso)
+}
+
+#[derive(Debug, Clone)]
+pub enum SmartSearchOutcome {
+    Hits(Vec<ImmichDuplicateAssetDto>),
+    UnsupportedOrEmpty,
+}
+
 pub fn find_healthy_duplicate<'a>(
     broken: &ImmichDuplicateAssetDto,
     healthy_by_stem: &'a HashMap<String, Vec<HealthyAssetRef>>,
@@ -979,10 +992,19 @@ pub struct ImmichTarget {
 
 impl ImmichTarget {
     pub fn new(base_url: String, api_key: String, limiter: RateLimiter) -> Self {
+        Self::new_with_client(base_url, api_key, build_target_http_client(true), limiter)
+    }
+
+    pub fn new_with_client(
+        base_url: String,
+        api_key: String,
+        client: reqwest::Client,
+        limiter: RateLimiter,
+    ) -> Self {
         Self {
             base_url: normalize_base_url(&base_url),
             api_key,
-            client: build_target_http_client(true),
+            client,
             limiter,
         }
     }
@@ -1620,6 +1642,172 @@ impl ImmichTarget {
         Ok((items, next_page))
     }
 
+    pub async fn search_trashed_assets_page(
+        &self,
+        page: u32,
+        size: u32,
+        visibility: Option<&str>,
+    ) -> Result<(Vec<ImmichDuplicateAssetDto>, Option<u32>)> {
+        let url = self.endpoint(ENDPOINT_SEARCH_METADATA);
+        let mut payload = json!({
+            "withDeleted": true,
+            "trashedAfter": "1970-01-01T00:00:00.000Z",
+            "withExif": true,
+            "size": size,
+            "page": page
+        });
+        if let Some(vis) = visibility {
+            payload["visibility"] = json!(vis);
+        }
+        let resp = self
+            .limiter
+            .send_with_retry(|| {
+                self.client
+                    .post(&url)
+                    .header(HEADER_API_KEY, &self.api_key)
+                    .json(&payload)
+            })
+            .await?;
+
+        let status = resp.status();
+        if visibility.is_some()
+            && (status == reqwest::StatusCode::BAD_REQUEST
+                || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY)
+        {
+            return Ok((Vec::new(), None));
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "Immich 휴지통 자산 검색 실패 (HTTP {}): {}",
+                status,
+                text
+            ));
+        }
+
+        let dto: ImmichFullSearchMetadataResponse = resp.json().await?;
+        let items = dto.assets.items;
+        let next_page = dto
+            .assets
+            .next_page
+            .and_then(|v| match v {
+                serde_json::Value::String(s) => s.parse::<u32>().ok(),
+                serde_json::Value::Number(n) => n.as_u64().map(|x| x as u32),
+                _ => None,
+            })
+            .filter(|&np| np > page && !items.is_empty());
+
+        Ok((items, next_page))
+    }
+
+    pub async fn search_active_images_page(
+        &self,
+        page: u32,
+        size: u32,
+        visibility: Option<&str>,
+    ) -> Result<(Vec<ImmichDuplicateAssetDto>, Option<u32>)> {
+        let url = self.endpoint(ENDPOINT_SEARCH_METADATA);
+        let mut payload = json!({
+            "isTrashed": false,
+            "type": "IMAGE",
+            "withExif": true,
+            "size": size,
+            "page": page
+        });
+        if let Some(vis) = visibility {
+            payload["visibility"] = json!(vis);
+        }
+        let resp = self
+            .limiter
+            .send_with_retry(|| {
+                self.client
+                    .post(&url)
+                    .header(HEADER_API_KEY, &self.api_key)
+                    .json(&payload)
+            })
+            .await?;
+
+        let status = resp.status();
+        if visibility.is_some()
+            && (status == reqwest::StatusCode::BAD_REQUEST
+                || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY)
+        {
+            return Ok((Vec::new(), None));
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "Immich 활성 사진 검색 실패 (HTTP {}): {}",
+                status,
+                text
+            ));
+        }
+
+        let dto: ImmichFullSearchMetadataResponse = resp.json().await?;
+        let items = dto.assets.items;
+        let next_page = dto
+            .assets
+            .next_page
+            .and_then(|v| match v {
+                serde_json::Value::String(s) => s.parse::<u32>().ok(),
+                serde_json::Value::Number(n) => n.as_u64().map(|x| x as u32),
+                _ => None,
+            })
+            .filter(|&np| np > page && !items.is_empty());
+
+        Ok((items, next_page))
+    }
+
+    pub async fn search_smart_by_asset_id(
+        &self,
+        query_asset_id: &str,
+        size: u32,
+    ) -> Result<SmartSearchOutcome> {
+        let url = self.endpoint(ENDPOINT_SEARCH_SMART);
+        let payload = json!({
+            "queryAssetId": query_asset_id,
+            "type": "IMAGE",
+            "isTrashed": false,
+            "withExif": true,
+            "size": size
+        });
+        let resp = self
+            .limiter
+            .send_with_retry(|| {
+                self.client
+                    .post(&url)
+                    .header(HEADER_API_KEY, &self.api_key)
+                    .json(&payload)
+            })
+            .await?;
+
+        let status = resp.status();
+        if matches!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST
+                | reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        ) {
+            return Ok(SmartSearchOutcome::UnsupportedOrEmpty);
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "Immich Smart Search 실패 ({} / HTTP {}): {}",
+                query_asset_id,
+                status,
+                text
+            ));
+        }
+
+        let dto: ImmichFullSearchMetadataResponse = resp.json().await?;
+        if dto.assets.items.is_empty() {
+            Ok(SmartSearchOutcome::UnsupportedOrEmpty)
+        } else {
+            Ok(SmartSearchOutcome::Hits(dto.assets.items))
+        }
+    }
+
     pub async fn get_asset_detail(
         &self,
         asset_id: &str,
@@ -1704,6 +1892,54 @@ impl ImmichTarget {
             Ok(_) => ThumbnailHealth::Healthy,
             Err(e) => ThumbnailHealth::TransientError(crate::limiter::format_error_chain(&e)),
         }
+    }
+
+    pub async fn fetch_thumbnail_bytes(&self, asset_id: &str) -> Result<Option<(Vec<u8>, String)>> {
+        let url = format!(
+            "{}/{}/thumbnail?size=thumbnail",
+            self.endpoint(ENDPOINT_ASSETS),
+            asset_id
+        );
+        let resp = self
+            .limiter
+            .send_with_retry(|| self.client.get(&url).header(HEADER_API_KEY, &self.api_key))
+            .await?;
+
+        let status = resp.status();
+        if matches!(
+            status,
+            reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::BAD_REQUEST
+                | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        ) {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(anyhow!(
+                "Immich 썸네일 조회 실패 ({} / HTTP {})",
+                asset_id,
+                status
+            ));
+        }
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let lower_ct = content_type.to_ascii_lowercase();
+        if lower_ct.starts_with("text/html") || lower_ct.starts_with("application/json") {
+            return Ok(None);
+        }
+
+        let bytes = resp.bytes().await?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((bytes.to_vec(), content_type)))
     }
 
     pub async fn delete_assets(&self, asset_ids: &[String]) -> Result<()> {

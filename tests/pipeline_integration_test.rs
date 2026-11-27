@@ -2811,3 +2811,505 @@ async fn test_restore_immich_trashed_movs_restores_only_trashed_mov_videos() {
         .unwrap();
     assert_eq!(exec_count, 2);
 }
+
+#[tokio::test]
+async fn test_audit_immich_trash_archive_matching_reverify_guard_and_video_exclusion() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use mybox_immich_sync::trash_audit::{
+        run_audit_immich_trash_with_limit, TrashAuditResolution, TrashAuditVerdict,
+    };
+    use std::io::Cursor;
+    use wiremock::matchers::{body_json, body_partial_json, query_param};
+
+    fn make_scene(seed: u8, w: u32, h: u32) -> RgbImage {
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w.max(1) as f32;
+                let fy = y as f32 / h.max(1) as f32;
+                let (r, g, b) = if seed == 1 {
+                    if fy < 0.4 {
+                        ((30.0 + fx * 70.0) as u8, (120.0 + fy * 120.0) as u8, 225)
+                    } else if fx < 0.5 {
+                        (200, (50.0 + fy * 60.0) as u8, 45)
+                    } else {
+                        (45, (150.0 + fx * 60.0) as u8, 55)
+                    }
+                } else if seed == 2 {
+                    if fx < 0.45 {
+                        (230, (170.0 + fy * 50.0) as u8, 40)
+                    } else {
+                        (50, 70, (180.0 + fy * 50.0) as u8)
+                    }
+                } else {
+                    let stripe = if ((x / 10) + (y / 10)) % 2 == 0 { 220 } else { 30 };
+                    (stripe, 40, (255 - stripe))
+                };
+                img.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        img
+    }
+
+    fn encode(img: &RgbImage, fmt: ImageFormat) -> Vec<u8> {
+        let mut cur = Cursor::new(Vec::new());
+        img.write_to(&mut cur, fmt).unwrap();
+        cur.into_inner()
+    }
+
+    let scene1 = make_scene(1, 160, 120);
+    let scene1_png = encode(&scene1, ImageFormat::Png);
+    let scene1_jpg = encode(&scene1, ImageFormat::Jpeg);
+    let scene1_crop = encode(
+        &image::imageops::crop_imm(&scene1, 0, 0, 100, 120).to_image(),
+        ImageFormat::Png,
+    );
+    let scene2_png = encode(&make_scene(2, 160, 120), ImageFormat::Png);
+    let scene3_png = encode(&make_scene(3, 160, 120), ImageFormat::Png);
+
+    let mock_server = MockServer::start().await;
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("trash_audit.db");
+    let tmp_download_dir = temp_dir.path().join("tmp");
+
+    // 1. Trashed assets search (timeline pass returns 4 images + 1 video; archive pass returns 400 -> safely skipped)
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "withDeleted": true,
+            "visibility": "archive"
+        })))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "withDeleted": true })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "trashed-dup-arch",
+                        "originalFileName": "IMG_1001+1.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-arch-group",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2000000, "dateTimeOriginal": "2025-05-01T10:00:00Z" }
+                    },
+                    {
+                        "id": "trashed-dup-reverify-fail",
+                        "originalFileName": "IMG_2002+1.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "exifInfo": { "exifImageWidth": 3000, "exifImageHeight": 2000, "fileSizeInByte": 1500000, "dateTimeOriginal": "2025-05-02T10:00:00Z" }
+                    },
+                    {
+                        "id": "trashed-restored-externally",
+                        "originalFileName": "IMG_1001+2.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-arch-group",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1900000, "dateTimeOriginal": "2025-05-01T10:00:00Z" }
+                    },
+                    {
+                        "id": "trashed-crop-review",
+                        "originalFileName": "IMG_3003_crop.png",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-crop-group",
+                        "exifInfo": { "exifImageWidth": 1000, "exifImageHeight": 1200, "fileSizeInByte": 800000, "dateTimeOriginal": "2025-05-03T10:00:00Z" }
+                    },
+                    {
+                        "id": "trashed-solo-nomatch",
+                        "originalFileName": "SOLO_9999.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "exifInfo": { "exifImageWidth": 1600, "exifImageHeight": 1200, "fileSizeInByte": 500000, "dateTimeOriginal": "2025-05-04T10:00:00Z" }
+                    },
+                    {
+                        "id": "trashed-video-skip",
+                        "originalFileName": "CLIP_0001.MOV",
+                        "isTrashed": true,
+                        "type": "VIDEO"
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // 2. Active images search: archive pass has `active-arch-winner`; timeline pass has `active-gone-winner` and `active-full-crop`
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "isTrashed": false,
+            "type": "IMAGE",
+            "visibility": "archive"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "active-arch-winner",
+                        "originalFileName": "IMG_1001.heic",
+                        "isTrashed": false,
+                        "isArchived": true,
+                        "visibility": "archive",
+                        "type": "IMAGE",
+                        "duplicateId": "dup-arch-group",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2100000, "dateTimeOriginal": "2025-05-01T10:00:00Z" }
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "isTrashed": false,
+            "type": "IMAGE"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "active-gone-winner",
+                        "originalFileName": "IMG_2002.heic",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "exifInfo": { "exifImageWidth": 3000, "exifImageHeight": 2000, "fileSizeInByte": 1600000, "dateTimeOriginal": "2025-05-02T10:00:00Z" }
+                    },
+                    {
+                        "id": "active-full-crop",
+                        "originalFileName": "IMG_3003.png",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-crop-group",
+                        "exifInfo": { "exifImageWidth": 1600, "exifImageHeight": 1200, "fileSizeInByte": 1200000, "dateTimeOriginal": "2025-05-03T10:00:00Z" }
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // 3. Smart Search: hits for `trashed-dup-reverify-fail`, 404/empty for others (fallback)
+    Mock::given(method("POST"))
+        .and(path("/api/search/smart"))
+        .and(body_partial_json(json!({ "queryAssetId": "trashed-dup-reverify-fail" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "active-gone-winner",
+                        "originalFileName": "IMG_2002.heic",
+                        "isTrashed": false,
+                        "type": "IMAGE"
+                    }
+                ]
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/smart"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&mock_server)
+        .await;
+
+    // 4. Thumbnails
+    let thumbs: &[(&str, &[u8], &str)] = &[
+        ("trashed-dup-arch", &scene1_jpg, "image/jpeg"),
+        ("trashed-restored-externally", &scene1_jpg, "image/jpeg"),
+        ("active-arch-winner", &scene1_png, "image/png"),
+        ("trashed-dup-reverify-fail", &scene2_png, "image/png"),
+        ("active-gone-winner", &scene2_png, "image/png"),
+        ("trashed-crop-review", &scene1_crop, "image/png"),
+        ("active-full-crop", &scene1_png, "image/png"),
+        ("trashed-solo-nomatch", &scene3_png, "image/png"),
+    ];
+    for (id, bytes, ct) in thumbs {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", id)))
+            .and(query_param("size", "thumbnail"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(bytes.to_vec(), ct))
+            .mount(&mock_server)
+            .await;
+    }
+
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        tmp_dir: tmp_download_dir.to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "test_key".to_string(),
+        rate_limit_rps: 200.0,
+        ..AppConfig::default()
+    };
+
+    let db = CheckpointDB::connect(&cfg.db_path).await.unwrap();
+    let state = AppState::new(db, cfg.clone());
+
+    // Step 1: Dry-run scan
+    let safe_found = run_audit_immich_trash_with_limit(state.clone(), cfg.clone(), true, None)
+        .await
+        .unwrap();
+    assert_eq!(safe_found, 3);
+
+    // Report JSON persisted on disk & loaded into AppState
+    assert!(cfg.trash_audit_report_path().exists());
+    let report = state.trash_audit_report.read().await.clone().unwrap();
+    assert_eq!(report.summary.total_trashed_images, 5);
+    assert_eq!(report.summary.skipped_videos, 1);
+    assert_eq!(report.summary.safe_duplicate, 3);
+    assert_eq!(report.summary.needs_review, 1);
+    assert_eq!(report.summary.no_match, 1);
+    assert_eq!(report.summary.pending_safe_duplicate, 3);
+    assert_eq!(report.summary.smart_search_hits, 1);
+    assert_eq!(report.summary.smart_search_fallback, 4);
+
+    // Reloading AppState from disk restores persisted report automatically
+    let db_reloaded = CheckpointDB::connect(&cfg.db_path).await.unwrap();
+    let state_reloaded = AppState::new(db_reloaded, cfg.clone());
+    assert!(state_reloaded.trash_audit_report.read().await.is_some());
+
+    // Verify dry-run sent ZERO DELETE /api/assets requests
+    let recorded_dry = mock_server.received_requests().await.unwrap();
+    assert!(recorded_dry
+        .iter()
+        .all(|r| !(r.method == wiremock::http::Method::DELETE && r.url.path() == "/api/assets")));
+
+    // Step 2: Execute permanent delete
+    // - `trashed-dup-arch` is still trashed AND `active-arch-winner` is still alive -> DELETE
+    // - `trashed-restored-externally` was externally restored in Immich UI (`isTrashed: false`) -> MUST NOT DELETE
+    // - `trashed-dup-reverify-fail` is still trashed, but `active-gone-winner` was suddenly moved to Trash -> HOLD BACK
+    Mock::given(method("GET"))
+        .and(path("/api/assets/trashed-dup-arch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "trashed-dup-arch",
+            "isTrashed": true
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/assets/trashed-restored-externally"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "trashed-restored-externally",
+            "isTrashed": false
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/assets/trashed-dup-reverify-fail"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "trashed-dup-reverify-fail",
+            "isTrashed": true
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/assets/active-arch-winner"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "active-arch-winner",
+            "isTrashed": false
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/assets/active-gone-winner"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "active-gone-winner",
+            "isTrashed": true
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/api/assets"))
+        .and(body_json(json!({
+            "ids": ["trashed-dup-arch"],
+            "force": true
+        })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let deleted_now = run_audit_immich_trash_with_limit(state.clone(), cfg.clone(), false, None)
+        .await
+        .unwrap();
+    assert_eq!(deleted_now, 1);
+
+    let after_report = state.trash_audit_report.read().await.clone().unwrap();
+    assert_eq!(after_report.summary.deleted_count, 1);
+    assert_eq!(after_report.summary.restored_count, 1);
+    assert_eq!(after_report.summary.pending_safe_duplicate, 0);
+
+    let e_arch = after_report
+        .entries
+        .iter()
+        .find(|e| e.trashed.id == "trashed-dup-arch")
+        .unwrap();
+    assert_eq!(e_arch.resolution, TrashAuditResolution::Deleted);
+
+    let e_restored = after_report
+        .entries
+        .iter()
+        .find(|e| e.trashed.id == "trashed-restored-externally")
+        .unwrap();
+    assert_eq!(e_restored.resolution, TrashAuditResolution::Restored);
+
+    let e_gone = after_report
+        .entries
+        .iter()
+        .find(|e| e.trashed.id == "trashed-dup-reverify-fail")
+        .unwrap();
+    assert_eq!(e_gone.verdict, TrashAuditVerdict::NeedsReview);
+    assert_eq!(e_gone.resolution, TrashAuditResolution::Pending);
+}
+
+#[tokio::test]
+async fn test_audit_immich_trash_stop_during_reverify_skips_destructive_delete() {
+    use mybox_immich_sync::trash_audit::{
+        run_audit_immich_trash_with_limit, TrashAuditAssetSummary, TrashAuditEntry,
+        TrashAuditReport, TrashAuditResolution, TrashAuditSummary, TrashAuditVerdict,
+    };
+
+    let mock_server = MockServer::start().await;
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("trash_stop.db");
+    let tmp_download_dir = temp_dir.path().join("tmp");
+
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        tmp_dir: tmp_download_dir.to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "test_key".to_string(),
+        rate_limit_rps: 200.0,
+        ..AppConfig::default()
+    };
+
+    let db = CheckpointDB::connect(&cfg.db_path).await.unwrap();
+    let state = AppState::new(db, cfg.clone());
+
+    let mut seeded = TrashAuditReport {
+        generated_at: "2026-11-27T12:00:00Z".to_string(),
+        immich_url: cfg.immich_url.clone(),
+        summary: TrashAuditSummary::default(),
+        entries: vec![
+            TrashAuditEntry {
+                trashed: TrashAuditAssetSummary {
+                    id: "t-stop-1".to_string(),
+                    original_file_name: "IMG_1.jpg".to_string(),
+                    width: Some(1000),
+                    height: Some(1000),
+                    file_size: Some(100_000),
+                    capture_time: None,
+                    duplicate_id: None,
+                },
+                matched: Some(TrashAuditAssetSummary {
+                    id: "m-stop-1".to_string(),
+                    original_file_name: "IMG_1.heic".to_string(),
+                    width: Some(1000),
+                    height: Some(1000),
+                    file_size: Some(120_000),
+                    capture_time: None,
+                    duplicate_id: None,
+                }),
+                verdict: TrashAuditVerdict::SafeDuplicate,
+                resolution: TrashAuditResolution::Pending,
+                match_source: Some("duplicate_id".to_string()),
+                dhash_distance: Some(0),
+                similarity_score: Some(0.99),
+                chroma_mae: Some(0.0),
+                aspect_ratio_diff: Some(0.0),
+                reason: "ok".to_string(),
+            },
+            TrashAuditEntry {
+                trashed: TrashAuditAssetSummary {
+                    id: "t-stop-2".to_string(),
+                    original_file_name: "IMG_2.jpg".to_string(),
+                    width: Some(1000),
+                    height: Some(1000),
+                    file_size: Some(100_000),
+                    capture_time: None,
+                    duplicate_id: None,
+                },
+                matched: Some(TrashAuditAssetSummary {
+                    id: "m-stop-2".to_string(),
+                    original_file_name: "IMG_2.heic".to_string(),
+                    width: Some(1000),
+                    height: Some(1000),
+                    file_size: Some(120_000),
+                    capture_time: None,
+                    duplicate_id: None,
+                }),
+                verdict: TrashAuditVerdict::SafeDuplicate,
+                resolution: TrashAuditResolution::Pending,
+                match_source: Some("duplicate_id".to_string()),
+                dhash_distance: Some(0),
+                similarity_score: Some(0.99),
+                chroma_mae: Some(0.0),
+                aspect_ratio_diff: Some(0.0),
+                reason: "ok".to_string(),
+            },
+        ],
+    };
+    seeded.recompute_summary();
+    *state.trash_audit_report.write().await = Some(seeded);
+
+    // First asset verifies ok, then stop_flag triggers during second asset re-verify -> ZERO DELETE /api/assets calls!
+    Mock::given(method("GET"))
+        .and(path("/api/assets/t-stop-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "t-stop-1",
+            "isTrashed": true
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let state_for_hook = state.clone();
+    Mock::given(method("GET"))
+        .and(path("/api/assets/m-stop-1"))
+        .respond_with(move |_req: &wiremock::Request| {
+            state_for_hook.stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "m-stop-1",
+                "isTrashed": false
+            }))
+        })
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/api/assets"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
+    let deleted = run_audit_immich_trash_with_limit(state.clone(), cfg.clone(), false, None)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 0);
+    assert_eq!(
+        *state.job_state.read().await,
+        mybox_immich_sync::state::JobState::Idle
+    );
+}

@@ -1,6 +1,7 @@
 use crate::config::{AppConfig, SettingsUpdateRequest};
 use crate::db::CheckpointDB;
 use crate::sources::takeout::list_takeout_archives;
+use crate::trash_audit::{load_report, TrashAuditReport};
 use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -85,15 +86,21 @@ pub struct AppState {
     pub scheduler_notify: Arc<Notify>,
     pub boot_instant: Instant,
     pub last_progress_emit_ms: AtomicU64,
+    pub trash_audit_report: RwLock<Option<TrashAuditReport>>,
+    pub trash_action_active: AtomicBool,
+    pub trash_action_lock: Mutex<()>,
+    pub http_client: reqwest::Client,
 }
 
 impl AppState {
     pub fn new(db: CheckpointDB, config: AppConfig) -> Arc<Self> {
         let mut initial_runtime = config.clone();
         initial_runtime.load_persisted_if_exists();
+        let initial_trash_report = load_report(&initial_runtime.trash_audit_report_path());
         crate::sources::cleanup_temp_dir(std::path::Path::new(&initial_runtime.tmp_dir));
         crate::sources::cleanup_temp_dir(&initial_runtime.disk_fallback_tmp_dir());
         let (event_tx, _) = broadcast::channel(256);
+        let http_client = crate::sources::build_target_http_client(true);
         Arc::new(Self {
             db,
             config,
@@ -113,6 +120,10 @@ impl AppState {
             scheduler_notify: Arc::new(Notify::new()),
             boot_instant: Instant::now(),
             last_progress_emit_ms: AtomicU64::new(0),
+            trash_audit_report: RwLock::new(initial_trash_report),
+            trash_action_active: AtomicBool::new(false),
+            trash_action_lock: Mutex::new(()),
+            http_client,
         })
     }
 

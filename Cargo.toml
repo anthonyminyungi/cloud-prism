@@ -19,6 +19,7 @@ comfy-table = "7.1"
 dotenvy = "0.15"
 futures = "0.3"
 hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 indicatif = "0.17"
 percent-encoding = "2.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls"] }

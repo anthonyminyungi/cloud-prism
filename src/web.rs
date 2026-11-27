@@ -10,9 +10,14 @@ use crate::router::{SourceType, TargetType};
 use crate::sources::sanitize_filename;
 use crate::sources::takeout::list_takeout_archives;
 use crate::state::{AppState, JobState, ServiceConnectionStatus};
+use crate::targets::immich::ImmichTarget;
+use crate::trash_audit::{
+    execute_single_trash_action, is_valid_asset_id_param, run_audit_immich_trash_with_limit,
+    TrashSingleAction,
+};
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::{header, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
@@ -59,6 +64,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/status", get(get_status))
         .route("/api/jobs/start", post(start_job))
         .route("/api/jobs/repair", post(start_repair_job))
+        .route("/api/trash-audit/report", get(get_trash_audit_report))
+        .route("/api/trash-audit/action", post(handle_trash_audit_action))
+        .route(
+            "/api/immich/thumbnail/:asset_id",
+            get(proxy_immich_thumbnail),
+        )
         .route("/api/jobs/stop", post(stop_job))
         .route("/api/jobs/retry-failed", post(retry_failed))
         .route("/api/takeout/path", post(set_takeout_path))
@@ -324,6 +335,13 @@ async fn get_status(
         .count_gdrive_immich_staging_candidates()
         .await
         .unwrap_or(0);
+    let (trash_audit_summary, trash_audit_generated_at) = {
+        let guard = state.trash_audit_report.read().await;
+        match guard.as_ref() {
+            Some(rep) => (Some(rep.summary.clone()), Some(rep.generated_at.clone())),
+            None => (None, None),
+        }
+    };
 
     (
         StatusCode::OK,
@@ -346,7 +364,9 @@ async fn get_status(
             "repair_info": {
                 "nextcloud_anomaly_count": nextcloud_anomaly_count,
                 "gdrive_immich_count": gdrive_immich_count,
-                "default_album_name": "to-nextcloud"
+                "default_album_name": "to-nextcloud",
+                "trash_audit_summary": trash_audit_summary,
+                "trash_audit_generated_at": trash_audit_generated_at
             },
             "stats": stats,
             "all_stats": {
@@ -668,7 +688,7 @@ async fn fetch_takeout_url(
 
     {
         let mut js = state.job_state.write().await;
-        if *js != JobState::Idle {
+        if *js != JobState::Idle || state.trash_action_active.load(Ordering::SeqCst) {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({
@@ -971,7 +991,7 @@ async fn start_job(
 
     {
         let mut js = state.job_state.write().await;
-        if *js != JobState::Idle {
+        if *js != JobState::Idle || state.trash_action_active.load(Ordering::SeqCst) {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({
@@ -1112,6 +1132,7 @@ pub enum RepairMode {
     ImmichDuplicates,
     ImmichBrokenAssets,
     RestoreTrashedMovs,
+    AuditImmichTrash,
     All,
 }
 
@@ -1154,6 +1175,7 @@ async fn start_repair_job(
             | RepairMode::ImmichDuplicates
             | RepairMode::ImmichBrokenAssets
             | RepairMode::RestoreTrashedMovs
+            | RepairMode::AuditImmichTrash
     ) && (cfg.immich_url.trim().is_empty() || cfg.immich_api_key.trim().is_empty())
     {
         return error_response(
@@ -1164,7 +1186,7 @@ async fn start_repair_job(
 
     {
         let mut js = state.job_state.write().await;
-        if *js != JobState::Idle {
+        if *js != JobState::Idle || state.trash_action_active.load(Ordering::SeqCst) {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({
@@ -1216,6 +1238,9 @@ async fn start_repair_job(
             RepairMode::RestoreTrashedMovs => {
                 run_restore_immich_trashed_movs_with_limit(state_clone.clone(), cfg, dry_run, limit)
                     .await
+            }
+            RepairMode::AuditImmichTrash => {
+                run_audit_immich_trash_with_limit(state_clone.clone(), cfg, dry_run, limit).await
             }
             RepairMode::All => {
                 state_clone.batch_active.store(true, Ordering::SeqCst);
@@ -1271,6 +1296,105 @@ async fn start_repair_job(
         })),
     )
         .into_response()
+}
+
+async fn get_trash_audit_report(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let guard = state.trash_audit_report.read().await;
+    match guard.as_ref() {
+        Some(report) => (StatusCode::OK, Json(json!({ "report": report }))).into_response(),
+        None => (StatusCode::OK, Json(json!({ "report": serde_json::Value::Null }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TrashAuditActionRequest {
+    asset_id: String,
+    action: TrashSingleAction,
+}
+
+struct TrashActionActiveGuard {
+    state: Arc<AppState>,
+}
+
+impl Drop for TrashActionActiveGuard {
+    fn drop(&mut self) {
+        self.state
+            .trash_action_active
+            .store(false, Ordering::SeqCst);
+    }
+}
+
+async fn handle_trash_audit_action(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TrashAuditActionRequest>,
+) -> impl IntoResponse {
+    let asset_id = req.asset_id.trim();
+    if !is_valid_asset_id_param(asset_id) {
+        return error_response(StatusCode::BAD_REQUEST, "유효하지 않은 자산 ID 형식입니다.");
+    }
+
+    let _action_lock = state.trash_action_lock.lock().await;
+    let _active_guard = {
+        let js = state.job_state.write().await;
+        if *js != JobState::Idle {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "다른 작업이 실행 중입니다. 작업이 끝난 뒤 단건 처리를 실행해 주세요.",
+                    "state": *js
+                })),
+            )
+                .into_response();
+        }
+        state.trash_action_active.store(true, Ordering::SeqCst);
+        TrashActionActiveGuard {
+            state: Arc::clone(&state),
+        }
+    };
+
+    match execute_single_trash_action(&state, asset_id, req.action).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => error_response(StatusCode::BAD_GATEWAY, err),
+    }
+}
+
+async fn proxy_immich_thumbnail(
+    State(state): State<Arc<AppState>>,
+    AxumPath(asset_id): AxumPath<String>,
+) -> impl IntoResponse {
+    if !is_valid_asset_id_param(&asset_id) {
+        return error_response(StatusCode::BAD_REQUEST, "유효하지 않은 자산 ID 형식입니다.");
+    }
+
+    let cfg = state.effective_config().await;
+    if cfg.immich_url.trim().is_empty() || cfg.immich_api_key.trim().is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Immich 서버 URL 또는 API Key가 설정되어 있지 않습니다.",
+        );
+    }
+
+    let limiter = RateLimiter::new((cfg.rate_limit_rps * 10.0).max(50.0), 1);
+    let target = ImmichTarget::new_with_client(
+        cfg.immich_url,
+        cfg.immich_api_key,
+        state.http_client.clone(),
+        limiter,
+    );
+
+    match target.fetch_thumbnail_bytes(&asset_id).await {
+        Ok(Some((bytes, content_type))) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, "private, max-age=300".to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => error_response(StatusCode::BAD_GATEWAY, err),
+    }
 }
 
 async fn sse_events(
@@ -1441,6 +1565,7 @@ mod tests {
 
         // 5. Check POST /api/jobs/repair rejects restore_trashed_movs when Immich is unconfigured
         let resp5 = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1458,5 +1583,278 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp5.status(), StatusCode::BAD_REQUEST);
+
+        // 6. Check POST /api/jobs/repair rejects audit_immich_trash when Immich is unconfigured
+        let resp6 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/jobs/repair")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "mode": "audit_immich_trash",
+                            "dry_run": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp6.status(), StatusCode::BAD_REQUEST);
+
+        // 7. Check GET /api/trash-audit/report returns null when no report exists
+        let resp7 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/trash-audit/report")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp7.status(), StatusCode::OK);
+        let rep_val: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp7.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert!(rep_val["report"].is_null());
+    }
+
+    #[tokio::test]
+    async fn test_trash_audit_thumbnail_proxy_and_single_actions_with_conflict_guard() {
+        use crate::trash_audit::{
+            TrashAuditAssetSummary, TrashAuditEntry, TrashAuditReport, TrashAuditResolution,
+            TrashAuditSummary, TrashAuditVerdict,
+        };
+        use wiremock::matchers::{body_json, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = CheckpointDB::connect(":memory:").await.unwrap();
+        let cfg = AppConfig {
+            db_path: tmp.path().join("web_audit.db").to_str().unwrap().to_string(),
+            immich_url: mock_server.uri(),
+            immich_api_key: "secret-key".to_string(),
+            rate_limit_rps: 200.0,
+            ..Default::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+
+        // Seed an audit report containing a NeedsReview item and a NoMatch (standalone) item
+        let mut seeded = TrashAuditReport {
+            generated_at: "2026-11-27T00:00:00Z".to_string(),
+            immich_url: mock_server.uri(),
+            summary: TrashAuditSummary {
+                skipped_videos: 2,
+                ..Default::default()
+            },
+            entries: vec![
+                TrashAuditEntry {
+                    trashed: TrashAuditAssetSummary {
+                        id: "asset-review-1".to_string(),
+                        original_file_name: "IMG_REVIEW.jpg".to_string(),
+                        width: Some(4000),
+                        height: Some(3000),
+                        file_size: Some(123456),
+                        capture_time: None,
+                        duplicate_id: None,
+                    },
+                    matched: None,
+                    verdict: TrashAuditVerdict::NeedsReview,
+                    resolution: TrashAuditResolution::Pending,
+                    match_source: None,
+                    dhash_distance: Some(10),
+                    similarity_score: Some(0.88),
+                    chroma_mae: Some(0.12),
+                    aspect_ratio_diff: Some(0.01),
+                    reason: "색상 차이".to_string(),
+                },
+                TrashAuditEntry {
+                    trashed: TrashAuditAssetSummary {
+                        id: "asset-solo-2".to_string(),
+                        original_file_name: "SOLO_DELETE.jpg".to_string(),
+                        width: Some(1000),
+                        height: Some(1000),
+                        file_size: Some(50000),
+                        capture_time: None,
+                        duplicate_id: None,
+                    },
+                    matched: None,
+                    verdict: TrashAuditVerdict::NoMatch,
+                    resolution: TrashAuditResolution::Pending,
+                    match_source: None,
+                    dhash_distance: None,
+                    similarity_score: None,
+                    chroma_mae: None,
+                    aspect_ratio_diff: None,
+                    reason: "단독 삭제본".to_string(),
+                },
+            ],
+        };
+        seeded.recompute_summary();
+        *state.trash_audit_report.write().await = Some(seeded);
+
+        let app = build_router(state.clone());
+
+        // 1. Thumbnail proxy: valid asset ID streams image + Cache-Control header
+        Mock::given(method("GET"))
+            .and(path("/api/assets/asset-review-1/thumbnail"))
+            .and(query_param("size", "thumbnail"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(vec![0x89, 0x50, 0x4E, 0x47], "image/png"),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let ok_thumb = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/immich/thumbnail/asset-review-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_thumb.status(), StatusCode::OK);
+        assert_eq!(
+            ok_thumb.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            ok_thumb.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, max-age=300"
+        );
+        let thumb_bytes = to_bytes(ok_thumb.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&thumb_bytes[..], &[0x89, 0x50, 0x4E, 0x47]);
+
+        // 2. Thumbnail proxy: path traversal / invalid chars rejected with 400
+        for bad_uri in [
+            "/api/immich/thumbnail/..%2Fetc%2Fpasswd",
+            "/api/immich/thumbnail/bad.asset",
+            "/api/immich/thumbnail/id$evil",
+        ] {
+            let bad_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(bad_uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                bad_resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {}",
+                bad_uri
+            );
+        }
+
+        // 3. Action endpoint returns 409 Conflict when job_state != Idle
+        *state.job_state.write().await = JobState::Syncing;
+        let conflict_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/trash-audit/action")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "asset_id": "asset-review-1", "action": "restore" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+        *state.job_state.write().await = JobState::Idle;
+
+        // 3b. Reverse conflict guard: background repair job is rejected with 409 while single action is active
+        state.trash_action_active.store(true, Ordering::SeqCst);
+        let repair_conflict = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/jobs/repair")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "mode": "audit_immich_trash", "dry_run": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repair_conflict.status(), StatusCode::CONFLICT);
+        state.trash_action_active.store(false, Ordering::SeqCst);
+
+        // 4. Single restore on NeedsReview item updates report resolution & summary
+        Mock::given(method("POST"))
+            .and(path("/api/trash/restore/assets"))
+            .and(body_json(json!({ "ids": ["asset-review-1"] })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "count": 1 })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let restore_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/trash-audit/action")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "asset_id": "asset-review-1", "action": "restore" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restore_resp.status(), StatusCode::OK);
+        let restore_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(restore_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restore_json["resolution"], "restored");
+        assert_eq!(restore_json["summary"]["restored_count"], 1);
+
+        // 5. Single permanent delete on NoMatch (standalone!) item works freely (Non-Gate principle)
+        Mock::given(method("DELETE"))
+            .and(path("/api/assets"))
+            .and(body_json(json!({ "ids": ["asset-solo-2"], "force": true })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let delete_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/trash-audit/action")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "asset_id": "asset-solo-2", "action": "delete" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delete_resp.status(), StatusCode::OK);
+        let delete_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(delete_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(delete_json["resolution"], "deleted");
+        assert_eq!(delete_json["summary"]["deleted_count"], 1);
+        assert_eq!(delete_json["summary"]["restored_count"], 1);
     }
 }

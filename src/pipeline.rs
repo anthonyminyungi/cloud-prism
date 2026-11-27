@@ -4165,7 +4165,7 @@ pub fn spawn_auto_sync_scheduler(state: Arc<AppState>) {
                 let src_key = src_key.as_str();
                 {
                     let mut js = state.job_state.write().await;
-                    if *js != JobState::Idle {
+                    if *js != JobState::Idle || state.trash_action_active.load(Ordering::SeqCst) {
                         break;
                     }
                     *js = JobState::Scanning;

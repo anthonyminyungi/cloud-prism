@@ -258,6 +258,14 @@ impl AppConfig {
             .join("settings.json")
     }
 
+    pub fn trash_audit_report_path(&self) -> PathBuf {
+        Path::new(&self.db_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("trash_audit_report.json")
+    }
+
     pub fn disk_fallback_tmp_dir(&self) -> PathBuf {
         Path::new(&self.db_path)
             .parent()
