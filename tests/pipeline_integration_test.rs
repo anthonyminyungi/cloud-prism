@@ -3237,6 +3237,7 @@ async fn test_audit_immich_trash_stop_during_reverify_skips_destructive_delete()
                 dhash_distance: Some(0),
                 similarity_score: Some(0.99),
                 chroma_mae: Some(0.0),
+                max_patch_mae: Some(0.0),
                 aspect_ratio_diff: Some(0.0),
                 reason: "ok".to_string(),
             },
@@ -3265,6 +3266,7 @@ async fn test_audit_immich_trash_stop_during_reverify_skips_destructive_delete()
                 dhash_distance: Some(0),
                 similarity_score: Some(0.99),
                 chroma_mae: Some(0.0),
+                max_patch_mae: Some(0.0),
                 aspect_ratio_diff: Some(0.0),
                 reason: "ok".to_string(),
             },
@@ -3311,5 +3313,192 @@ async fn test_audit_immich_trash_stop_during_reverify_skips_destructive_delete()
     assert_eq!(
         *state.job_state.read().await,
         mybox_immich_sync::state::JobState::Idle
+    );
+}
+
+#[tokio::test]
+async fn test_merge_immich_duplicates_visual_guard_blocks_text_and_aspect_ratio_mismatches() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use mybox_immich_sync::pipeline::run_merge_immich_duplicates;
+    use std::io::Cursor;
+    use wiremock::matchers::body_json;
+
+    fn encode(img: &RgbImage, fmt: ImageFormat) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, fmt).unwrap();
+        buf.into_inner()
+    }
+
+    fn make_photo(w: u32, h: u32) -> RgbImage {
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w.max(1) as f32;
+                let fy = y as f32 / h.max(1) as f32;
+                let (r, g, b) = if fy < 0.4 {
+                    (50, (120.0 + fy * 120.0) as u8, 220)
+                } else if fx < 0.5 {
+                    (200, 65, 50)
+                } else {
+                    (40, 165, 70)
+                };
+                img.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        img
+    }
+
+    fn make_screenshot(variant_text: bool) -> RgbImage {
+        let (w, h) = (256u32, 256u32);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([248, 248, 250]));
+        for y in 0..32 {
+            for x in 0..w {
+                img.put_pixel(x, y, Rgb([36, 48, 72]));
+            }
+        }
+        for row_idx in 0..5u32 {
+            let y0 = 50 + row_idx * 34;
+            for y in y0..(y0 + 12) {
+                for x in 24..232 {
+                    let glyph = if row_idx == 2 && variant_text {
+                        ((x / 5) % 3 == 0) && (x > 100)
+                    } else if row_idx == 2 {
+                        ((x / 4) % 2 == 0) && (x < 160)
+                    } else {
+                        (x / 4) % 3 != 0
+                    };
+                    if glyph {
+                        img.put_pixel(x, y, Rgb([25, 25, 30]));
+                    }
+                }
+            }
+        }
+        img
+    }
+
+    let photo = make_photo(200, 150);
+    let photo_png = encode(&photo, ImageFormat::Png);
+    let photo_jpg = encode(&photo, ImageFormat::Jpeg);
+    let cropped_png = encode(
+        &image::imageops::crop_imm(&photo, 0, 0, 150, 150).to_image(),
+        ImageFormat::Png,
+    );
+    let shot_a = encode(&make_screenshot(false), ImageFormat::Png);
+    let shot_b = encode(&make_screenshot(true), ImageFormat::Png);
+
+    let mock_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/duplicates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "duplicateId": "dup-true",
+                "assets": [
+                    {
+                        "id": "win-true",
+                        "originalFileName": "IMG_100.heic",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2000000 }
+                    },
+                    {
+                        "id": "lose-true",
+                        "originalFileName": "IMG_100.jpg",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1500000 }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-text-diff",
+                "assets": [
+                    {
+                        "id": "win-text",
+                        "originalFileName": "Screenshot_A.png",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 1080, "exifImageHeight": 1920, "fileSizeInByte": 500000 }
+                    },
+                    {
+                        "id": "lose-text",
+                        "originalFileName": "Screenshot_B.png",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 1080, "exifImageHeight": 1920, "fileSizeInByte": 480000 }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-aspect-diff",
+                "assets": [
+                    {
+                        "id": "win-aspect",
+                        "originalFileName": "IMG_200.heic",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 4000, "exifImageHeight": 3000, "fileSizeInByte": 2000000 }
+                    },
+                    {
+                        "id": "lose-aspect",
+                        "originalFileName": "IMG_200_crop.jpg",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 3000, "exifImageHeight": 3000, "fileSizeInByte": 1200000 }
+                    }
+                ]
+            }
+        ])))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/albums"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&mock_server)
+        .await;
+
+    for (aid, ct, bytes) in [
+        ("win-true", "image/png", photo_png.clone()),
+        ("lose-true", "image/jpeg", photo_jpg),
+        ("win-text", "image/png", shot_a),
+        ("lose-text", "image/png", shot_b),
+        ("win-aspect", "image/png", photo_png),
+        ("lose-aspect", "image/png", cropped_png),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(bytes, ct))
+            .mount(&mock_server)
+            .await;
+    }
+
+    // ONLY `lose-true` should be trashed; `lose-text` and `lose-aspect` MUST be blocked by the visual guard!
+    Mock::given(method("DELETE"))
+        .and(path("/api/assets"))
+        .and(body_json(json!({ "ids": ["lose-true"], "force": false })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let db = CheckpointDB::connect(":memory:").await.unwrap();
+    let cfg = AppConfig {
+        db_path: tmp.path().join("dup_guard.db").to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "secret-key".to_string(),
+        rate_limit_rps: 200.0,
+        max_retries: 1,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    let merged = run_merge_immich_duplicates(state, cfg, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        merged, 1,
+        "only the true duplicate group should be merged; text-diff and aspect-ratio-diff must be held back"
     );
 }

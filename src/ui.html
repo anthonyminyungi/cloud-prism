@@ -1091,7 +1091,7 @@
                 <button id="btnMergeDupExecute" class="btn btn-primary" onclick="startRepairJob('immich_duplicates', false)">2단계: 메타데이터 병합 후 중복 휴지통 이동</button>
               </div>
               <div class="s-metric-sub" style="margin-top: 6px;">
-                <span>Immich가 분류한 중복 그룹에서 해상도·포맷 등급(<span class="mono">RAW &gt; HEIC &gt; PNG &gt; JPG</span>)·용량 기준 최적 원본(Winner)을 남기고 가장 오래된 촬영일·앨범·GPS·태그를 흡수한 뒤 중복본만 Immich 휴지통으로 이동합니다.</span>
+                <span>Immich가 분류한 중복 그룹에서 해상도·포맷 등급(<span class="mono">RAW &gt; HEIC &gt; PNG &gt; JPG</span>)·용량 기준 최적 원본(Winner)을 남기고 가장 오래된 촬영일·앨범·GPS·태그를 흡수한 뒤 중복본만 Immich 휴지통으로 이동합니다. <strong>비율·색감·국소 텍스트(128×128) 시각 검증 가드</strong>를 통과한 중복본만 자동 병합하며, 텍스트나 비율이 다른 오분류 항목은 휴지통으로 보내지 않고 보류합니다.</span>
               </div>
             </div>
             <div class="s-metric" style="border: 1px solid var(--border); border-radius: 6px; grid-column: 1 / -1;">
@@ -2401,6 +2401,9 @@
         }
         if (entry.chroma_mae !== null && entry.chroma_mae !== undefined) {
           metricParts.push(`색상차 ${Number(entry.chroma_mae).toFixed(2)}`);
+        }
+        if (entry.max_patch_mae !== null && entry.max_patch_mae !== undefined) {
+          metricParts.push(`국소차 ${(Number(entry.max_patch_mae) * 100).toFixed(1)}%`);
         }
         if (entry.aspect_ratio_diff !== null && entry.aspect_ratio_diff !== undefined) {
           metricParts.push(`비율차 ${(Number(entry.aspect_ratio_diff) * 100).toFixed(1)}%`);

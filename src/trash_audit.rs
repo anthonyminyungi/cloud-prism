@@ -28,9 +28,14 @@ const SAFE_MAX_DHASH_DISTANCE: u32 = 6;
 const SAFE_MIN_RGB_CORRELATION: f32 = 0.96;
 const SAFE_MAX_CHROMA_MAE: f32 = 0.08;
 const SAFE_MAX_ASPECT_RATIO_DIFF: f64 = 0.05;
+const SAFE_MAX_PATCH_MAE: f32 = 0.07;
 const REVIEW_MAX_DHASH_DISTANCE: u32 = 14;
 const REVIEW_MIN_RGB_CORRELATION: f32 = 0.85;
 const RESOLUTION_DOWNGRADE_RATIO: f64 = 1.15;
+
+const PATCH_LUMA_SIZE: usize = 128;
+const PATCH_GRID: usize = 8;
+const PATCH_BLOCK_SIZE: usize = 16; // 8 * 16 = 128
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,6 +146,8 @@ pub struct TrashAuditEntry {
     pub dhash_distance: Option<u32>,
     pub similarity_score: Option<f32>,
     pub chroma_mae: Option<f32>,
+    #[serde(default)]
+    pub max_patch_mae: Option<f32>,
     pub aspect_ratio_diff: Option<f64>,
     pub reason: String,
 }
@@ -231,6 +238,8 @@ pub struct ImageSignature {
     pub rgb_norm: Vec<f32>,
     pub rgb_valid: bool,
     pub rgb_raw: Vec<f32>,
+    pub luma_128: Vec<u8>,
+    pub luma_128_mean: f32,
     pub aspect_ratio: f64,
 }
 
@@ -240,6 +249,7 @@ pub struct VisualSimilarity {
     pub rgb_correlation: f32,
     pub color_mae: f32,
     pub chroma_mae: f32,
+    pub max_patch_mae: f32,
     pub aspect_ratio_diff: f64,
     pub low_variance_warning: bool,
 }
@@ -296,11 +306,25 @@ pub fn decode_image_signature(bytes: &[u8]) -> Option<ImageSignature> {
         (true, centered.into_iter().map(|c| c * inv).collect())
     };
 
+    // 3. 128x128 grayscale buffer for localized fine-detail / text patch diffing (16 KB per image)
+    let luma_img = img
+        .resize_exact(
+            PATCH_LUMA_SIZE as u32,
+            PATCH_LUMA_SIZE as u32,
+            FilterType::Triangle,
+        )
+        .to_luma8();
+    let luma_128 = luma_img.into_raw();
+    let luma_sum: u64 = luma_128.iter().map(|&v| v as u64).sum();
+    let luma_128_mean = (luma_sum as f64 / (luma_128.len().max(1) as f64 * 255.0)) as f32;
+
     Some(ImageSignature {
         dhash,
         rgb_norm,
         rgb_valid,
         rgb_raw,
+        luma_128,
+        luma_128_mean,
         aspect_ratio,
     })
 }
@@ -344,6 +368,31 @@ pub fn compare_signatures(a: &ImageSignature, b: &ImageSignature) -> VisualSimil
     let color_mae = ((color_abs_sum / denom) as f32).clamp(0.0, 1.0);
     let chroma_mae = ((chroma_abs_sum / denom) as f32).clamp(0.0, 1.0);
 
+    let expected_luma_len = PATCH_LUMA_SIZE * PATCH_LUMA_SIZE;
+    let mut max_patch_mae = 0.0f32;
+    if a.luma_128.len() == expected_luma_len && b.luma_128.len() == expected_luma_len {
+        let delta_mean = (a.luma_128_mean - b.luma_128_mean) * 255.0;
+        let block_denom = (PATCH_BLOCK_SIZE * PATCH_BLOCK_SIZE) as f32 * 255.0;
+        for py in 0..PATCH_GRID {
+            for px in 0..PATCH_GRID {
+                let mut sum_abs = 0.0f32;
+                for dy in 0..PATCH_BLOCK_SIZE {
+                    let row_offset =
+                        (py * PATCH_BLOCK_SIZE + dy) * PATCH_LUMA_SIZE + px * PATCH_BLOCK_SIZE;
+                    for dx in 0..PATCH_BLOCK_SIZE {
+                        let va = a.luma_128[row_offset + dx] as f32;
+                        let vb = b.luma_128[row_offset + dx] as f32;
+                        sum_abs += ((va - vb) - delta_mean).abs();
+                    }
+                }
+                let mae = (sum_abs / block_denom).clamp(0.0, 1.0);
+                if mae > max_patch_mae {
+                    max_patch_mae = mae;
+                }
+            }
+        }
+    }
+
     let max_ar = a.aspect_ratio.max(b.aspect_ratio).max(1e-9);
     let aspect_ratio_diff = ((a.aspect_ratio - b.aspect_ratio).abs() / max_ar).clamp(0.0, 1.0);
 
@@ -352,9 +401,60 @@ pub fn compare_signatures(a: &ImageSignature, b: &ImageSignature) -> VisualSimil
         rgb_correlation,
         color_mae,
         chroma_mae,
+        max_patch_mae,
         aspect_ratio_diff,
         low_variance_warning,
     }
+}
+
+/// Shared visual safety verifier used by both trash reverse-audit and duplicate smart-merge (#3).
+/// Returns `Ok(sim)` only when two images pass every visual, aspect-ratio, chroma, and local-patch guard.
+pub fn verify_visual_duplicate_pair(
+    a: &ImageSignature,
+    b: &ImageSignature,
+) -> std::result::Result<VisualSimilarity, String> {
+    let sim = compare_signatures(a, b);
+    if sim.low_variance_warning {
+        return Err(format!(
+            "단색 또는 저대비 이미지 (dHash {}/64)",
+            sim.dhash_distance
+        ));
+    }
+
+    let mut reasons: Vec<String> = Vec::new();
+    if sim.aspect_ratio_diff > SAFE_MAX_ASPECT_RATIO_DIFF {
+        reasons.push(format!("종횡비 차이 {:.1}%", sim.aspect_ratio_diff * 100.0));
+    }
+    if sim.dhash_distance > SAFE_MAX_DHASH_DISTANCE {
+        reasons.push(format!("dHash {}/64", sim.dhash_distance));
+    }
+    if sim.rgb_correlation < SAFE_MIN_RGB_CORRELATION {
+        reasons.push(format!(
+            "유사도 {:.1}%",
+            sim.rgb_correlation.clamp(0.0, 1.0) * 100.0
+        ));
+    }
+    if sim.chroma_mae > SAFE_MAX_CHROMA_MAE {
+        reasons.push(format!("색상·채도 차이 {:.2}", sim.chroma_mae));
+    }
+    if sim.max_patch_mae > SAFE_MAX_PATCH_MAE {
+        reasons.push(format!(
+            "국소 세부·텍스트 차이 {:.1}%",
+            sim.max_patch_mae * 100.0
+        ));
+    }
+
+    if reasons.is_empty() {
+        Ok(sim)
+    } else {
+        Err(reasons.join(" · "))
+    }
+}
+
+pub fn is_aspect_ratio_compatible(a: &ImageSignature, b: &ImageSignature) -> bool {
+    let max_ar = a.aspect_ratio.max(b.aspect_ratio).max(1e-9);
+    let diff = ((a.aspect_ratio - b.aspect_ratio).abs() / max_ar).clamp(0.0, 1.0);
+    diff <= SAFE_MAX_ASPECT_RATIO_DIFF
 }
 
 pub fn check_quality_regression(
@@ -412,6 +512,12 @@ pub fn classify_candidate_match(
         downgrade_reasons.push(format!(
             "색상·채도 차이({:.2})로 흑백 변환 또는 색보정본 의심",
             sim.chroma_mae
+        ));
+    }
+    if sim.max_patch_mae > SAFE_MAX_PATCH_MAE {
+        downgrade_reasons.push(format!(
+            "국소 영역 세부·텍스트 차이({:.1}%) 감지",
+            sim.max_patch_mae * 100.0
         ));
     }
 
@@ -608,6 +714,9 @@ fn is_better_candidate_match(
     if (cand_sim.chroma_mae - best_sim.chroma_mae).abs() > 1e-5 {
         return cand_sim.chroma_mae < best_sim.chroma_mae;
     }
+    if (cand_sim.max_patch_mae - best_sim.max_patch_mae).abs() > 1e-5 {
+        return cand_sim.max_patch_mae < best_sim.max_patch_mae;
+    }
     let cand_px = TrashAuditAssetSummary::from_active_meta(cand_meta).pixel_count();
     let best_px = TrashAuditAssetSummary::from_active_meta(best_meta).pixel_count();
     if cand_px != best_px {
@@ -760,6 +869,7 @@ async fn evaluate_single_trashed_image(
             dhash_distance: None,
             similarity_score: None,
             chroma_mae: None,
+            max_patch_mae: None,
             aspect_ratio_diff: None,
             reason: "휴지통 사진 썸네일 조회 또는 디코딩 실패 — 자동 삭제 보류".to_string(),
         };
@@ -775,6 +885,7 @@ async fn evaluate_single_trashed_image(
             dhash_distance: None,
             similarity_score: None,
             chroma_mae: None,
+            max_patch_mae: None,
             aspect_ratio_diff: None,
             reason: "보관함에 유사한 활성 사진이 없습니다 (직접 삭제한 단독 사진일 수 있음)"
                 .to_string(),
@@ -825,6 +936,7 @@ async fn evaluate_single_trashed_image(
             dhash_distance: None,
             similarity_score: None,
             chroma_mae: None,
+            max_patch_mae: None,
             aspect_ratio_diff: None,
             reason: "비교 후보 사진의 썸네일 조회 또는 디코딩 실패 — 자동 삭제 보류".to_string(),
         };
@@ -847,6 +959,7 @@ async fn evaluate_single_trashed_image(
         dhash_distance: Some(best_sim.dhash_distance),
         similarity_score: Some(best_sim.rgb_correlation.clamp(0.0, 1.0)),
         chroma_mae: Some(best_sim.chroma_mae),
+        max_patch_mae: Some(best_sim.max_patch_mae),
         aspect_ratio_diff: Some(best_sim.aspect_ratio_diff),
         reason,
     }
@@ -1710,6 +1823,7 @@ mod tests {
             rgb_correlation: 0.98,
             color_mae: 0.01,
             chroma_mae: 0.01,
+            max_patch_mae: 0.01,
             aspect_ratio_diff: sim.aspect_ratio_diff,
             low_variance_warning: false,
         };
@@ -1793,6 +1907,7 @@ mod tests {
             rgb_correlation: 0.995,
             color_mae: 0.005,
             chroma_mae: 0.005,
+            max_patch_mae: 0.005,
             aspect_ratio_diff: 0.0,
             low_variance_warning: false,
         };
@@ -1801,6 +1916,7 @@ mod tests {
             rgb_correlation: 0.990,
             color_mae: 0.008,
             chroma_mae: 0.008,
+            max_patch_mae: 0.008,
             aspect_ratio_diff: 0.0,
             low_variance_warning: false,
         };
@@ -1860,6 +1976,7 @@ mod tests {
             rgb_correlation: 0.50,
             color_mae: 0.25,
             chroma_mae: 0.20,
+            max_patch_mae: 0.30,
             aspect_ratio_diff: 0.0,
             low_variance_warning: false,
         };
@@ -1868,6 +1985,7 @@ mod tests {
             rgb_correlation: 0.55,
             color_mae: 0.22,
             chroma_mae: 0.18,
+            max_patch_mae: 0.28,
             aspect_ratio_diff: 0.0,
             low_variance_warning: false,
         };
@@ -1895,6 +2013,90 @@ mod tests {
             &smart_sim,
             &smart_meta
         ));
+    }
+
+    fn make_text_screenshot(w: u32, h: u32, variant_line_text: bool) -> RgbImage {
+        // White page with dark header bar, sidebar, and crisp horizontal text blocks
+        let mut img = RgbImage::from_pixel(w, h, Rgb([248, 248, 250]));
+        for y in 0..(h / 8) {
+            for x in 0..w {
+                img.put_pixel(x, y, Rgb([36, 48, 72]));
+            }
+        }
+        // Several static text-like glyph rows
+        for row_idx in 0..5u32 {
+            let y0 = h / 5 + row_idx * (h / 8);
+            let y1 = (y0 + h / 24).min(h);
+            for y in y0..y1 {
+                for x in (w / 10)..(w * 9 / 10) {
+                    let is_changed_row = row_idx == 2;
+                    let glyph = if is_changed_row && variant_line_text {
+                        // Different word spacing/character pattern on row 2
+                        ((x / 5) % 3 == 0) && (x > w * 4 / 10)
+                    } else if is_changed_row {
+                        ((x / 4) % 2 == 0) && (x < w * 6 / 10)
+                    } else {
+                        (x / 4) % 3 != 0
+                    };
+                    if glyph {
+                        img.put_pixel(x, y, Rgb([25, 25, 30]));
+                    }
+                }
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn test_text_screenshot_reencoded_png_vs_jpeg_passes_local_patch_guard() {
+        let shot = make_text_screenshot(256, 256, false);
+        let png_bytes = encode_rgb(&shot, ImageFormat::Png);
+        let jpg_bytes = encode_rgb(&shot, ImageFormat::Jpeg);
+
+        let sig_a = decode_image_signature(&png_bytes).unwrap();
+        let sig_b = decode_image_signature(&jpg_bytes).unwrap();
+        let sim = verify_visual_duplicate_pair(&sig_a, &sig_b).expect("same screenshot reencoded must pass");
+        assert!(
+            sim.max_patch_mae <= SAFE_MAX_PATCH_MAE,
+            "expected max_patch_mae <= {}, got {}",
+            SAFE_MAX_PATCH_MAE,
+            sim.max_patch_mae
+        );
+
+        let trashed = dummy_summary("t-shot", "Screenshot_1.jpg", 1080, 1920);
+        let matched = dummy_summary("m-shot", "Screenshot_1.png", 1080, 1920);
+        let (verdict, _) = classify_candidate_match(&trashed, &matched, sim, false);
+        assert_eq!(verdict, TrashAuditVerdict::SafeDuplicate);
+    }
+
+    #[test]
+    fn test_text_screenshot_with_changed_line_caught_by_local_patch_guard() {
+        let shot_a = make_text_screenshot(256, 256, false);
+        let shot_b = make_text_screenshot(256, 256, true);
+
+        let sig_a = decode_image_signature(&encode_rgb(&shot_a, ImageFormat::Png)).unwrap();
+        let sig_b = decode_image_signature(&encode_rgb(&shot_b, ImageFormat::Png)).unwrap();
+        let sim = compare_signatures(&sig_a, &sig_b);
+
+        // Coarse global metrics look deceptively similar on same-layout screenshots,
+        // while 128x128 local patch MAE catches the changed text line.
+        assert!(
+            sim.max_patch_mae > SAFE_MAX_PATCH_MAE,
+            "expected max_patch_mae > {}, got {}",
+            SAFE_MAX_PATCH_MAE,
+            sim.max_patch_mae
+        );
+        assert!(verify_visual_duplicate_pair(&sig_a, &sig_b).is_err());
+
+        let trashed = dummy_summary("t-shot-diff", "Screenshot_A.png", 1080, 1920);
+        let matched = dummy_summary("m-shot-diff", "Screenshot_B.png", 1080, 1920);
+        let (verdict, reason) = classify_candidate_match(&trashed, &matched, sim, false);
+        assert_eq!(verdict, TrashAuditVerdict::NeedsReview);
+        assert!(
+            reason.contains("국소 영역 세부·텍스트 차이"),
+            "expected local patch text-diff reason, got: {}",
+            reason
+        );
     }
 
     #[test]

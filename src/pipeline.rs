@@ -16,8 +16,12 @@ use crate::targets::immich::{
     find_healthy_duplicate, is_broken_asset_candidate, is_hidden_asset,
     is_restorable_trashed_livephoto_mov, is_valid_immich_asset_id_candidate,
     normalize_filename_stem, normalized_asset_media_kind, AssetMetadataUpdateRequest,
-    DuplicateGroupEvaluation, HealthyAssetRef, ImmichDuplicateAssetDto, ImmichTarget,
-    ThumbnailHealth,
+    DuplicateGroupEvaluation, HealthyAssetRef, ImmichDuplicateAssetDto, ImmichDuplicateGroupDto,
+    ImmichTarget, ThumbnailHealth,
+};
+use crate::trash_audit::{
+    decode_image_signature, is_aspect_ratio_compatible, verify_visual_duplicate_pair,
+    ImageSignature,
 };
 use crate::targets::nextcloud::NextcloudTarget;
 use crate::targets::{TargetProvider, UploadContext, UploadOutcome, VerifyStatus};
@@ -1817,9 +1821,10 @@ pub async fn run_stage_gdrive_to_immich_album_with_limit(
 
     let target_limiter =
         RateLimiter::new((config.rate_limit_rps * 10.0).max(50.0), config.max_retries);
-    let immich_target = Arc::new(ImmichTarget::new(
+    let immich_target = Arc::new(ImmichTarget::new_with_client(
         config.immich_url.clone(),
         config.immich_api_key.clone(),
+        state.http_client.clone(),
         target_limiter,
     ));
 
@@ -2248,9 +2253,10 @@ pub async fn run_merge_immich_duplicates_with_limit(
 
     let target_limiter =
         RateLimiter::new((config.rate_limit_rps * 10.0).max(50.0), config.max_retries);
-    let immich_target = Arc::new(ImmichTarget::new(
+    let immich_target = Arc::new(ImmichTarget::new_with_client(
         config.immich_url.clone(),
         config.immich_api_key.clone(),
+        state.http_client.clone(),
         target_limiter,
     ));
 
@@ -2346,11 +2352,202 @@ pub async fn run_merge_immich_duplicates_with_limit(
 
     let mut merged_groups = 0u64;
     let mut trashed_assets = 0u64;
+    let mut skipped_visual_groups = 0u64;
+    let mut skipped_visual_losers = 0u64;
+    let mut sig_cache: HashMap<String, Option<ImageSignature>> = HashMap::new();
 
-    for plan in plans {
+    for initial_plan in plans {
         if state.is_stopping() {
             break;
         }
+
+        // Visual / aspect-ratio / chroma / 128x128 local-patch safety guard before merging or trashing
+        let winner_kind = normalized_asset_media_kind(&initial_plan.winner);
+        let winner_sig = if let Some(cached) = sig_cache.get(&initial_plan.winner.id) {
+            cached.clone()
+        } else {
+            let decoded = match immich_target
+                .fetch_thumbnail_bytes(&initial_plan.winner.id)
+                .await
+            {
+                Ok(Some((bytes, _))) => {
+                    tokio::task::spawn_blocking(move || decode_image_signature(&bytes))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                _ => None,
+            };
+            sig_cache.insert(initial_plan.winner.id.clone(), decoded.clone());
+            decoded
+        };
+
+        let mut verified_losers: Vec<ImmichDuplicateAssetDto> =
+            Vec::with_capacity(initial_plan.losers.len());
+        if winner_kind == "IMAGE" {
+            let Some(ref w_sig) = winner_sig else {
+                skipped_visual_groups += 1;
+                skipped_visual_losers += initial_plan.losers.len() as u64;
+                state
+                    .emit_event(
+                        "repair",
+                        JobState::Syncing,
+                        Some(initial_plan.winner.original_file_name.clone()),
+                        format!(
+                            "[{}] Winner 썸네일 시각 검증 불가로 자동 병합 보류 ({})",
+                            mode_tag, initial_plan.winner.original_file_name
+                        ),
+                    )
+                    .await;
+                state.processed_files.fetch_add(1, Ordering::SeqCst);
+                continue;
+            };
+
+            for loser in &initial_plan.losers {
+                if normalized_asset_media_kind(loser) != "IMAGE" {
+                    skipped_visual_losers += 1;
+                    state
+                        .emit_event(
+                            "repair",
+                            JobState::Syncing,
+                            Some(loser.original_file_name.clone()),
+                            format!(
+                                "[{}] 미디어 타입 불일치로 중복 병합 보류 ({} ↔ {})",
+                                mode_tag,
+                                loser.original_file_name,
+                                initial_plan.winner.original_file_name
+                            ),
+                        )
+                        .await;
+                    continue;
+                }
+
+                let loser_sig = if let Some(cached) = sig_cache.get(&loser.id) {
+                    cached.clone()
+                } else {
+                    let decoded = match immich_target.fetch_thumbnail_bytes(&loser.id).await {
+                        Ok(Some((bytes, _))) => {
+                            tokio::task::spawn_blocking(move || decode_image_signature(&bytes))
+                                .await
+                                .ok()
+                                .flatten()
+                        }
+                        _ => None,
+                    };
+                    sig_cache.insert(loser.id.clone(), decoded.clone());
+                    decoded
+                };
+
+                match loser_sig {
+                    Some(ref l_sig) => match verify_visual_duplicate_pair(w_sig, l_sig) {
+                        Ok(_) => verified_losers.push(loser.clone()),
+                        Err(reason) => {
+                            skipped_visual_losers += 1;
+                            state
+                                .emit_event(
+                                    "repair",
+                                    JobState::Syncing,
+                                    Some(loser.original_file_name.clone()),
+                                    format!(
+                                        "[{}] 시각·비율·텍스트 보호 가드로 병합 보류 ({} ↔ {}): {}",
+                                        mode_tag,
+                                        loser.original_file_name,
+                                        initial_plan.winner.original_file_name,
+                                        reason
+                                    ),
+                                )
+                                .await;
+                        }
+                    },
+                    None => {
+                        skipped_visual_losers += 1;
+                        state
+                            .emit_event(
+                                "repair",
+                                JobState::Syncing,
+                                Some(loser.original_file_name.clone()),
+                                format!(
+                                    "[{}] 중복본 썸네일 시각 검증 불가로 병합 보류 ({} ↔ {})",
+                                    mode_tag,
+                                    loser.original_file_name,
+                                    initial_plan.winner.original_file_name
+                                ),
+                            )
+                            .await;
+                    }
+                }
+            }
+        } else {
+            for loser in &initial_plan.losers {
+                if normalized_asset_media_kind(loser) != winner_kind {
+                    skipped_visual_losers += 1;
+                    continue;
+                }
+                if let Some(ref w_sig) = winner_sig {
+                    let loser_sig = if let Some(cached) = sig_cache.get(&loser.id) {
+                        cached.clone()
+                    } else {
+                        let decoded = match immich_target.fetch_thumbnail_bytes(&loser.id).await {
+                            Ok(Some((bytes, _))) => {
+                                tokio::task::spawn_blocking(move || decode_image_signature(&bytes))
+                                    .await
+                                    .ok()
+                                    .flatten()
+                            }
+                            _ => None,
+                        };
+                        sig_cache.insert(loser.id.clone(), decoded.clone());
+                        decoded
+                    };
+                    if let Some(ref l_sig) = loser_sig {
+                        if !is_aspect_ratio_compatible(w_sig, l_sig) {
+                            skipped_visual_losers += 1;
+                            state
+                                .emit_event(
+                                    "repair",
+                                    JobState::Syncing,
+                                    Some(loser.original_file_name.clone()),
+                                    format!(
+                                        "[{}] 영상 종횡비 불일치로 중복 병합 보류 ({} ↔ {})",
+                                        mode_tag,
+                                        loser.original_file_name,
+                                        initial_plan.winner.original_file_name
+                                    ),
+                                )
+                                .await;
+                            continue;
+                        }
+                    }
+                }
+                verified_losers.push(loser.clone());
+            }
+        }
+
+        if verified_losers.is_empty() {
+            skipped_visual_groups += 1;
+            state.processed_files.fetch_add(1, Ordering::SeqCst);
+            continue;
+        }
+
+        let plan = if verified_losers.len() == initial_plan.losers.len() {
+            initial_plan
+        } else {
+            let mut filtered_assets = Vec::with_capacity(1 + verified_losers.len());
+            filtered_assets.push(initial_plan.winner.clone());
+            filtered_assets.extend(verified_losers);
+            let filtered_group = ImmichDuplicateGroupDto {
+                duplicate_id: initial_plan.duplicate_id.clone(),
+                assets: filtered_assets,
+            };
+            match evaluate_duplicate_group(&filtered_group) {
+                DuplicateGroupEvaluation::Merge(rebuilt) => rebuilt,
+                DuplicateGroupEvaluation::SkippedInsufficientAssets => {
+                    skipped_visual_groups += 1;
+                    state.processed_files.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                }
+            }
+        };
 
         let mut albums_to_join: Vec<(String, String)> = Vec::new();
         if has_non_empty_albums && albums_preloaded {
@@ -2700,7 +2897,7 @@ pub async fn run_merge_immich_duplicates_with_limit(
         .finish_job(
             "repair",
             format!(
-                "[{}] 완료 — 병합 {}그룹 (중복 자산 {}건 {})",
+                "[{}] 완료 — 병합 {}그룹 (중복 자산 {}건 {}) · 시각·비율·텍스트 가드 보류 {}그룹 ({}건)",
                 mode_tag,
                 merged_groups,
                 trashed_assets,
@@ -2708,7 +2905,9 @@ pub async fn run_merge_immich_duplicates_with_limit(
                     "휴지통 이동 예정"
                 } else {
                     "휴지통 이동됨"
-                }
+                },
+                skipped_visual_groups,
+                skipped_visual_losers
             ),
         )
         .await;
@@ -2887,9 +3086,10 @@ pub async fn run_repair_immich_broken_assets_with_limit(
 
     let target_limiter =
         RateLimiter::new((config.rate_limit_rps * 10.0).max(50.0), config.max_retries);
-    let immich_target = Arc::new(ImmichTarget::new(
+    let immich_target = Arc::new(ImmichTarget::new_with_client(
         config.immich_url.clone(),
         config.immich_api_key.clone(),
+        state.http_client.clone(),
         target_limiter,
     ));
 
