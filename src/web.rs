@@ -2046,6 +2046,7 @@ mod tests {
         let mut seeded = TrashAuditReport {
             generated_at: "2026-11-27T00:00:00Z".to_string(),
             immich_url: mock_server.uri(),
+            policy_version: crate::trash_audit::TRASH_AUDIT_POLICY_VERSION,
             summary: TrashAuditSummary {
                 skipped_videos: 2,
                 ..Default::default()
@@ -2069,6 +2070,7 @@ mod tests {
                     similarity_score: Some(0.88),
                     chroma_mae: Some(0.12),
                     max_patch_mae: None,
+                    p98_luma_diff: None,
                     aspect_ratio_diff: Some(0.01),
                     reason: "색상 차이".to_string(),
                 },
@@ -2090,6 +2092,7 @@ mod tests {
                     similarity_score: None,
                     chroma_mae: None,
                     max_patch_mae: None,
+                    p98_luma_diff: None,
                     aspect_ratio_diff: None,
                     reason: "단독 삭제본".to_string(),
                 },

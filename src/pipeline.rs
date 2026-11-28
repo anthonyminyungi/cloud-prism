@@ -17,17 +17,18 @@ use crate::sources::takeout::{list_takeout_archives, GoogleTakeoutProvider};
 use crate::sources::{try_extract_livephoto_zip, SourceProvider};
 use crate::state::{AppState, JobState};
 use crate::targets::immich::{
-    asset_capture_epoch_secs, asset_stack_id, build_duplicate_merge_plan_with_winner,
-    decode_immich_checksum_to_hex, evaluate_duplicate_group, find_healthy_duplicate,
-    is_broken_asset_candidate, is_hidden_asset, is_restorable_trashed_livephoto_mov,
-    is_valid_immich_asset_id_candidate, normalize_filename_stem, normalized_asset_media_kind,
-    parse_immich_duration_secs, AssetMetadataUpdateRequest, DuplicateGroupEvaluation,
-    DuplicateMergePlan, HealthyAssetRef, ImmichDuplicateAssetDto, ImmichTarget, ThumbnailHealth,
-    IMMICH_SYNC_DEVICE_ID,
+    asset_capture_epoch_secs, asset_capture_iso, asset_stack_id,
+    build_duplicate_merge_plan_with_winner, decode_immich_checksum_to_hex,
+    evaluate_duplicate_group, find_healthy_duplicate, is_broken_asset_candidate, is_hidden_asset,
+    is_restorable_trashed_livephoto_mov, is_valid_immich_asset_id_candidate,
+    normalize_filename_stem, normalized_asset_media_kind, parse_immich_duration_secs,
+    AssetMetadataUpdateRequest, DuplicateGroupEvaluation, DuplicateMergePlan, HealthyAssetRef,
+    ImmichDuplicateAssetDto, ImmichTarget, ThumbnailHealth, IMMICH_SYNC_DEVICE_ID,
 };
 use crate::trash_audit::{
-    decode_image_signature, verify_visual_duplicate_pair, verify_visual_duplicate_video_pair,
-    ImageSignature, VisualSimilarity,
+    compare_signatures, decode_high_res_image_signature, decode_image_signature,
+    detect_burst_metadata_mismatch, verify_pair_high_res_preview, verify_visual_duplicate_pair,
+    verify_visual_duplicate_video_pair, HighResPreviewOutcome, ImageSignature, VisualSimilarity,
 };
 use crate::targets::nextcloud::NextcloudTarget;
 use crate::targets::{TargetProvider, UploadContext, UploadOutcome, VerifyStatus};
@@ -2321,35 +2322,65 @@ fn should_prefer_preview_for_asset(asset: &ImmichDuplicateAssetDto) -> bool {
     false
 }
 
+/// Returns `(signature, used_high_res_preview, preview_unavailable)` so 2nd-pass preview checks
+/// neither re-fetch already-known 404 previews nor misreport failed decodes as high-res passes.
 async fn fetch_asset_signature_for_merge(
     immich_target: &ImmichTarget,
     asset_id: &str,
     prefer_preview: bool,
-) -> Option<ImageSignature> {
-    let bytes_opt = if prefer_preview {
+) -> (Option<ImageSignature>, bool, bool) {
+    let (bytes_opt, used_preview, preview_unavailable) = if prefer_preview {
         match immich_target.fetch_preview_bytes(asset_id).await {
-            Ok(Some((bytes, _))) => Some(bytes),
-            _ => immich_target
+            Ok(Some((bytes, _))) => (Some(bytes), true, false),
+            Ok(None) => (
+                immich_target
+                    .fetch_thumbnail_bytes(asset_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(b, _)| b),
+                false,
+                true,
+            ),
+            Err(_) => (
+                immich_target
+                    .fetch_thumbnail_bytes(asset_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(b, _)| b),
+                false,
+                false,
+            ),
+        }
+    } else {
+        (
+            immich_target
                 .fetch_thumbnail_bytes(asset_id)
                 .await
                 .ok()
                 .flatten()
                 .map(|(b, _)| b),
-        }
-    } else {
-        immich_target
-            .fetch_thumbnail_bytes(asset_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|(b, _)| b)
+            false,
+            false,
+        )
     };
 
-    let bytes = bytes_opt?;
-    tokio::task::spawn_blocking(move || decode_image_signature(&bytes))
-        .await
-        .ok()
-        .flatten()
+    let Some(bytes) = bytes_opt else {
+        return (None, false, preview_unavailable);
+    };
+    let sig = tokio::task::spawn_blocking(move || {
+        if used_preview {
+            decode_high_res_image_signature(&bytes)
+        } else {
+            decode_image_signature(&bytes)
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    let used_hires = sig.is_some() && used_preview;
+    (sig, used_hires, preview_unavailable)
 }
 
 fn build_absorbed_summary(
@@ -2520,6 +2551,7 @@ fn loser_entry_from_sim(
         chroma_mae: sim.map(|s| s.chroma_mae),
         max_patch_chroma_mae: sim.map(|s| s.max_patch_chroma_mae),
         max_patch_mae: sim.map(|s| s.max_patch_mae),
+        p98_luma_diff: sim.map(|s| s.p98_luma_diff),
         aspect_ratio_diff: sim.map(|s| s.aspect_ratio_diff),
         reason,
     }
@@ -2696,18 +2728,19 @@ pub async fn run_merge_immich_duplicates_with_limit(
             }
         }
 
-        let chunk_sigs: HashMap<String, Option<ImageSignature>> = stream::iter(fetch_targets)
-            .map(|(aid, prefer_preview)| {
-                let target = Arc::clone(&immich_target);
-                async move {
-                    let sig =
-                        fetch_asset_signature_for_merge(&target, &aid, prefer_preview).await;
-                    (aid, sig)
-                }
-            })
-            .buffer_unordered(DUP_MERGE_VERIFY_CONCURRENCY)
-            .collect()
-            .await;
+        let chunk_sigs: HashMap<String, (Option<ImageSignature>, bool, bool)> =
+            stream::iter(fetch_targets)
+                .map(|(aid, prefer_preview)| {
+                    let target = Arc::clone(&immich_target);
+                    async move {
+                        let sig =
+                            fetch_asset_signature_for_merge(&target, &aid, prefer_preview).await;
+                        (aid, sig)
+                    }
+                })
+                .buffer_unordered(DUP_MERGE_VERIFY_CONCURRENCY)
+                .collect()
+                .await;
 
         for initial_plan in chunk {
             if state.is_stopping() {
@@ -2717,7 +2750,11 @@ pub async fn run_merge_immich_duplicates_with_limit(
             let winner_kind = normalized_asset_media_kind(&initial_plan.winner);
             let winner_stack = asset_stack_id(&initial_plan.winner);
             let winner_duration = parse_immich_duration_secs(initial_plan.winner.duration.as_deref());
-            let winner_sig = chunk_sigs.get(&initial_plan.winner.id).and_then(|s| s.as_ref());
+            let winner_capture_iso = asset_capture_iso(&initial_plan.winner);
+            let (winner_sig, winner_used_hires, winner_preview_unavail) = chunk_sigs
+                .get(&initial_plan.winner.id)
+                .map(|(s, hi, unavail)| (s.as_ref(), *hi, *unavail))
+                .unwrap_or((None, false, false));
 
             let mut verified_losers: Vec<ImmichDuplicateAssetDto> =
                 Vec::with_capacity(initial_plan.losers.len());
@@ -2836,21 +2873,148 @@ pub async fn run_merge_immich_duplicates_with_limit(
                         continue;
                     }
 
-                    let loser_sig = chunk_sigs.get(&loser.id).and_then(|s| s.as_ref());
+                    let (loser_sig, loser_used_hires, loser_preview_unavail) = chunk_sigs
+                        .get(&loser.id)
+                        .map(|(s, hi, unavail)| (s.as_ref(), *hi, *unavail))
+                        .unwrap_or((None, false, false));
+
+                    let loser_capture_iso = asset_capture_iso(loser);
+                    if let Some(burst_reason) = detect_burst_metadata_mismatch(
+                        &initial_plan.winner.original_file_name,
+                        winner_capture_iso.as_deref(),
+                        &loser.original_file_name,
+                        loser_capture_iso.as_deref(),
+                    ) {
+                        skipped_visual_losers += 1;
+                        let sim_opt = loser_sig.map(|l_sig| compare_signatures(w_sig, l_sig));
+                        hold_reasons.push(burst_reason.clone());
+                        loser_reports.push(loser_entry_from_sim(
+                            loser,
+                            false,
+                            sim_opt,
+                            burst_reason.clone(),
+                        ));
+                        state
+                            .emit_event(
+                                "repair",
+                                JobState::Syncing,
+                                Some(loser.original_file_name.clone()),
+                                format!(
+                                    "[{}] 연속 촬영 보호 가드로 병합 보류 ({} ↔ {}): {}",
+                                    mode_tag,
+                                    loser.original_file_name,
+                                    initial_plan.winner.original_file_name,
+                                    burst_reason
+                                ),
+                            )
+                            .await;
+                        continue;
+                    }
+
                     match loser_sig {
                         Some(l_sig) => match verify_visual_duplicate_pair(w_sig, l_sig) {
                             Ok(sim) => {
-                                verified_losers.push(loser.clone());
-                                loser_reports.push(loser_entry_from_sim(
-                                    loser,
-                                    true,
-                                    Some(sim),
-                                    format!(
-                                        "시각·비율·색감·국소 패치 검증 통과 (유사도 {:.1}%, dHash {}/64)",
-                                        sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
-                                        sim.dhash_distance
-                                    ),
-                                ));
+                                // 2nd-pass high-res preview verification when 1st pass only inspected 250px thumbnails
+                                let hi_outcome = if (winner_used_hires && loser_used_hires)
+                                    || winner_preview_unavail
+                                    || loser_preview_unavail
+                                {
+                                    HighResPreviewOutcome::PreviewUnavailable
+                                } else {
+                                    verify_pair_high_res_preview(
+                                        &immich_target,
+                                        &initial_plan.winner.id,
+                                        &loser.id,
+                                    )
+                                    .await
+                                };
+
+                                match hi_outcome {
+                                    HighResPreviewOutcome::Rejected(hi_sim, hi_reason) => {
+                                        skipped_visual_losers += 1;
+                                        let reason = format!(
+                                            "고해상도 프리뷰 정밀 비교 보류: {}",
+                                            hi_reason
+                                        );
+                                        hold_reasons.push(reason.clone());
+                                        loser_reports.push(loser_entry_from_sim(
+                                            loser,
+                                            false,
+                                            Some(hi_sim),
+                                            reason.clone(),
+                                        ));
+                                        state
+                                            .emit_event(
+                                                "repair",
+                                                JobState::Syncing,
+                                                Some(loser.original_file_name.clone()),
+                                                format!(
+                                                    "[{}] 시각·비율·텍스트 보호 가드로 병합 보류 ({} ↔ {}): {}",
+                                                    mode_tag,
+                                                    loser.original_file_name,
+                                                    initial_plan.winner.original_file_name,
+                                                    reason
+                                                ),
+                                            )
+                                            .await;
+                                    }
+                                    HighResPreviewOutcome::TransientError(err_msg) => {
+                                        skipped_visual_losers += 1;
+                                        hold_reasons.push(err_msg.clone());
+                                        loser_reports.push(loser_entry_from_sim(
+                                            loser,
+                                            false,
+                                            Some(sim),
+                                            err_msg.clone(),
+                                        ));
+                                        state
+                                            .emit_event(
+                                                "repair",
+                                                JobState::Syncing,
+                                                Some(loser.original_file_name.clone()),
+                                                format!(
+                                                    "[{}] 고해상도 프리뷰 검증 오류로 병합 보류 ({} ↔ {}): {}",
+                                                    mode_tag,
+                                                    loser.original_file_name,
+                                                    initial_plan.winner.original_file_name,
+                                                    err_msg
+                                                ),
+                                            )
+                                            .await;
+                                    }
+                                    HighResPreviewOutcome::Passed(hi_sim) => {
+                                        verified_losers.push(loser.clone());
+                                        loser_reports.push(loser_entry_from_sim(
+                                            loser,
+                                            true,
+                                            Some(hi_sim),
+                                            format!(
+                                                "고해상도 프리뷰·비율·색감·8×8 패치 정밀 검증 통과 (유사도 {:.1}%, dHash {}/64)",
+                                                hi_sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+                                                hi_sim.dhash_distance
+                                            ),
+                                        ));
+                                    }
+                                    HighResPreviewOutcome::PreviewUnavailable => {
+                                        verified_losers.push(loser.clone());
+                                        let pass_label = if winner_used_hires && loser_used_hires {
+                                            "고해상도 프리뷰·비율·색감·8×8 패치 정밀 검증 통과"
+                                        } else {
+                                            "시각·비율·색감·8×8 패치 정밀 검증 통과"
+                                        };
+                                        loser_reports.push(loser_entry_from_sim(
+                                            loser,
+                                            true,
+                                            Some(sim),
+                                            format!(
+                                                "{} (유사도 {:.1}%, dHash {}/64)",
+                                                pass_label,
+                                                sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+                                                sim.dhash_distance
+                                            ),
+                                        ));
+                                    }
+                                }
                             }
                             Err((sim, reason)) => {
                                 skipped_visual_losers += 1;
@@ -2921,7 +3085,7 @@ pub async fn run_merge_immich_duplicates_with_limit(
                         continue;
                     }
 
-                    let loser_sig = chunk_sigs.get(&loser.id).and_then(|s| s.as_ref());
+                    let loser_sig = chunk_sigs.get(&loser.id).and_then(|(s, _, _)| s.as_ref());
                     let loser_duration = parse_immich_duration_secs(loser.duration.as_deref());
                     match verify_visual_duplicate_video_pair(
                         winner_sig,

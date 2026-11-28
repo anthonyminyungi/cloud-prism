@@ -72,6 +72,8 @@ pub struct DuplicateMergeLoserEntry {
     #[serde(default)]
     pub max_patch_chroma_mae: Option<f32>,
     pub max_patch_mae: Option<f32>,
+    #[serde(default)]
+    pub p98_luma_diff: Option<f32>,
     pub aspect_ratio_diff: Option<f64>,
     pub reason: String,
 }

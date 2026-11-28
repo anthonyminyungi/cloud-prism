@@ -1221,7 +1221,7 @@
                 <button id="btnOpenDupMergeModal" class="btn" onclick="openDupMergeModal()" disabled>비교 리포트 열기</button>
               </div>
               <div class="s-metric-sub" style="margin-top: 6px;">
-                <span>Immich 중복 그룹에서 <strong>RAW 최우선 보호</strong> · 포맷 등급(<span class="mono">RAW &gt; HEIC &gt; PNG &gt; JPG</span>) · 해상도(5% 이내 동등) 기준으로 최적 원본(Winner)을 남기고, 타임라인 우선 정책으로 촬영일·앨범·GPS·태그·설명·라이브포토를 통합합니다. <strong>비율·색감·국소 색상·종횡비 적응형 텍스트 패치·동영상 재생시간/썸네일 Fail-Closed·스택 보호 가드</strong>를 통과한 항목만 자동 병합하며, 보류된 그룹은 <strong>[비교 리포트 열기]</strong>에서 좌우 비교 후 수동 병합하거나 Immich 중복 해제할 수 있습니다.</span>
+                <span>Immich 중복 그룹에서 <strong>RAW 최우선 보호</strong> · 포맷 등급(<span class="mono">RAW &gt; HEIC &gt; PNG &gt; JPG</span>) · 해상도(5% 이내 동등) 기준으로 최적 원본(Winner)을 남기고, 타임라인 우선 정책으로 촬영일·앨범·GPS·태그·설명·라이브포토를 통합합니다. <strong>연사 메타데이터(촬영시각·연번 파일명) · 0-시프트 8×8 국소 패치 · 상위 2% 미세 변화 · 2차 고해상도 프리뷰 정밀 비교 · 동영상 재생시간/썸네일 Fail-Closed · 스택 보호 가드</strong>를 통과한 항목만 자동 병합하며, 보류된 그룹은 <strong>[비교 리포트 열기]</strong>에서 좌우 비교 후 수동 병합하거나 Immich 중복 해제할 수 있습니다.</span>
               </div>
               <div id="dupMergeSummaryBar" class="audit-summary-bar" style="display:none;"></div>
             </div>
@@ -1248,7 +1248,7 @@
                 <button id="btnOpenTrashAuditModal" class="btn btn-primary" onclick="openTrashAuditModal()" disabled>비교 리포트 열기</button>
               </div>
               <div class="s-metric-sub" style="margin-top: 6px;">
-                <span>중복 병합으로 휴지통에 이동된 패자 사진(<span class="mono">IMAGE</span>)에 대해 활성 사진첩(타임라인+보관함)에 동등 이상 화질의 원본이 살아 있는지 역검증합니다. 자동 일괄 삭제는 <strong>중복 확인됨</strong> 항목만 대상으로 하며 동영상(<span class="mono">VIDEO</span>)은 자동 삭제에서 제외됩니다. 유사본 없음(단독 삭제본)을 포함한 모든 항목은 <strong>[비교 리포트 열기]</strong> 팝업에서 좌우 비교 후 직접 <strong>[영구 삭제]</strong>하거나 <strong>[사진첩으로 복원]</strong>할 수 있습니다.</span>
+                <span>중복 병합으로 휴지통에 이동된 패자 사진(<span class="mono">IMAGE</span>)에 대해 활성 사진첩(타임라인+보관함)에 동등 이상 화질의 동일 원본이 살아 있는지 <strong>엄격 시각 기준(0-시프트 8×8 패치 · 상위 2% 미세 변화 · 2차 고해상도 프리뷰 · 연사 메타데이터 가드)</strong>으로 역검증합니다. 자동 일괄 삭제는 <strong>중복 확인됨</strong> 항목만 대상으로 하며 동영상(<span class="mono">VIDEO</span>)은 자동 삭제에서 제외됩니다. 유사본 없음(단독 삭제본)을 포함한 모든 항목은 <strong>[비교 리포트 열기]</strong> 팝업에서 좌우 비교 후 직접 <strong>[영구 삭제]</strong>하거나 <strong>[사진첩으로 복원]</strong>할 수 있습니다.</span>
               </div>
               <div id="trashAuditSummaryBar" class="audit-summary-bar" style="display:none;"></div>
             </div>
@@ -3009,6 +3009,9 @@
         if (entry.max_patch_mae !== null && entry.max_patch_mae !== undefined) {
           metricParts.push(`국소차 ${(Number(entry.max_patch_mae) * 100).toFixed(1)}%`);
         }
+        if (entry.p98_luma_diff !== null && entry.p98_luma_diff !== undefined) {
+          metricParts.push(`상위2%차 ${(Number(entry.p98_luma_diff) * 100).toFixed(1)}%`);
+        }
         if (entry.aspect_ratio_diff !== null && entry.aspect_ratio_diff !== undefined) {
           metricParts.push(`비율차 ${(Number(entry.aspect_ratio_diff) * 100).toFixed(1)}%`);
         }
@@ -3455,6 +3458,9 @@
         }
         if (l.max_patch_mae !== null && l.max_patch_mae !== undefined) {
           parts.push(`국소차 ${(Number(l.max_patch_mae) * 100).toFixed(1)}%`);
+        }
+        if (l.p98_luma_diff !== null && l.p98_luma_diff !== undefined) {
+          parts.push(`상위2%차 ${(Number(l.p98_luma_diff) * 100).toFixed(1)}%`);
         }
         if (l.aspect_ratio_diff !== null && l.aspect_ratio_diff !== undefined) {
           parts.push(`비율차 ${(Number(l.aspect_ratio_diff) * 100).toFixed(1)}%`);

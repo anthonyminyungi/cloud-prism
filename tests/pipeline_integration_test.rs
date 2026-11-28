@@ -3244,6 +3244,7 @@ async fn test_audit_immich_trash_stop_during_reverify_skips_destructive_delete()
     let mut seeded = TrashAuditReport {
         generated_at: "2026-11-27T12:00:00Z".to_string(),
         immich_url: cfg.immich_url.clone(),
+        policy_version: mybox_immich_sync::trash_audit::TRASH_AUDIT_POLICY_VERSION,
         summary: TrashAuditSummary::default(),
         entries: vec![
             TrashAuditEntry {
@@ -3272,6 +3273,7 @@ async fn test_audit_immich_trash_stop_during_reverify_skips_destructive_delete()
                 similarity_score: Some(0.99),
                 chroma_mae: Some(0.0),
                 max_patch_mae: Some(0.0),
+                p98_luma_diff: Some(0.0),
                 aspect_ratio_diff: Some(0.0),
                 reason: "ok".to_string(),
             },
@@ -3301,6 +3303,7 @@ async fn test_audit_immich_trash_stop_during_reverify_skips_destructive_delete()
                 similarity_score: Some(0.99),
                 chroma_mae: Some(0.0),
                 max_patch_mae: Some(0.0),
+                p98_luma_diff: Some(0.0),
                 aspect_ratio_diff: Some(0.0),
                 reason: "ok".to_string(),
             },
@@ -4648,4 +4651,686 @@ async fn test_takeout_reconcile_edge_cases_incomplete_cache_winner_error_and_ret
         err_res.is_err(),
         "Transient get_asset_detail failure must propagate error instead of overwriting metadata"
     );
+}
+
+#[tokio::test]
+async fn test_strict_burst_guard_and_second_pass_high_res_preview_in_merge_and_trash_audit() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use mybox_immich_sync::pipeline::run_merge_immich_duplicates;
+    use mybox_immich_sync::trash_audit::{run_audit_immich_trash_with_limit, TrashAuditVerdict};
+    use std::io::Cursor;
+    use wiremock::matchers::{body_partial_json, query_param};
+
+    fn encode(img: &RgbImage, fmt: ImageFormat) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, fmt).unwrap();
+        buf.into_inner()
+    }
+
+    fn make_base_scene(w: u32, h: u32) -> RgbImage {
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w.max(1) as f32;
+                let fy = y as f32 / h.max(1) as f32;
+                let (r, g, b) = if fy < 0.4 {
+                    (40, (110.0 + fy * 140.0) as u8, 220)
+                } else if fx < 0.5 {
+                    (200, 65, 50)
+                } else {
+                    (45, 165, 70)
+                };
+                img.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        img
+    }
+
+    // Identical low-res thumbnails (160x120), but high-res preview (320x240) has a localized pose/expression diff
+    let thumb_same = encode(&make_base_scene(160, 120), ImageFormat::Png);
+    let preview_base = make_base_scene(320, 240);
+    let mut preview_micro_diff = preview_base.clone();
+    for y in 108..124 {
+        for x in 148..164 {
+            preview_micro_diff.put_pixel(x, y, Rgb([245, 240, 230]));
+        }
+    }
+    let preview_a_png = encode(&preview_base, ImageFormat::Png);
+    let preview_b_diff_png = encode(&preview_micro_diff, ImageFormat::Png);
+
+    let mock_server = MockServer::start().await;
+
+    // 1. Duplicate Smart-Merge (#3):
+    //    - Group 1 (`dup-burst-seq`): identical thumbs/previews, but sequential filenames IMG_5001 vs IMG_5002 -> HELD BACK
+    //    - Group 2 (`dup-hires-diff`): identical low-res thumbnail, but micro-diff in size=preview -> HELD BACK by 2nd-pass preview
+    Mock::given(method("GET"))
+        .and(path("/api/duplicates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "duplicateId": "dup-burst-seq",
+                "assets": [
+                    {
+                        "id": "seq-win",
+                        "originalFileName": "IMG_5001.heic",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2000000, "dateTimeOriginal": "2025-06-01T10:00:00Z" }
+                    },
+                    {
+                        "id": "seq-lose",
+                        "originalFileName": "IMG_5002.heic",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1900000, "dateTimeOriginal": "2025-06-01T10:00:00Z" }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-hires-diff",
+                "assets": [
+                    {
+                        "id": "hi-win",
+                        "originalFileName": "IMG_6000.heic",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2000000, "dateTimeOriginal": "2025-06-02T10:00:00Z" }
+                    },
+                    {
+                        "id": "hi-lose",
+                        "originalFileName": "IMG_6000.jpg",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1800000, "dateTimeOriginal": "2025-06-02T10:00:00Z" }
+                    }
+                ]
+            }
+        ])))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/albums"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&mock_server)
+        .await;
+
+    for aid in ["seq-win", "seq-lose", "hi-win", "hi-lose"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "thumbnail"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(thumb_same.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/assets/hi-win/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(preview_a_png.clone(), "image/png"))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/hi-lose/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(preview_b_diff_png.clone(), "image/png"),
+        )
+        .mount(&mock_server)
+        .await;
+
+    // Neither group should be auto-trashed!
+    Mock::given(method("DELETE"))
+        .and(path("/api/assets"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let db = CheckpointDB::connect(":memory:").await.unwrap();
+    let cfg = AppConfig {
+        db_path: tmp.path().join("strict_guard.db").to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "secret-key".to_string(),
+        rate_limit_rps: 200.0,
+        max_retries: 1,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    let merged = run_merge_immich_duplicates(state.clone(), cfg.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        merged, 0,
+        "both burst-sequential and high-res preview mismatch groups must be held back"
+    );
+
+    let merge_report = state
+        .duplicate_merge_report
+        .read()
+        .await
+        .clone()
+        .unwrap();
+    assert_eq!(merge_report.summary.held_back_groups, 2);
+    let seq_entry = merge_report
+        .entries
+        .iter()
+        .find(|e| e.duplicate_id == "dup-burst-seq")
+        .unwrap();
+    assert!(seq_entry.reason.contains("연속 촬영(연사) 의심"));
+    let hi_entry = merge_report
+        .entries
+        .iter()
+        .find(|e| e.duplicate_id == "dup-hires-diff")
+        .unwrap();
+    assert!(hi_entry.reason.contains("고해상도 프리뷰 정밀 비교 보류"));
+
+    // 2. Trash Reverse-Audit (#5):
+    //    - `t-burst-time`: same thumbnail, 5s capture-time diff -> NeedsReview
+    //    - `t-hires-diff`: same thumbnail & name, subtle micro-diff in size=preview -> downgraded to NeedsReview
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "withDeleted": true,
+            "visibility": "archive"
+        })))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "withDeleted": true })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "t-burst-time",
+                        "originalFileName": "media_0.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-t-burst",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1500000, "dateTimeOriginal": "2025-07-01T10:00:05Z" }
+                    },
+                    {
+                        "id": "t-hires-diff",
+                        "originalFileName": "IMG_7777.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-t-hires",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1500000, "dateTimeOriginal": "2025-07-02T10:00:00Z" }
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "isTrashed": false,
+            "type": "IMAGE",
+            "visibility": "archive"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "isTrashed": false,
+            "type": "IMAGE"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "a-burst-time",
+                        "originalFileName": "media_0.jpg",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-t-burst",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1600000, "dateTimeOriginal": "2025-07-01T10:00:00Z" }
+                    },
+                    {
+                        "id": "a-hires-diff",
+                        "originalFileName": "IMG_7777.heic",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-t-hires",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1800000, "dateTimeOriginal": "2025-07-02T10:00:00Z" }
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/smart"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&mock_server)
+        .await;
+
+    for aid in ["t-burst-time", "a-burst-time", "t-hires-diff", "a-hires-diff"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "thumbnail"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(thumb_same.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/assets/t-hires-diff/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(preview_b_diff_png, "image/png"))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/a-hires-diff/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(preview_a_png, "image/png"))
+        .mount(&mock_server)
+        .await;
+
+    let safe_found = run_audit_immich_trash_with_limit(state.clone(), cfg, true, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        safe_found, 0,
+        "neither burst-timestamp nor preview-diff trashed photo should be classified SafeDuplicate"
+    );
+
+    let audit_report = state.trash_audit_report.read().await.clone().unwrap();
+    assert_eq!(audit_report.summary.needs_review, 2);
+    let e_burst = audit_report
+        .entries
+        .iter()
+        .find(|e| e.trashed.id == "t-burst-time")
+        .unwrap();
+    assert_eq!(e_burst.verdict, TrashAuditVerdict::NeedsReview);
+    assert!(e_burst.reason.contains("촬영시각 5초 차이"));
+    let e_hi = audit_report
+        .entries
+        .iter()
+        .find(|e| e.trashed.id == "t-hires-diff")
+        .unwrap();
+    assert_eq!(e_hi.verdict, TrashAuditVerdict::NeedsReview);
+    assert!(e_hi.reason.contains("고해상도 프리뷰 정밀 비교에서 미세 차이 감지"));
+}
+
+#[tokio::test]
+async fn test_preview_transient_500_fails_closed_positive_preview_passes_and_legacy_report_rescans() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use mybox_immich_sync::pipeline::run_merge_immich_duplicates;
+    use mybox_immich_sync::trash_audit::{
+        run_audit_immich_trash_with_limit, TrashAuditAssetSummary, TrashAuditEntry,
+        TrashAuditReport, TrashAuditResolution, TrashAuditSummary, TrashAuditVerdict,
+        TRASH_AUDIT_POLICY_VERSION,
+    };
+    use std::io::Cursor;
+    use wiremock::matchers::{body_json, body_partial_json, query_param};
+
+    fn encode(img: &RgbImage, fmt: ImageFormat) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, fmt).unwrap();
+        buf.into_inner()
+    }
+
+    fn make_scene(w: u32, h: u32) -> RgbImage {
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w.max(1) as f32;
+                let fy = y as f32 / h.max(1) as f32;
+                let (r, g, b) = if fy < 0.4 {
+                    (40, (110.0 + fy * 140.0) as u8, 220)
+                } else if fx < 0.5 {
+                    (200, 65, 50)
+                } else {
+                    (45, 165, 70)
+                };
+                img.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        img
+    }
+
+    let thumb_png = encode(&make_scene(160, 120), ImageFormat::Png);
+    let preview_png = encode(&make_scene(320, 240), ImageFormat::Png);
+    let preview_jpg = encode(&make_scene(320, 240), ImageFormat::Jpeg);
+
+    let mock_server = MockServer::start().await;
+
+    // 1. Step #3:
+    //    - `dup-ok-hi`: passes both thumbnail & high-res preview -> auto-merged!
+    //    - `dup-500-hi`: passes thumbnail, preview returns HTTP 500 -> Fail-Closed (HELD BACK)!
+    Mock::given(method("GET"))
+        .and(path("/api/duplicates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "duplicateId": "dup-ok-hi",
+                "assets": [
+                    {
+                        "id": "ok-win",
+                        "originalFileName": "IMG_8100.heic",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2000000 }
+                    },
+                    {
+                        "id": "ok-lose",
+                        "originalFileName": "IMG_8100.jpg",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1500000 }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-500-hi",
+                "assets": [
+                    {
+                        "id": "err-win",
+                        "originalFileName": "IMG_8200.heic",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2000000 }
+                    },
+                    {
+                        "id": "err-lose",
+                        "originalFileName": "IMG_8200.jpg",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1500000 }
+                    }
+                ]
+            }
+        ])))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/albums"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&mock_server)
+        .await;
+
+    for aid in ["ok-win", "ok-lose", "err-win", "err-lose"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "thumbnail"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(thumb_png.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/assets/ok-win/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(preview_png.clone(), "image/png"))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/ok-lose/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(preview_jpg.clone(), "image/jpeg"))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/err-win/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/err-lose/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(preview_jpg.clone(), "image/jpeg"))
+        .mount(&mock_server)
+        .await;
+
+    // Only `ok-lose` is trashed; `err-lose` must be Fail-Closed held back!
+    Mock::given(method("DELETE"))
+        .and(path("/api/assets"))
+        .and(body_json(json!({ "ids": ["ok-lose"], "force": false })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let db = CheckpointDB::connect(":memory:").await.unwrap();
+    let cfg = AppConfig {
+        db_path: tmp.path().join("fail_closed.db").to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "secret-key".to_string(),
+        rate_limit_rps: 200.0,
+        max_retries: 0,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    let merged = run_merge_immich_duplicates(state.clone(), cfg.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(merged, 1);
+
+    let merge_rep = state.duplicate_merge_report.read().await.clone().unwrap();
+    let ok_entry = merge_rep
+        .entries
+        .iter()
+        .find(|e| e.duplicate_id == "dup-ok-hi")
+        .unwrap();
+    assert!(ok_entry.losers[0].reason.contains("고해상도 프리뷰"));
+    assert!(ok_entry.losers[0].p98_luma_diff.is_some());
+
+    let err_entry = merge_rep
+        .entries
+        .iter()
+        .find(|e| e.duplicate_id == "dup-500-hi")
+        .unwrap();
+    assert!(!err_entry.losers[0].verified);
+    assert!(err_entry.reason.contains("Fail-Closed"));
+
+    // 2. Step #5: Seed a legacy pre-upgrade report (policy_version = 0) with a stale SafeDuplicate.
+    //    Execute mode MUST NOT reuse it; it must run a fresh scan where `t-500` fails closed (NeedsReview)
+    //    and `t-ok` passes high-res preview (SafeDuplicate -> deleted).
+    let mut legacy_report = TrashAuditReport {
+        generated_at: "2026-11-01T00:00:00Z".to_string(),
+        immich_url: cfg.immich_url.clone(),
+        policy_version: 0,
+        summary: TrashAuditSummary::default(),
+        entries: vec![TrashAuditEntry {
+            trashed: TrashAuditAssetSummary {
+                id: "stale-burst-id".to_string(),
+                original_file_name: "IMG_0001.jpg".to_string(),
+                width: Some(1000),
+                height: Some(1000),
+                file_size: Some(100_000),
+                capture_time: None,
+                duplicate_id: None,
+            },
+            matched: Some(TrashAuditAssetSummary {
+                id: "stale-match-id".to_string(),
+                original_file_name: "IMG_0002.jpg".to_string(),
+                width: Some(1000),
+                height: Some(1000),
+                file_size: Some(100_000),
+                capture_time: None,
+                duplicate_id: None,
+            }),
+            verdict: TrashAuditVerdict::SafeDuplicate,
+            resolution: TrashAuditResolution::Pending,
+            match_source: Some("duplicate_id".to_string()),
+            dhash_distance: Some(5),
+            similarity_score: Some(0.965),
+            chroma_mae: Some(0.01),
+            max_patch_mae: Some(0.05),
+            p98_luma_diff: None,
+            aspect_ratio_diff: Some(0.0),
+            reason: "stale pre-upgrade verdict".to_string(),
+        }],
+    };
+    legacy_report.recompute_summary();
+    *state.trash_audit_report.write().await = Some(legacy_report);
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "withDeleted": true, "visibility": "archive" })))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "withDeleted": true })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "t-ok",
+                        "originalFileName": "IMG_9100.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-t-ok",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1500000 }
+                    },
+                    {
+                        "id": "t-500",
+                        "originalFileName": "IMG_9200.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-t-500",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1500000 }
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "isTrashed": false, "type": "IMAGE", "visibility": "archive" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "isTrashed": false, "type": "IMAGE" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "a-ok",
+                        "originalFileName": "IMG_9100.heic",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-t-ok",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2000000 }
+                    },
+                    {
+                        "id": "a-500",
+                        "originalFileName": "IMG_9200.heic",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-t-500",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2000000 }
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/search/smart"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&mock_server)
+        .await;
+
+    for aid in ["t-ok", "a-ok", "t-500", "a-500"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "thumbnail"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(thumb_png.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/assets/t-ok/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(preview_jpg, "image/jpeg"))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/a-ok/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(preview_png.clone(), "image/png"))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/t-500/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/a-500/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(preview_png, "image/png"))
+        .mount(&mock_server)
+        .await;
+
+    // Reverify endpoints for fresh-scanned `t-ok` -> `a-ok`
+    Mock::given(method("GET"))
+        .and(path("/api/assets/t-ok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "t-ok", "isTrashed": true })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/a-ok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "a-ok", "isTrashed": false })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/assets"))
+        .and(body_json(json!({ "ids": ["t-ok"], "force": true })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let deleted = run_audit_immich_trash_with_limit(state.clone(), cfg, false, None)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1, "legacy report must rescan; only t-ok passes high-res preview");
+
+    let fresh_rep = state.trash_audit_report.read().await.clone().unwrap();
+    assert_eq!(fresh_rep.policy_version, TRASH_AUDIT_POLICY_VERSION);
+    let e_ok = fresh_rep
+        .entries
+        .iter()
+        .find(|e| e.trashed.id == "t-ok")
+        .unwrap();
+    assert_eq!(e_ok.verdict, TrashAuditVerdict::SafeDuplicate);
+    assert!(e_ok.reason.contains("고해상도 프리뷰 정밀 검증 통과"));
+    assert!(e_ok.p98_luma_diff.is_some());
+
+    let e_500 = fresh_rep
+        .entries
+        .iter()
+        .find(|e| e.trashed.id == "t-500")
+        .unwrap();
+    assert_eq!(e_500.verdict, TrashAuditVerdict::NeedsReview);
+    assert!(e_500.reason.contains("Fail-Closed"));
 }
