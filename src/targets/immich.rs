@@ -45,6 +45,263 @@ where
     Ok(opt.unwrap_or_default())
 }
 
+fn deserialize_vec_skip_nulls<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Vec<Option<T>>>::deserialize(deserializer)?;
+    Ok(opt
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+fn deserialize_opt_i64_lossy<'de, D>(deserializer: D) -> std::result::Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(match v {
+        serde_json::Value::Number(n) => n.as_i64().or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite() && *f >= i64::MIN as f64 && *f <= i64::MAX as f64)
+                .map(|f| f.round() as i64)
+        }),
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            t.parse::<i64>().ok().or_else(|| {
+                t.parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite() && *f >= i64::MIN as f64 && *f <= i64::MAX as f64)
+                    .map(|f| f.round() as i64)
+            })
+        }
+        _ => None,
+    })
+}
+
+fn deserialize_opt_i32_lossy<'de, D>(deserializer: D) -> std::result::Result<Option<i32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = deserialize_opt_i64_lossy(deserializer)?;
+    Ok(opt.and_then(|v| i32::try_from(v).ok()))
+}
+
+fn deserialize_opt_f64_lossy<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(match v {
+        serde_json::Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+        serde_json::Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite()),
+        _ => None,
+    })
+}
+
+fn deserialize_usize_lossy<'de, D>(deserializer: D) -> std::result::Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(match v {
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .and_then(|u| usize::try_from(u).ok())
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0 && *f <= usize::MAX as f64)
+                    .map(|f| f.round() as usize)
+            })
+            .unwrap_or(0),
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            t.parse::<usize>()
+                .ok()
+                .or_else(|| {
+                    t.parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite() && *f >= 0.0 && *f <= usize::MAX as f64)
+                        .map(|f| f.round() as usize)
+                })
+                .unwrap_or(0)
+        }
+        _ => 0,
+    })
+}
+
+/// Fault-tolerant deserializer for Immich `duration`:
+/// - Immich v1/v2 returns formatted strings like `"0:01:23.500000"` or `"0:00:00.00000"`.
+/// - Immich v3+ returns integer/float milliseconds (`number | null`, e.g. `83500`, `0`, `null`).
+///
+/// Numeric milliseconds are normalized into canonical decimal seconds string so
+/// `parse_immich_duration_secs` and round-trip JSON serialization remain consistent.
+fn deserialize_immich_duration_opt<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    match v {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(ms) = n.as_f64() {
+                if ms.is_finite() && ms > 0.0 {
+                    return Ok(Some(format!("{:.6}", ms / 1000.0)));
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Fault-tolerant deserializer for Immich `stack`:
+/// - Immich v2/v3 object `{ id, assetCount, primaryAssetId }` (tolerating numeric/float/string `assetCount`)
+/// - Legacy Immich v1 array `[]` or `[AssetResponseDto, ...]`
+/// - String UUID or `null`
+fn deserialize_immich_stack_opt<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<ImmichAssetStackDto>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    match v {
+        serde_json::Value::Object(map) => {
+            let id = map
+                .get("id")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            if id.is_empty() {
+                return Ok(None);
+            }
+            let asset_count = map
+                .get("assetCount")
+                .and_then(|x| match x {
+                    serde_json::Value::Number(n) => n
+                        .as_u64()
+                        .and_then(|u| usize::try_from(u).ok())
+                        .or_else(|| {
+                            n.as_f64()
+                                .filter(|f| f.is_finite() && *f >= 0.0 && *f <= usize::MAX as f64)
+                                .map(|f| f.round() as usize)
+                        }),
+                    serde_json::Value::String(s) => s.trim().parse::<usize>().ok(),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let primary_asset_id = map
+                .get("primaryAssetId")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Ok(Some(ImmichAssetStackDto {
+                id,
+                asset_count,
+                primary_asset_id,
+            }))
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(ImmichAssetStackDto {
+                    id: trimmed.to_string(),
+                    asset_count: 0,
+                    primary_asset_id: None,
+                }))
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            if arr.is_empty() {
+                Ok(None)
+            } else {
+                let first_id = arr
+                    .first()
+                    .and_then(|x| x.get("id"))
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("legacy-stack");
+                Ok(Some(ImmichAssetStackDto {
+                    id: first_id.to_string(),
+                    asset_count: arr.len(),
+                    primary_asset_id: None,
+                }))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn deserialize_opt_string_lossy<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(match v {
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    })
+}
+
+fn json_error_snippet(body: &[u8], column: usize) -> String {
+    let text = String::from_utf8_lossy(body);
+    if text.is_empty() {
+        return String::new();
+    }
+    let center = column.saturating_sub(1).min(text.len());
+    let mut start = center.saturating_sub(60);
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (center + 60).min(text.len());
+    while end < text.len() && !text.is_char_boundary(end) {
+        end += 1;
+    }
+    text[start..end].replace(['\r', '\n'], " ")
+}
+
+async fn decode_json_response<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    label: &str,
+) -> Result<T> {
+    let body = resp.bytes().await.map_err(|e| {
+        anyhow!(
+            "{} 응답 본문 수신 실패: {}",
+            label,
+            crate::limiter::format_error_chain(&e)
+        )
+    })?;
+    serde_json::from_slice(&body).map_err(|e| {
+        let snippet = json_error_snippet(&body, e.column());
+        anyhow!("{} JSON 파싱 실패: {} (근처: {:?})", label, e, snippet)
+    })
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImmichAlbumSummaryDto {
@@ -52,7 +309,7 @@ pub struct ImmichAlbumSummaryDto {
     pub id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub album_name: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_usize_lossy")]
     pub asset_count: usize,
 }
 
@@ -63,9 +320,9 @@ pub struct ImmichAlbumDetailDto {
     pub id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub album_name: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_usize_lossy")]
     pub asset_count: usize,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_vec_skip_nulls")]
     pub assets: Vec<ImmichAlbumAsset>,
 }
 
@@ -74,7 +331,7 @@ pub struct ImmichAlbumDetailDto {
 pub struct ImmichAlbumAsset {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
     pub device_asset_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub original_file_name: String,
@@ -91,14 +348,14 @@ pub struct ImmichAlbumAsset {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ImmichSearchMetadataResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     assets: ImmichSearchAssetPage,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ImmichSearchAssetPage {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_vec_skip_nulls")]
     items: Vec<ImmichAlbumAsset>,
     #[serde(default)]
     next_page: Option<serde_json::Value>,
@@ -107,14 +364,14 @@ struct ImmichSearchAssetPage {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ImmichFullSearchMetadataResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     assets: ImmichFullSearchAssetPage,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ImmichFullSearchAssetPage {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_vec_skip_nulls")]
     items: Vec<ImmichDuplicateAssetDto>,
     #[serde(default)]
     next_page: Option<serde_json::Value>,
@@ -139,31 +396,31 @@ pub struct ImmichTagDto {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImmichExifInfoDto {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_i64_lossy")]
     pub file_size_in_byte: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_i64_lossy")]
     pub exif_image_width: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_i64_lossy")]
     pub exif_image_height: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
     pub make: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
     pub model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
     pub lens_model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
     pub date_time_original: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
     pub modify_date: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
     pub time_zone: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_f64_lossy")]
     pub latitude: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_f64_lossy")]
     pub longitude: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_i32_lossy")]
     pub rating: Option<i32>,
 }
 
@@ -172,7 +429,7 @@ pub struct ImmichExifInfoDto {
 pub struct ImmichAssetStackDto {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_usize_lossy")]
     pub asset_count: usize,
     #[serde(default)]
     pub primary_asset_id: Option<String>,
@@ -183,9 +440,9 @@ pub struct ImmichAssetStackDto {
 pub struct ImmichDuplicateAssetDto {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
     pub device_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
     pub device_asset_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub original_file_name: String,
@@ -195,11 +452,11 @@ pub struct ImmichDuplicateAssetDto {
     pub file_created_at: Option<String>,
     #[serde(default)]
     pub file_modified_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub is_favorite: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub is_archived: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub is_trashed: bool,
     #[serde(default)]
     pub visibility: Option<String>,
@@ -213,17 +470,17 @@ pub struct ImmichDuplicateAssetDto {
     pub live_photo_video_id: Option<String>,
     #[serde(default)]
     pub thumbhash: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub is_offline: bool,
     #[serde(default, rename = "type")]
     pub asset_type: Option<String>,
     #[serde(default)]
     pub original_mime_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_immich_duration_opt")]
     pub duration: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_immich_stack_opt")]
     pub stack: Option<ImmichAssetStackDto>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_vec_skip_nulls")]
     pub tags: Vec<ImmichTagDto>,
     #[serde(default)]
     pub exif_info: Option<ImmichExifInfoDto>,
@@ -234,7 +491,7 @@ pub struct ImmichDuplicateAssetDto {
 pub struct ImmichDuplicateGroupDto {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub duplicate_id: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_vec_skip_nulls")]
     pub assets: Vec<ImmichDuplicateAssetDto>,
 }
 
@@ -984,9 +1241,9 @@ struct AssetUploadResponse {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ImmichAssetStatusDto {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     is_trashed: bool,
     #[serde(default)]
     checksum: Option<String>,
@@ -1446,7 +1703,8 @@ impl ImmichTarget {
             ));
         }
 
-        let mut albums: Vec<ImmichAlbumSummaryDto> = resp.json().await?;
+        let mut albums: Vec<ImmichAlbumSummaryDto> =
+            decode_json_response(resp, "Immich 앨범 목록 조회").await?;
         let target_lower = album_name.trim().to_lowercase();
 
         let mut matched_albums: Vec<ImmichAlbumSummaryDto> = albums
@@ -1524,13 +1782,21 @@ impl ImmichTarget {
             ));
         }
 
-        let detail: ImmichAlbumDetailDto = detail_resp.json().await?;
+        let detail: ImmichAlbumDetailDto =
+            decode_json_response(detail_resp, &format!("Immich 앨범 상세 조회({})", album_id))
+                .await?;
         let mut album_assets = detail.assets;
+        let mut search_fallback_err: Option<anyhow::Error> = None;
 
         if album_assets.is_empty() {
-            if let Ok(search_assets) = self.fetch_album_assets_via_search(album_id).await {
-                if !search_assets.is_empty() {
-                    album_assets = search_assets;
+            match self.fetch_album_assets_via_search(album_id).await {
+                Ok(search_assets) => {
+                    if !search_assets.is_empty() {
+                        album_assets = search_assets;
+                    }
+                }
+                Err(err) => {
+                    search_fallback_err = Some(err);
                 }
             }
         }
@@ -1540,6 +1806,14 @@ impl ImmichTarget {
                 if !tl_assets.is_empty() {
                     album_assets = tl_assets;
                 }
+            }
+        }
+
+        // In Immich v3+, `GET /api/albums/:id` omits `assets` and relies on search fallback.
+        // Never silently return an empty list for a non-empty album when the search fallback errored.
+        if album_assets.is_empty() && detail.asset_count > 0 {
+            if let Some(err) = search_fallback_err {
+                return Err(err);
             }
         }
 
@@ -1574,7 +1848,11 @@ impl ImmichTarget {
                 break;
             }
 
-            let dto: ImmichSearchMetadataResponse = resp.json().await?;
+            let dto: ImmichSearchMetadataResponse = decode_json_response(
+                resp,
+                &format!("Immich 앨범 자산 검색({}, page={})", album_id, page),
+            )
+            .await?;
             let count = dto.assets.items.len();
             all_items.extend(dto.assets.items);
 
@@ -1753,7 +2031,8 @@ impl ImmichTarget {
             ));
         }
 
-        let dto: ImmichFullSearchMetadataResponse = resp.json().await?;
+        let dto: ImmichFullSearchMetadataResponse =
+            decode_json_response(resp, &format!("Immich 메타데이터 검색(page={})", page)).await?;
         let items = dto.assets.items;
         let next_page = dto
             .assets
@@ -1811,7 +2090,8 @@ impl ImmichTarget {
             ));
         }
 
-        let dto: ImmichFullSearchMetadataResponse = resp.json().await?;
+        let dto: ImmichFullSearchMetadataResponse =
+            decode_json_response(resp, &format!("Immich 메타데이터 검색(page={})", page)).await?;
         let items = dto.assets.items;
         let next_page = dto
             .assets
@@ -1869,7 +2149,8 @@ impl ImmichTarget {
             ));
         }
 
-        let dto: ImmichFullSearchMetadataResponse = resp.json().await?;
+        let dto: ImmichFullSearchMetadataResponse =
+            decode_json_response(resp, &format!("Immich 메타데이터 검색(page={})", page)).await?;
         let items = dto.assets.items;
         let next_page = dto
             .assets
@@ -1927,7 +2208,8 @@ impl ImmichTarget {
             ));
         }
 
-        let dto: ImmichFullSearchMetadataResponse = resp.json().await?;
+        let dto: ImmichFullSearchMetadataResponse =
+            decode_json_response(resp, &format!("Immich 메타데이터 검색(page={})", page)).await?;
         let items = dto.assets.items;
         let next_page = dto
             .assets
@@ -1984,7 +2266,11 @@ impl ImmichTarget {
             ));
         }
 
-        let dto: ImmichFullSearchMetadataResponse = resp.json().await?;
+        let dto: ImmichFullSearchMetadataResponse = decode_json_response(
+            resp,
+            &format!("Immich Smart Search({})", query_asset_id),
+        )
+        .await?;
         if dto.assets.items.is_empty() {
             Ok(SmartSearchOutcome::UnsupportedOrEmpty)
         } else {
@@ -2016,7 +2302,8 @@ impl ImmichTarget {
             ));
         }
 
-        let dto: ImmichDuplicateAssetDto = resp.json().await?;
+        let dto: ImmichDuplicateAssetDto =
+            decode_json_response(resp, &format!("Immich 자산 상세 조회({})", asset_id)).await?;
         Ok(Some(dto))
     }
 
@@ -2253,7 +2540,8 @@ impl ImmichTarget {
             ));
         }
 
-        let groups: Vec<ImmichDuplicateGroupDto> = resp.json().await?;
+        let groups: Vec<ImmichDuplicateGroupDto> =
+            decode_json_response(resp, "Immich 중복 목록 조회").await?;
         Ok(groups)
     }
 
@@ -2306,7 +2594,9 @@ impl ImmichTarget {
             ));
         }
 
-        let albums: Vec<ImmichAlbumSummaryDto> = resp.json().await?;
+        let albums: Vec<ImmichAlbumSummaryDto> =
+            decode_json_response(resp, &format!("Immich 자산 소속 앨범 조회({})", asset_id))
+                .await?;
         Ok(albums)
     }
 
@@ -2366,7 +2656,8 @@ impl ImmichTarget {
             ));
         }
 
-        let mut albums: Vec<ImmichAlbumSummaryDto> = resp.json().await?;
+        let mut albums: Vec<ImmichAlbumSummaryDto> =
+            decode_json_response(resp, "Immich 앨범 목록 조회").await?;
         let mut seen_ids: std::collections::HashSet<String> =
             albums.iter().map(|a| a.id.clone()).collect();
 
@@ -2463,7 +2754,8 @@ impl ImmichTarget {
             ));
         }
 
-        let created: ImmichAlbumSummaryDto = resp.json().await?;
+        let created: ImmichAlbumSummaryDto =
+            decode_json_response(resp, &format!("Immich 앨범('{}') 생성", clean_name)).await?;
         if created.id.trim().is_empty() {
             return Err(anyhow!(
                 "Immich 앨범('{}') 생성 응답에 ID가 없습니다.",
@@ -3672,5 +3964,118 @@ mod tests {
         assert_eq!(plan.winner.id, "win-10mp-jpg");
         assert_eq!(plan.loser_ids, vec!["lose-98mp-heic".to_string()]);
         assert_eq!(plan.metadata_update.is_favorite, Some(true));
+    }
+
+    #[test]
+    fn test_immich_v3_numeric_duration_and_flexible_stack_deserialization() {
+        let raw = r#"[
+            {
+                "duplicateId": "dup-v3",
+                "assets": [
+                    {
+                        "id": "vid-v3-ms",
+                        "originalFileName": "CLIP_V3.mp4",
+                        "type": "VIDEO",
+                        "duration": 83500,
+                        "stack": { "id": "stack-1", "assetCount": "2", "primaryAssetId": "vid-v3-ms" }
+                    },
+                    {
+                        "id": "img-v3-zero",
+                        "originalFileName": "IMG_V3.heic",
+                        "type": "IMAGE",
+                        "duration": 0,
+                        "stack": []
+                    },
+                    {
+                        "id": "vid-v2-str",
+                        "originalFileName": "CLIP_V2.mp4",
+                        "type": "VIDEO",
+                        "duration": "0:01:23.500000",
+                        "stack": [{ "id": "legacy-primary" }]
+                    },
+                    {
+                        "id": "img-null",
+                        "originalFileName": "IMG_NULL.jpg",
+                        "type": "IMAGE",
+                        "duration": null,
+                        "stack": null
+                    }
+                ]
+            }
+        ]"#;
+
+        let groups: Vec<ImmichDuplicateGroupDto> = serde_json::from_str(raw).unwrap();
+        assert_eq!(groups.len(), 1);
+        let assets = &groups[0].assets;
+        assert_eq!(assets.len(), 4);
+
+        let d_v3 = parse_immich_duration_secs(assets[0].duration.as_deref()).unwrap();
+        assert!((d_v3 - 83.5).abs() < 1e-6);
+        assert_eq!(asset_stack_id(&assets[0]), Some("stack-1"));
+        assert_eq!(assets[0].stack.as_ref().unwrap().asset_count, 2);
+
+        assert_eq!(parse_immich_duration_secs(assets[1].duration.as_deref()), None);
+        assert_eq!(asset_stack_id(&assets[1]), None);
+
+        let d_v2 = parse_immich_duration_secs(assets[2].duration.as_deref()).unwrap();
+        assert!((d_v2 - 83.5).abs() < 1e-6);
+        assert_eq!(asset_stack_id(&assets[2]), Some("legacy-primary"));
+
+        assert_eq!(parse_immich_duration_secs(assets[3].duration.as_deref()), None);
+        assert_eq!(asset_stack_id(&assets[3]), None);
+
+        // Round-trip serialization/deserialization must preserve duration (seconds) and stack
+        let roundtrip_json = serde_json::to_string(&groups).unwrap();
+        let roundtrip_groups: Vec<ImmichDuplicateGroupDto> =
+            serde_json::from_str(&roundtrip_json).unwrap();
+        let d_rt =
+            parse_immich_duration_secs(roundtrip_groups[0].assets[0].duration.as_deref()).unwrap();
+        assert!((d_rt - 83.5).abs() < 1e-6);
+        assert_eq!(asset_stack_id(&roundtrip_groups[0].assets[0]), Some("stack-1"));
+
+        // Nullable bools, float/string EXIF fields, null array items, and v3 album detail omitting assets
+        let messy_dup = r#"[
+            {
+                "duplicateId": "dup-messy",
+                "assets": [
+                    null,
+                    {
+                        "id": "asset-messy",
+                        "originalFileName": "MESSY.jpg",
+                        "isFavorite": null,
+                        "isArchived": null,
+                        "isTrashed": null,
+                        "isOffline": null,
+                        "tags": [null, { "id": "t1", "name": "ok" }],
+                        "exifInfo": {
+                            "fileSizeInByte": "3145728",
+                            "exifImageWidth": 4032.0,
+                            "exifImageHeight": "3024",
+                            "rating": 5.0,
+                            "latitude": "37.5665",
+                            "longitude": 126.978,
+                            "make": 1234
+                        }
+                    }
+                ]
+            }
+        ]"#;
+        let messy_groups: Vec<ImmichDuplicateGroupDto> = serde_json::from_str(messy_dup).unwrap();
+        assert_eq!(messy_groups[0].assets.len(), 1);
+        let a = &messy_groups[0].assets[0];
+        assert!(!a.is_favorite && !a.is_archived && !a.is_trashed && !a.is_offline);
+        assert_eq!(a.tags.len(), 1);
+        let exif = a.exif_info.as_ref().unwrap();
+        assert_eq!(exif.file_size_in_byte, Some(3_145_728));
+        assert_eq!(exif.exif_image_width, Some(4032));
+        assert_eq!(exif.exif_image_height, Some(3024));
+        assert_eq!(exif.rating, Some(5));
+        assert!((exif.latitude.unwrap() - 37.5665).abs() < 1e-6);
+        assert_eq!(exif.make.as_deref(), Some("1234"));
+
+        let v3_album_json = r#"{ "id": "alb-1", "albumName": "Trip", "assetCount": "12" }"#;
+        let v3_album: ImmichAlbumDetailDto = serde_json::from_str(v3_album_json).unwrap();
+        assert_eq!(v3_album.asset_count, 12);
+        assert!(v3_album.assets.is_empty());
     }
 }

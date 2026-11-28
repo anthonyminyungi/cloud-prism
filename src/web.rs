@@ -1569,7 +1569,7 @@ async fn start_repair_job(
         if let Err(err) = res {
             state_clone.batch_active.store(false, Ordering::SeqCst);
             state_clone
-                .finish_job("repair", format!("사후 보정 중 오류 발생: {}", err))
+                .finish_job("repair", format!("사후 보정 중 오류 발생: {:#}", err))
                 .await;
         }
         state_clone.stop_flag.store(false, Ordering::SeqCst);
