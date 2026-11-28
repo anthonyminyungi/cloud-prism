@@ -1417,7 +1417,7 @@
         <div class="integration-header">
           <div class="integration-title-group">
             <span class="integration-title">Google 포토 · 드라이브 (Google Takeout)</span>
-            <span class="role-tag">일회성 ZIP 이주 · 동기화 후 자동 삭제</span>
+            <span class="role-tag">일회성 ZIP 이주 · 수동/선택 정리</span>
           </div>
           <span id="badgeTakeout" class="verified-chip"><span class="dot"></span>미설정</span>
         </div>
@@ -1426,12 +1426,12 @@
             style="font-size:12px;color:var(--muted);margin-bottom:12px;padding:8px 10px;background:var(--surface-subtle);border:1px solid var(--border);border-radius:6px;">
             Google Takeout에서 <strong>[모두 선택 해제]</strong> 후 <strong>[Google 포토]</strong>와 <strong>[드라이브]</strong>만
             체크(<span class="mono">.zip · 50GB</span> 권장)하여 다운로드받은 <span class="mono">.zip</span> 파일(분할된 경우 여러 개 모두)을
-            업로드하거나 보관 폴더를 지정하세요. 사진·영상은 <strong>Immich</strong>로, 드라이브 문서는
+            업로드하거나 보관 폴더를 지정하세요. 사진·영상은 <strong>Immich</strong>로, 드라이브 문서(사용자 <span class="mono">.json</span> 포함)는
             <strong>Nextcloud(<span class="mono">/GoogleDrive</span>)</strong>로 자동 분류됩니다.
           </div>
           <div class="form-grid">
             <div class="form-field">
-              <label class="field-label">Takeout .zip 파일 업로드 <span class="req-tag">권장 · 다중 파일 드롭 지원</span></label>
+              <label class="field-label">Takeout .zip 파일 업로드 <span class="req-tag">권장 · 다중 드롭 · 무결성 검증</span></label>
               <div id="zipDropzone" class="upload-dropzone" onclick="document.getElementById('zipFileInput').click()">
                 <span id="zipUploadStatus"
                   style="font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
@@ -1441,22 +1441,35 @@
                 <input id="zipFileInput" type="file" accept=".zip" multiple style="display:none;"
                   onchange="handleZipFileSelect(this.files)" />
               </div>
+              <div id="zipUploadProgressTrack" class="progress-track" style="display:none;margin-top:4px;border-radius:3px;overflow:hidden;">
+                <div id="zipUploadProgressFill" class="progress-fill" style="width:0%;"></div>
+              </div>
             </div>
             <div class="form-field">
               <label class="field-label" for="cfgTakeoutDir">ZIP 보관 폴더 경로 <span class="opt-tag">기본 /data/takeout · 로컬 폴더 직접 지정 가능</span></label>
               <input id="cfgTakeoutDir" type="text" class="input-text mono" placeholder="/data/takeout (또는 로컬 PC 폴더 경로)" />
             </div>
           </div>
+          <div id="takeoutWarningsBox" style="display:none;margin-top:10px;padding:8px 10px;border-radius:6px;border:1px solid var(--warn);background:rgba(245,158,11,0.1);color:var(--warn);font-size:12px;"></div>
           <div class="archive-box">
-            <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--muted);">
-              <span>인식된 Takeout ZIP 아카이브 (전체 동기화 및 타겟 검증 완료 시 자동 삭제)</span>
-              <span id="takeoutArchiveSummary" class="num">0개 · 0 B</span>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--muted);">
+              <span>인식된 Takeout ZIP 아카이브</span>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span id="takeoutArchiveSummary" class="num">0개 · 0 B</span>
+                <button id="btnCleanupTakeoutZips" class="btn btn-danger-outline" style="padding:2px 8px;font-size:11.5px;" onclick="cleanupTakeoutArchives()" disabled>ZIP 전체 수동 정리</button>
+              </div>
             </div>
             <div id="takeoutArchiveList" class="archive-list mono"></div>
           </div>
         </div>
         <div class="integration-footer">
-          <div id="connMsgTakeout" class="conn-feedback mono"></div>
+          <div style="display:flex;flex-direction:column;gap:6px;flex:1;min-width:220px;">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer;">
+              <input id="cfgTakeoutAutoDelete" type="checkbox" onchange="toggleTakeoutAutoDelete(this.checked)" />
+              <span>동기화·타겟 검증 완료 시 로컬 ZIP 자동 삭제 (기본 꺼짐 · 자동 스케줄러 제외)</span>
+            </label>
+            <div id="connMsgTakeout" class="conn-feedback mono"></div>
+          </div>
           <button class="btn btn-primary" onclick="saveAndVerifyCard('takeout')">폴더 경로 저장 및 ZIP 확인</button>
         </div>
       </div>
@@ -1583,6 +1596,31 @@
         <div id="trashAuditPager" style="display:none; margin-top:12px; text-align:center;">
           <button id="btnTrashAuditMore" class="btn" onclick="loadMoreTrashAuditEntries()">더 보기</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Takeout 누락 점검 · 보충 리포트 모달 -->
+  <div class="modal-backdrop" id="takeoutReconcileModal" role="dialog" aria-modal="true" aria-labelledby="takeoutReconcileModalTitle" onmousedown="handleTakeoutReconcileBackdropMouseDown(event)" onclick="handleTakeoutReconcileBackdropClick(event)">
+    <div class="audit-modal" id="takeoutReconcilePanel">
+      <div class="audit-modal-header">
+        <div class="audit-modal-title-wrap">
+          <span id="takeoutReconcileModalTitle" class="audit-modal-title">Takeout 누락 점검 · 안전 보충 리포트</span>
+          <span id="takeoutReconcileModalTimestamp" class="audit-modal-timestamp num"></span>
+        </div>
+        <div class="action-toolbar">
+          <button id="btnModalTakeoutReconcileExec" class="btn btn-primary" onclick="startRepairJob('takeout_reconcile', false)">2단계: 누락분만 안전 보충</button>
+          <button id="btnReloadTakeoutReconcile" class="btn" onclick="reloadTakeoutReconcileReport()">새로고침</button>
+          <button id="btnCloseTakeoutReconcileModal" class="btn btn-ghost" onclick="closeTakeoutReconcileModal()" aria-label="리포트 팝업 닫기">닫기 (Esc)</button>
+        </div>
+      </div>
+      <div class="audit-modal-subheader">
+        <div id="takeoutReconcileModalSummaryBar" class="audit-summary-bar" style="display:none;"></div>
+        <div id="takeoutReconcileModalErrorBanner" class="audit-modal-banner is-error"></div>
+        <div id="takeoutReconcileFilterTabs" class="audit-filter-tabs"></div>
+      </div>
+      <div id="takeoutReconcileModalBody" class="audit-modal-body">
+        <div id="takeoutReconcileList" class="audit-list"></div>
       </div>
     </div>
   </div>
@@ -1824,29 +1862,97 @@
       }
     }
 
+    function uploadSingleZipWithProgress(file, index, total, statusEl, fillEl) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `/api/takeout/upload?filename=${encodeURIComponent(file.name)}`);
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+            if (fillEl) fillEl.style.width = `${pct}%`;
+            statusEl.textContent = `업로드 중 (${index + 1}/${total}): ${file.name} — ${pct}% (${formatBytes(ev.loaded)} / ${formatBytes(ev.total)})`;
+          }
+        };
+        xhr.onload = () => {
+          let data = {};
+          try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) { }
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve(data);
+          } else {
+            reject(new Error(data.error || `HTTP ${xhr.status}`));
+          }
+        };
+        xhr.onerror = () => reject(new Error('네트워크 전송 오류'));
+        xhr.onabort = () => reject(new Error('업로드가 중단되었습니다'));
+        xhr.send(file);
+      });
+    }
+
     async function handleZipFileSelect(fileList) {
       if (!fileList || fileList.length === 0) return;
       const statusEl = document.getElementById('zipUploadStatus');
+      const trackEl = document.getElementById('zipUploadProgressTrack');
+      const fillEl = document.getElementById('zipUploadProgressFill');
+      if (trackEl) trackEl.style.display = 'block';
       for (let i = 0; i < fileList.length; i++) {
         const file = fileList[i];
+        if (fillEl) fillEl.style.width = '0%';
         statusEl.textContent = `업로드 중 (${i + 1}/${fileList.length}): ${file.name} (${formatBytes(file.size)})...`;
         try {
-          const res = await fetch(`/api/takeout/upload?filename=${encodeURIComponent(file.name)}`, {
-            method: 'POST',
-            body: file
-          });
-          const data = await res.json();
-          if (!res.ok) {
-            statusEl.textContent = `업로드 실패: ${data.error || file.name}`;
-            return;
-          }
-        } catch (_) {
-          statusEl.textContent = `업로드 오류: ${file.name}`;
+          await uploadSingleZipWithProgress(file, i, fileList.length, statusEl, fillEl);
+          if (fillEl) fillEl.style.width = '100%';
+        } catch (err) {
+          statusEl.textContent = `업로드 실패 (${file.name}): ${err.message || err}`;
+          if (trackEl) trackEl.style.display = 'none';
+          document.getElementById('zipFileInput').value = '';
           return;
         }
       }
-      statusEl.textContent = `업로드 완료 (${fileList.length}개 파일). 클릭하여 추가 업로드`;
+      statusEl.textContent = `업로드 및 무결성 검증 완료 (${fileList.length}개 파일). 클릭하여 추가 업로드`;
+      if (trackEl) trackEl.style.display = 'none';
       document.getElementById('zipFileInput').value = '';
+      fetchStatus();
+    }
+
+    async function toggleTakeoutAutoDelete(enabled) {
+      const msgEl = document.getElementById('connMsgTakeout');
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ takeout_auto_delete_zips: Boolean(enabled) })
+        });
+        if (res.ok && msgEl) {
+          msgEl.style.color = 'var(--ok)';
+          msgEl.textContent = enabled
+            ? '로컬 ZIP 자동 삭제가 활성화되었습니다 (검증 통과 시에만 삭제).'
+            : '로컬 ZIP 자동 삭제가 꺼졌습니다 (완료 후 수동 정리).';
+        }
+        fetchStatus();
+      } catch (_) { }
+    }
+
+    async function deleteTakeoutArchive(filename) {
+      if (!confirm(`로컬 Takeout ZIP 파일을 삭제할까요?\n\n${filename}`)) return;
+      const res = await fetch(`/api/takeout/archives/${encodeURIComponent(filename)}`, {
+        method: 'DELETE'
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        appendLog(new Date().toLocaleTimeString(), `ZIP 삭제 실패: ${data.error || filename}`);
+        return;
+      }
+      fetchStatus();
+    }
+
+    async function cleanupTakeoutArchives() {
+      if (!confirm('Takeout 폴더의 모든 로컬 .zip 아카이브를 삭제할까요?\n(Immich/Nextcloud에 백업된 파일은 영향을 받지 않습니다.)')) return;
+      const res = await fetch('/api/takeout/cleanup', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        appendLog(new Date().toLocaleTimeString(), `ZIP 일괄 정리 실패: ${data.error || res.status}`);
+        return;
+      }
       fetchStatus();
     }
 
@@ -2061,9 +2167,31 @@
         const immichDone = (s.uploaded_immich_created || 0) + (s.uploaded_immich_duplicate || 0);
         const totalBackedBytes = (s.uploaded_bytes || 0) + (s.deleted_bytes || 0);
         const failed = s.failed_files || 0;
+        const takeoutInfo = d.takeout_info || {};
+        const autoDelLabel = takeoutInfo.auto_delete_zips ? '검증 후 자동 삭제' : '자동 삭제 꺼짐 (수동 정리)';
         const subInfo = src === 'takeout'
-          ? `ZIP ${archivesCount}개 · 완료·검증 시 ZIP 자동 삭제`
+          ? `ZIP ${archivesCount}개 · ${autoDelLabel}`
           : `폴더 ${s.scanned_folders || 0}개 · ${formatBytes(s.pending_bytes)}`;
+
+        const recSummary = src === 'takeout' ? takeoutInfo.reconcile_summary : null;
+        const hasTakeoutHistory = src === 'takeout' && ((s.total_files || 0) > 0 || (s.deleted_files || 0) > 0);
+        const takeoutReconcileFooter = src === 'takeout' ? `
+          <div style="padding:12px 16px;border-top:1px solid var(--border);background:var(--surface-subtle);">
+            ${hasTakeoutHistory ? `<div style="font-size:12px;color:var(--warn);margin-bottom:8px;">이전 Takeout 이력이 있습니다. 재업로드·재처리 시 중복 부활을 막으려면 아래 <strong>[1단계: 누락 점검] → [2단계: 누락분만 안전 보충]</strong>을 권장합니다.</div>` : ''}
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button id="btnTakeoutReconcileDryRun" class="btn" ${disAttr} onclick="startRepairJob('takeout_reconcile', true)">1단계: 누락 점검 (Dry-Run)</button>
+                <button id="btnTakeoutReconcileExecute" class="btn btn-primary" ${disAttr} onclick="startRepairJob('takeout_reconcile', false)">2단계: 누락분만 안전 보충</button>
+                <button id="btnOpenTakeoutReconcileModal" class="btn" ${recSummary ? '' : 'disabled'} onclick="openTakeoutReconcileModal()">점검 리포트 열기${recSummary ? ` (주의 ${(recSummary.missing_immich || 0) + (recSummary.missing_nextcloud || 0) + (recSummary.in_immich_trash || 0) + (recSummary.failed || 0)}건)` : ''}</button>
+              </div>
+              ${recSummary ? `
+                <div class="num" style="font-size:11.5px;color:var(--muted);">
+                  활성 ${recSummary.already_in_immich || 0} · 승자생존 ${recSummary.covered_by_merged_winner || 0} · 휴지통 주의 ${recSummary.in_immich_trash || 0} · 누락 ${(recSummary.missing_immich || 0) + (recSummary.missing_nextcloud || 0)} · 보충 ${(recSummary.uploaded_immich || 0) + (recSummary.uploaded_nextcloud || 0)}${(recSummary.failed || 0) > 0 ? ` · 실패 ${recSummary.failed}` : ''}
+                </div>
+              ` : '<div style="font-size:11.5px;color:var(--subtle);">ZIP SHA-1과 Immich 활성/휴지통·중복승자·Nextcloud를 직접 대조합니다.</div>'}
+            </div>
+          </div>
+        ` : '';
 
         return `
           <div class="source-card">
@@ -2103,9 +2231,11 @@
                 </div>
               </div>
             </div>
+            ${takeoutReconcileFooter}
           </div>
         `;
       }).join('');
+      syncTakeoutReconcileFromStatus(d.takeout_info || {}, isIdle);
     }
 
     function renderVerifiedCleanupCards(d) {
@@ -2204,14 +2334,40 @@
 
       settingsFormInitialized = true;
 
+      const autoDelChk = document.getElementById('cfgTakeoutAutoDelete');
+      if (autoDelChk && document.activeElement !== autoDelChk) {
+        autoDelChk.checked = Boolean(t.auto_delete_zips ?? c.takeout_auto_delete_zips);
+      }
+
+      const warnBox = document.getElementById('takeoutWarningsBox');
+      const warnings = t.warnings || [];
+      if (warnBox) {
+        if (warnings.length > 0) {
+          warnBox.style.display = 'block';
+          warnBox.innerHTML = warnings.map(w => `<div>${escapeHtml(w)}</div>`).join('');
+        } else {
+          warnBox.style.display = 'none';
+          warnBox.innerHTML = '';
+        }
+      }
+
+      const isIdleNow = currentJobState === 'idle';
+      const cleanupBtn = document.getElementById('btnCleanupTakeoutZips');
+      if (cleanupBtn) {
+        cleanupBtn.disabled = !isIdleNow || archives.length === 0;
+      }
+
       const totalZipBytes = archives.reduce((acc, a) => acc + (Number(a.size_bytes) || 0), 0);
       document.getElementById('takeoutArchiveSummary').textContent = `${archives.length}개 · ${formatBytes(totalZipBytes)}`;
       const archiveListEl = document.getElementById('takeoutArchiveList');
       if (archives.length > 0) {
         archiveListEl.innerHTML = archives.map(a => `
-          <div class="archive-row">
-            <span>${escapeHtml(a.name)}</span>
-            <span class="num" style="color:var(--muted);">${formatBytes(a.size_bytes)}</span>
+          <div class="archive-row" style="align-items:center;gap:8px;">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a.name)}</span>
+            <span style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0;">
+              <span class="num" style="color:var(--muted);">${formatBytes(a.size_bytes)}</span>
+              <button class="btn btn-ghost" style="padding:1px 6px;font-size:11px;color:var(--err);" ${isIdleNow ? '' : 'disabled'} data-filename="${escapeHtml(a.name)}" onclick="deleteTakeoutArchive(this.dataset.filename)">삭제</button>
+            </span>
           </div>
         `).join('');
       } else {
@@ -3453,11 +3609,246 @@
       }
     }
 
+    let takeoutReconcileModalOpen = false;
+    let takeoutReconcileBackdropDown = false;
+    let takeoutReconcileReport = null;
+    let takeoutReconcileFilter = 'missing';
+    let takeoutReconcileVisibleLimit = 200;
+    let takeoutReconcileLastGenAt = '';
+    let takeoutReconcileSummaryKey = '';
+    let takeoutReconcileLoadedKey = '';
+    let takeoutReconcileActionError = '';
+
+    function syncTakeoutReconcileFromStatus(takeoutInfo, isIdle) {
+      const s = takeoutInfo.reconcile_summary;
+      const genAt = takeoutInfo.reconcile_generated_at || '';
+      const key = s ? `${genAt}|${s.missing_immich}|${s.missing_nextcloud}|${s.in_immich_trash}|${s.uploaded_immich}|${s.uploaded_nextcloud}|${s.restored_from_trash}|${s.failed}` : '';
+      const changed = key && key !== takeoutReconcileSummaryKey;
+      takeoutReconcileSummaryKey = key;
+      const execBtn = document.getElementById('btnModalTakeoutReconcileExec');
+      if (execBtn) execBtn.disabled = !isIdle;
+      if (takeoutReconcileModalOpen && changed && key !== takeoutReconcileLoadedKey) {
+        reloadTakeoutReconcileReport(true);
+      }
+    }
+
+    function openTakeoutReconcileModal() {
+      const modal = document.getElementById('takeoutReconcileModal');
+      if (!modal) return;
+      takeoutReconcileModalOpen = true;
+      takeoutReconcileActionError = '';
+      modal.style.display = 'flex';
+      document.body.style.overflow = 'hidden';
+      if (!takeoutReconcileReport || takeoutReconcileLoadedKey !== takeoutReconcileSummaryKey) {
+        reloadTakeoutReconcileReport(false);
+      } else {
+        renderTakeoutReconcileModal();
+      }
+    }
+
+    function closeTakeoutReconcileModal() {
+      const modal = document.getElementById('takeoutReconcileModal');
+      if (modal) modal.style.display = 'none';
+      takeoutReconcileModalOpen = false;
+      document.body.style.overflow = '';
+    }
+
+    function handleTakeoutReconcileBackdropMouseDown(ev) {
+      takeoutReconcileBackdropDown = ev.target && ev.target.id === 'takeoutReconcileModal';
+    }
+
+    function handleTakeoutReconcileBackdropClick(ev) {
+      if (takeoutReconcileBackdropDown && ev.target && ev.target.id === 'takeoutReconcileModal') {
+        closeTakeoutReconcileModal();
+      }
+      takeoutReconcileBackdropDown = false;
+    }
+
+    async function reloadTakeoutReconcileReport(preserveFilter = false) {
+      try {
+        const res = await fetch('/api/takeout/reconcile-report');
+        if (!res.ok) return;
+        const data = await res.json();
+        takeoutReconcileReport = data.report || null;
+        takeoutReconcileLoadedKey = takeoutReconcileSummaryKey;
+        const newGenAt = (takeoutReconcileReport && takeoutReconcileReport.generated_at) || '';
+        const isNewReport = newGenAt !== takeoutReconcileLastGenAt;
+        if ((!preserveFilter || isNewReport) && takeoutReconcileReport && takeoutReconcileReport.summary) {
+          const s = takeoutReconcileReport.summary;
+          if ((s.missing_immich || 0) + (s.missing_nextcloud || 0) > 0) takeoutReconcileFilter = 'missing';
+          else if ((s.in_immich_trash || 0) > 0) takeoutReconcileFilter = 'trash';
+          else if ((s.failed || 0) > 0) takeoutReconcileFilter = 'failed';
+          else takeoutReconcileFilter = 'all';
+          takeoutReconcileVisibleLimit = 200;
+        }
+        takeoutReconcileLastGenAt = newGenAt;
+        renderTakeoutReconcileModal();
+      } catch (err) {
+        takeoutReconcileActionError = `리포트 조회 오류: ${err}`;
+        renderTakeoutReconcileModal();
+      }
+    }
+
+    function setTakeoutReconcileFilter(filter) {
+      takeoutReconcileFilter = filter;
+      takeoutReconcileVisibleLimit = 200;
+      renderTakeoutReconcileModal();
+    }
+
+    function showMoreTakeoutReconcileItems() {
+      takeoutReconcileVisibleLimit += 200;
+      renderTakeoutReconcileModal();
+    }
+
+    async function restoreTakeoutTrashAsset(assetId) {
+      if (!confirm('이 자산을 Immich 휴지통에서 사진첩으로 복원할까요?')) return;
+      takeoutReconcileActionError = '';
+      try {
+        const res = await fetch('/api/takeout/reconcile-restore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ asset_id: assetId })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          takeoutReconcileActionError = data.error || `복원 실패 (HTTP ${res.status})`;
+          renderTakeoutReconcileModal();
+          return;
+        }
+        await reloadTakeoutReconcileReport(true);
+        fetchStatus();
+      } catch (err) {
+        takeoutReconcileActionError = `복원 요청 오류: ${err}`;
+        renderTakeoutReconcileModal();
+      }
+    }
+
+    function renderTakeoutReconcileModal() {
+      const tsEl = document.getElementById('takeoutReconcileModalTimestamp');
+      const sumBar = document.getElementById('takeoutReconcileModalSummaryBar');
+      const errBanner = document.getElementById('takeoutReconcileModalErrorBanner');
+      const tabsEl = document.getElementById('takeoutReconcileFilterTabs');
+      const listEl = document.getElementById('takeoutReconcileList');
+      if (!listEl) return;
+
+      if (errBanner) {
+        errBanner.style.display = takeoutReconcileActionError ? 'block' : 'none';
+        errBanner.textContent = takeoutReconcileActionError;
+      }
+
+      if (!takeoutReconcileReport) {
+        if (tsEl) tsEl.textContent = '';
+        if (sumBar) sumBar.style.display = 'none';
+        if (tabsEl) tabsEl.innerHTML = '';
+        listEl.innerHTML = '<div class="empty-state">저장된 Takeout 점검 리포트가 없습니다. 먼저 [1단계: 누락 점검 (Dry-Run)]을 실행해 주세요.</div>';
+        return;
+      }
+
+      const rep = takeoutReconcileReport;
+      const s = rep.summary || {};
+      if (tsEl) tsEl.textContent = rep.generated_at ? rep.generated_at.replace('T', ' ').slice(0, 19) : '';
+      if (sumBar) {
+        sumBar.style.display = 'flex';
+        sumBar.innerHTML = `
+          <span class="verified-chip num">스캔 ${s.total_scanned || 0}건 (앨범복사 통합 ${s.deduped_album_copies || 0} · 휴지통폴더 제외 ${s.skipped_trash_folder || 0})</span>
+          <span class="verified-chip num"><span class="dot ok"></span>Immich 활성 ${s.already_in_immich || 0}</span>
+          <span class="verified-chip num"><span class="dot ok"></span>중복 승자 생존 ${s.covered_by_merged_winner || 0}</span>
+          <span class="verified-chip num">Nextcloud 존재 ${s.already_in_nextcloud || 0}</span>
+          <span class="verified-chip num"><span class="dot warn"></span>Immich 휴지통 주의 ${s.in_immich_trash || 0}</span>
+          <span class="verified-chip num"><span class="dot err"></span>누락 ${(s.missing_immich || 0) + (s.missing_nextcloud || 0)}</span>
+          <span class="verified-chip num">보충 완료 ${(s.uploaded_immich || 0) + (s.uploaded_nextcloud || 0)} · 복원 ${s.restored_from_trash || 0}</span>
+        `;
+      }
+
+      const entries = rep.entries || [];
+      const missingList = entries.filter(e => e.verdict === 'missing_immich' || e.verdict === 'missing_nextcloud');
+      const trashList = entries.filter(e => e.verdict === 'in_immich_trash');
+      const failedList = entries.filter(e => e.verdict === 'failed' || e.resolution === 'failed');
+
+      if (tabsEl) {
+        const tabs = [
+          { key: 'missing', label: `누락 파일 (${missingList.length})` },
+          { key: 'trash', label: `Immich 휴지통 주의 (${trashList.length})` },
+          { key: 'failed', label: `실패 (${failedList.length})` },
+          { key: 'all', label: `전체 주의 항목 (${entries.length})` }
+        ];
+        tabsEl.innerHTML = tabs.map(t => `
+          <button class="vtab-btn ${takeoutReconcileFilter === t.key ? 'active' : ''}" onclick="setTakeoutReconcileFilter('${t.key}')">${escapeHtml(t.label)}</button>
+        `).join('');
+      }
+
+      const filtered = takeoutReconcileFilter === 'missing' ? missingList
+        : takeoutReconcileFilter === 'trash' ? trashList
+        : takeoutReconcileFilter === 'failed' ? failedList
+        : entries;
+
+      if (filtered.length === 0) {
+        listEl.innerHTML = '<div class="empty-state">해당 분류의 항목이 없습니다.</div>';
+        return;
+      }
+
+      const immichBase = (rep.immich_url || '').replace(/\/+$/, '');
+      const isIdleNow = currentJobState === 'idle';
+
+      const visibleItems = filtered.slice(0, takeoutReconcileVisibleLimit);
+      const rowsHtml = visibleItems.map(e => {
+        const isTrash = e.verdict === 'in_immich_trash';
+        const isPending = e.resolution === 'pending';
+        const statusLabel = e.resolution === 'uploaded' ? '보충 업로드 완료'
+          : e.resolution === 'restored' ? '사진첩 복원 완료'
+          : e.resolution === 'failed' ? '처리 실패'
+          : isTrash ? 'Immich 휴지통 보관 중'
+          : e.verdict === 'missing_nextcloud' ? 'Nextcloud 누락'
+          : 'Immich 누락';
+        const thumbHtml = (isTrash && e.immich_asset_id)
+          ? `<img loading="lazy" src="/api/immich/thumbnail/${encodeURIComponent(e.immich_asset_id)}" alt="${escapeHtml(e.name)}" style="width:72px;height:72px;object-fit:cover;border-radius:4px;border:1px solid var(--border);flex-shrink:0;" />`
+          : '';
+        const linkHtml = (e.immich_asset_id && immichBase)
+          ? `<a href="${escapeHtml(immichBase)}/photos/${encodeURIComponent(e.immich_asset_id)}" target="_blank" rel="noopener noreferrer" class="link-btn">Immich에서 보기</a>`
+          : '';
+        const restoreBtn = (isTrash && isPending && e.immich_asset_id)
+          ? `<button class="btn btn-primary" style="padding:3px 10px;font-size:12px;" ${isIdleNow ? '' : 'disabled'} data-asset-id="${escapeHtml(e.immich_asset_id)}" onclick="restoreTakeoutTrashAsset(this.dataset.assetId)">사진첩으로 복원</button>`
+          : '';
+
+        return `
+          <div style="display:flex;gap:12px;align-items:flex-start;justify-content:space-between;padding:10px 12px;border:1px solid var(--border);border-radius:6px;background:var(--surface);">
+            <div style="display:flex;gap:12px;align-items:flex-start;min-width:0;flex:1;">
+              ${thumbHtml}
+              <div style="min-width:0;flex:1;">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <strong class="mono" style="word-break:break-all;">${escapeHtml(e.name)}</strong>
+                  <span class="role-tag">${escapeHtml(statusLabel)}</span>
+                  <span class="num" style="font-size:11.5px;color:var(--muted);">${formatBytes(e.size)}</span>
+                </div>
+                <div class="mono" style="font-size:11.5px;color:var(--muted);margin-top:2px;word-break:break-all;">${escapeHtml(e.resource_id)} (${escapeHtml(e.zip_name)})</div>
+                <div style="font-size:12px;color:var(--subtle);margin-top:4px;">${escapeHtml(e.reason)}</div>
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+              ${linkHtml}
+              ${restoreBtn}
+            </div>
+          </div>
+        `;
+      }).join('');
+      const moreHtml = filtered.length > visibleItems.length
+        ? `<div style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border:1px dashed var(--border);border-radius:6px;background:var(--surface-subtle);font-size:12px;color:var(--muted);">
+             <span>전체 ${filtered.length.toLocaleString()}건 중 ${visibleItems.length.toLocaleString()}건 표시 중</span>
+             <button class="btn" style="padding:3px 10px;font-size:12px;" onclick="showMoreTakeoutReconcileItems()">200건 더 보기</button>
+           </div>`
+        : '';
+      listEl.innerHTML = rowsHtml + moreHtml;
+    }
+
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
       const delModal = document.getElementById('deleteModal');
       if (delModal && delModal.style.display === 'flex') {
         closeDeleteModal();
+        return;
+      }
+      if (takeoutReconcileModalOpen) {
+        closeTakeoutReconcileModal();
         return;
       }
       if (dupMergeModalOpen) {

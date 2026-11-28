@@ -766,3 +766,77 @@ async fn test_rescan_preserves_reclassified_uploaded_records_and_heals_targets_a
     );
     assert_eq!(dup_sib.sha1_hash.as_deref(), Some("winner_sha1_hex"));
 }
+
+#[tokio::test]
+async fn test_immich_same_parent_name_does_not_mangle_filename_and_reconciled_upsert() {
+    let db = CheckpointDB::connect(":memory:").await.unwrap();
+
+    // Two Takeout Immich photos sharing normalized parent_path "/2023" and name "IMG_0001.JPG"
+    // (one from Google Photos, one from Google Drive) must NOT get mangled by Nextcloud collision logic.
+    db.upsert_files(&[
+        FileUpsert {
+            source_type: "takeout".to_string(),
+            resource_id: "Takeout/Google 포토/2023/IMG_0001.JPG".to_string(),
+            name: "IMG_0001.JPG".to_string(),
+            parent_path: "/2023".to_string(),
+            size: 1000,
+            created_time: "2023-05-01T00:00:00Z".to_string(),
+            modified_time: "2023-05-01T00:00:00Z".to_string(),
+            target_type: "immich".to_string(),
+            sha1_hash: None,
+        },
+        FileUpsert {
+            source_type: "takeout".to_string(),
+            resource_id: "Takeout/드라이브/2023/IMG_0001.JPG".to_string(),
+            name: "IMG_0001.JPG".to_string(),
+            parent_path: "/2023".to_string(),
+            size: 1200,
+            created_time: "2023-05-02T00:00:00Z".to_string(),
+            modified_time: "2023-05-02T00:00:00Z".to_string(),
+            target_type: "immich".to_string(),
+            sha1_hash: None,
+        },
+    ])
+    .await
+    .unwrap();
+
+    let all = db.get_all_files_for_source("takeout").await.unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().all(|f| f.name == "IMG_0001.JPG"));
+
+    // Mark first DELETED, then upsert_reconciled_file restores it to UPLOADED with verified target_id
+    db.mark_file_deleted("takeout", "Takeout/Google 포토/2023/IMG_0001.JPG")
+        .await
+        .unwrap();
+    db.upsert_reconciled_file(
+        &FileUpsert {
+            source_type: "takeout".to_string(),
+            resource_id: "Takeout/Google 포토/2023/IMG_0001.JPG".to_string(),
+            name: "IMG_0001.JPG".to_string(),
+            parent_path: "/2023".to_string(),
+            size: 1000,
+            created_time: "2023-05-01T00:00:00Z".to_string(),
+            modified_time: "2023-05-01T00:00:00Z".to_string(),
+            target_type: "immich".to_string(),
+            sha1_hash: Some("sha1_restored".to_string()),
+        },
+        "sha1_restored",
+        "asset-restored-1",
+        "created",
+        Some(1024),
+    )
+    .await
+    .unwrap();
+
+    let updated = db
+        .get_all_files_for_source("takeout")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|f| f.resource_id == "Takeout/Google 포토/2023/IMG_0001.JPG")
+        .unwrap();
+    assert_eq!(updated.status, "UPLOADED");
+    assert_eq!(updated.remote_target_id.as_deref(), Some("asset-restored-1"));
+    assert_eq!(updated.sha1_hash.as_deref(), Some("sha1_restored"));
+    assert_eq!(updated.size, 1024);
+}

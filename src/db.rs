@@ -458,16 +458,20 @@ impl CheckpointDB {
         }
 
         for f in files {
-            let colliding = file_entity::Entity::find()
-                .filter(file_entity::Column::SourceType.eq(&f.source_type))
-                .filter(file_entity::Column::ParentPath.eq(&f.parent_path))
-                .filter(file_entity::Column::Name.eq(&f.name))
-                .filter(file_entity::Column::ResourceId.ne(&f.resource_id))
-                .one(&txn)
-                .await?;
-
-            let effective_name = if colliding.is_some() {
-                disambiguate_filename(&f.name, &f.resource_id)
+            let effective_name = if f.target_type == TargetType::Nextcloud.as_str() {
+                let colliding = file_entity::Entity::find()
+                    .filter(file_entity::Column::SourceType.eq(&f.source_type))
+                    .filter(file_entity::Column::TargetType.eq(TargetType::Nextcloud.as_str()))
+                    .filter(file_entity::Column::ParentPath.eq(&f.parent_path))
+                    .filter(file_entity::Column::Name.eq(&f.name))
+                    .filter(file_entity::Column::ResourceId.ne(&f.resource_id))
+                    .one(&txn)
+                    .await?;
+                if colliding.is_some() {
+                    disambiguate_filename(&f.name, &f.resource_id)
+                } else {
+                    f.name.clone()
+                }
             } else {
                 f.name.clone()
             };
@@ -787,6 +791,75 @@ impl CheckpointDB {
             .exec(&self.conn)
             .await?;
         Ok(res.rows_affected)
+    }
+
+    pub async fn get_all_files_for_source(&self, source_type: &str) -> Result<Vec<FileRecord>> {
+        let rows = file_entity::Entity::find()
+            .filter(file_entity::Column::SourceType.eq(source_type))
+            .all(&self.conn)
+            .await?;
+        Ok(rows)
+    }
+
+    pub async fn upsert_reconciled_file(
+        &self,
+        upsert: &FileUpsert,
+        sha1_hash: &str,
+        remote_target_id: &str,
+        sync_result: &str,
+        actual_size: Option<i64>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let final_size = actual_size
+            .filter(|&s| s > 0)
+            .unwrap_or(upsert.size);
+
+        let existing = file_entity::Entity::find()
+            .filter(file_entity::Column::SourceType.eq(&upsert.source_type))
+            .filter(file_entity::Column::ResourceId.eq(&upsert.resource_id))
+            .one(&self.conn)
+            .await?;
+
+        match existing {
+            Some(old) => {
+                let mut active: file_entity::ActiveModel = old.into();
+                active.name = Set(upsert.name.clone());
+                active.parent_path = Set(upsert.parent_path.clone());
+                active.size = Set(final_size);
+                active.created_time = Set(upsert.created_time.clone());
+                active.modified_time = Set(upsert.modified_time.clone());
+                active.target_type = Set(upsert.target_type.clone());
+                active.sha1_hash = Set(Some(sha1_hash.to_string()));
+                active.remote_target_id = Set(Some(remote_target_id.to_string()));
+                active.sync_result = Set(Some(sync_result.to_string()));
+                active.status = Set(FileStatus::Uploaded.as_str().to_string());
+                active.retry_count = Set(0);
+                active.error_msg = Set(None);
+                active.updated_at = Set(now);
+                file_entity::Entity::update(active).exec(&self.conn).await?;
+            }
+            None => {
+                let active = file_entity::ActiveModel {
+                    source_type: Set(upsert.source_type.clone()),
+                    resource_id: Set(upsert.resource_id.clone()),
+                    name: Set(upsert.name.clone()),
+                    parent_path: Set(upsert.parent_path.clone()),
+                    size: Set(final_size),
+                    created_time: Set(upsert.created_time.clone()),
+                    modified_time: Set(upsert.modified_time.clone()),
+                    target_type: Set(upsert.target_type.clone()),
+                    sha1_hash: Set(Some(sha1_hash.to_string())),
+                    remote_target_id: Set(Some(remote_target_id.to_string())),
+                    sync_result: Set(Some(sync_result.to_string())),
+                    status: Set(FileStatus::Uploaded.as_str().to_string()),
+                    retry_count: Set(0),
+                    error_msg: Set(None),
+                    updated_at: Set(now),
+                };
+                file_entity::Entity::insert(active).exec(&self.conn).await?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn get_uploaded_files_for_delete(

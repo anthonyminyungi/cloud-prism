@@ -76,6 +76,22 @@ impl Drop for TempFileGuard {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SidecarAssetMetadata {
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub description: Option<String>,
+    pub is_favorite: Option<bool>,
+}
+
+impl SidecarAssetMetadata {
+    pub fn has_any(&self) -> bool {
+        (self.latitude.is_some() && self.longitude.is_some())
+            || self.description.is_some()
+            || self.is_favorite == Some(true)
+    }
+}
+
 #[derive(Debug)]
 pub struct DownloadedSourceFile {
     pub temp_guard: TempFileGuard,
@@ -83,6 +99,7 @@ pub struct DownloadedSourceFile {
     pub size: u64,
     pub created_time_override: Option<String>,
     pub modified_time_override: Option<String>,
+    pub sidecar_metadata: Option<SidecarAssetMetadata>,
 }
 
 #[derive(Debug)]
@@ -420,6 +437,7 @@ pub async fn stream_response_to_temp(
         size: total_bytes,
         created_time_override: None,
         modified_time_override: None,
+        sidecar_metadata: None,
     })
 }
 

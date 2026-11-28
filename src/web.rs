@@ -11,8 +11,13 @@ use crate::pipeline::{
 };
 use crate::router::{SourceType, TargetType};
 use crate::sources::sanitize_filename;
-use crate::sources::takeout::list_takeout_archives;
+use crate::sources::takeout::{
+    inspect_takeout_archive_warnings, list_takeout_archives, validate_zip_file,
+};
 use crate::state::{AppState, JobState, ServiceConnectionStatus};
+use crate::takeout_reconcile::{
+    execute_single_takeout_trash_restore, run_takeout_reconcile_with_limit,
+};
 use crate::targets::immich::ImmichTarget;
 use crate::trash_audit::{
     execute_single_trash_action, is_valid_asset_id_param, run_audit_immich_trash_with_limit,
@@ -23,15 +28,15 @@ use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio_stream::wrappers::BroadcastStream;
@@ -88,6 +93,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/takeout/upload",
             post(upload_takeout_zip).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/takeout/archives/:filename",
+            delete(delete_takeout_archive),
+        )
+        .route("/api/takeout/cleanup", post(cleanup_takeout_archives))
+        .route(
+            "/api/takeout/reconcile-report",
+            get(get_takeout_reconcile_report),
+        )
+        .route(
+            "/api/takeout/reconcile-restore",
+            post(handle_takeout_reconcile_restore),
         )
         .route("/api/events", get(sse_events))
         .with_state(state)
@@ -333,7 +351,15 @@ async fn get_status(
 
     let recent_logs: Vec<_> = state.recent_logs.read().await.iter().cloned().collect();
     let takeout_archives = list_takeout_archives(&cfg.takeout_dir);
+    let takeout_warnings = inspect_takeout_archive_warnings(&takeout_archives);
     let takeout_dir_exists = Path::new(&cfg.takeout_dir).exists();
+    let (takeout_reconcile_summary, takeout_reconcile_generated_at) = {
+        let guard = state.takeout_reconcile_report.read().await;
+        match guard.as_ref() {
+            Some(rep) => (Some(rep.summary.clone()), Some(rep.generated_at.clone())),
+            None => (None, None),
+        }
+    };
     let connections = state.connection_status.read().await.clone();
     let readiness = state.readiness_summary().await;
     let nextcloud_anomaly_count = state
@@ -377,7 +403,11 @@ async fn get_status(
             "takeout_info": {
                 "dir": cfg.takeout_dir,
                 "exists": takeout_dir_exists,
-                "archives": takeout_archives
+                "archives": takeout_archives,
+                "warnings": takeout_warnings,
+                "auto_delete_zips": cfg.takeout_auto_delete_zips,
+                "reconcile_summary": takeout_reconcile_summary,
+                "reconcile_generated_at": takeout_reconcile_generated_at
             },
             "repair_info": {
                 "nextcloud_anomaly_count": nextcloud_anomaly_count,
@@ -515,11 +545,63 @@ struct UploadTakeoutQuery {
     filename: Option<String>,
 }
 
+static NEXT_PART_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_part_path(dir: &Path, safe_name: &str) -> PathBuf {
+    let seq = NEXT_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = chrono::Utc::now().timestamp_millis();
+    dir.join(format!("{}.{}.{}.part", safe_name, ts, seq))
+}
+
+async fn replace_file_atomically(part_path: &Path, dest_path: &Path) -> std::io::Result<()> {
+    match tokio::fs::rename(part_path, dest_path).await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if dest_path.exists() {
+                let _ = tokio::fs::remove_file(dest_path).await;
+                tokio::fs::rename(part_path, dest_path).await
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+struct TakeoutUploadActiveGuard {
+    state: Arc<AppState>,
+}
+
+impl Drop for TakeoutUploadActiveGuard {
+    fn drop(&mut self) {
+        self.state
+            .active_takeout_uploads
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 async fn upload_takeout_zip(
     State(state): State<Arc<AppState>>,
     Query(q): Query<UploadTakeoutQuery>,
     body: Body,
 ) -> impl IntoResponse {
+    let _upload_guard = {
+        let js = state.job_state.write().await;
+        if *js != JobState::Idle || state.trash_action_active.load(Ordering::SeqCst) {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "다른 작업이 실행 중입니다. 작업이 끝난 뒤 ZIP 파일을 업로드해 주세요.",
+                    "state": *js
+                })),
+            )
+                .into_response();
+        }
+        state.active_takeout_uploads.fetch_add(1, Ordering::SeqCst);
+        TakeoutUploadActiveGuard {
+            state: Arc::clone(&state),
+        }
+    };
+
     let raw_name = q
         .filename
         .as_deref()
@@ -528,10 +610,10 @@ async fn upload_takeout_zip(
         .unwrap_or("takeout-upload.zip");
 
     let safe_name = sanitize_filename(raw_name);
-    if !safe_name.to_ascii_lowercase().ends_with(".zip") {
+    if !is_valid_takeout_zip_filename(&safe_name) {
         return error_response(
             StatusCode::BAD_REQUEST,
-            "Google Takeout 아카이브는 .zip 확장자 파일만 업로드할 수 있습니다.",
+            "Google Takeout 아카이브는 유효한 단일 .zip 파일명만 업로드할 수 있습니다.",
         );
     }
 
@@ -544,7 +626,7 @@ async fn upload_takeout_zip(
     }
 
     let dest_path = Path::new(&cfg.takeout_dir).join(&safe_name);
-    let part_path = Path::new(&cfg.takeout_dir).join(format!("{}.part", safe_name));
+    let part_path = unique_part_path(Path::new(&cfg.takeout_dir), &safe_name);
     let mut file = match tokio::fs::File::create(&part_path).await {
         Ok(f) => f,
         Err(err) => {
@@ -592,10 +674,20 @@ async fn upload_takeout_zip(
     }
     drop(file);
 
-    if dest_path.exists() {
-        let _ = tokio::fs::remove_file(&dest_path).await;
+    let part_for_check = part_path.clone();
+    let zip_check = tokio::task::spawn_blocking(move || validate_zip_file(&part_for_check))
+        .await
+        .map_err(|e| anyhow::anyhow!("ZIP 검증 스레드 오류: {}", e))
+        .and_then(|r| r);
+    if let Err(err) = zip_check {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            format!("업로드된 ZIP 파일이 손상되었거나 불완전합니다: {}", err),
+        );
     }
-    if let Err(err) = tokio::fs::rename(&part_path, &dest_path).await {
+
+    if let Err(err) = replace_file_atomically(&part_path, &dest_path).await {
         let _ = tokio::fs::remove_file(&part_path).await;
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -604,6 +696,7 @@ async fn upload_takeout_zip(
     }
     let verification = verify_single_service(&state, "takeout").await;
     let archives = list_takeout_archives(&cfg.takeout_dir);
+    let warnings = inspect_takeout_archive_warnings(&archives);
     let current_state = *state.job_state.read().await;
     state
         .emit_event(
@@ -611,7 +704,7 @@ async fn upload_takeout_zip(
             current_state,
             None,
             format!(
-                "[takeout] ZIP 업로드 완료: {} ({} bytes)",
+                "[takeout] ZIP 업로드 및 무결성 검증 완료: {} ({} bytes)",
                 safe_name, written_bytes
             ),
         )
@@ -627,6 +720,159 @@ async fn upload_takeout_zip(
             "size_bytes": written_bytes,
             "takeout_dir": cfg.takeout_dir,
             "archives": archives,
+            "warnings": warnings,
+            "verification": verification,
+            "connections": connections,
+            "readiness": readiness
+        })),
+    )
+        .into_response()
+}
+
+fn is_valid_takeout_zip_filename(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || !trimmed.to_ascii_lowercase().ends_with(".zip")
+    {
+        return false;
+    }
+    let mut comps = Path::new(trimmed).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+async fn delete_takeout_archive(
+    State(state): State<Arc<AppState>>,
+    AxumPath(filename): AxumPath<String>,
+) -> impl IntoResponse {
+    if !is_valid_takeout_zip_filename(&filename) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "유효하지 않은 Takeout ZIP 파일명입니다.",
+        );
+    }
+
+    {
+        let js = state.job_state.read().await;
+        if *js != JobState::Idle
+            || state.trash_action_active.load(Ordering::SeqCst)
+            || state.active_takeout_uploads.load(Ordering::SeqCst) > 0
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "다른 작업 또는 ZIP 업로드가 실행 중입니다. 완료 후 ZIP을 삭제해 주세요.",
+                    "state": *js
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let cfg = state.effective_config().await;
+    let dir_path = Path::new(&cfg.takeout_dir);
+    let target_path = dir_path.join(filename.trim());
+    if target_path.parent() != Some(dir_path) {
+        return error_response(StatusCode::BAD_REQUEST, "잘못된 파일 경로입니다.");
+    }
+    if !target_path.exists() {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            format!("ZIP 파일을 찾을 수 없습니다: {}", filename),
+        );
+    }
+
+    if let Err(err) = tokio::fs::remove_file(&target_path).await {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("ZIP 파일 삭제 실패: {}", err),
+        );
+    }
+
+    let verification = verify_single_service(&state, "takeout").await;
+    let archives = list_takeout_archives(&cfg.takeout_dir);
+    let warnings = inspect_takeout_archive_warnings(&archives);
+    state
+        .emit_event(
+            "takeout",
+            JobState::Idle,
+            Some(filename.clone()),
+            format!("[takeout] 로컬 ZIP 수동 삭제 완료: {}", filename),
+        )
+        .await;
+
+    let connections = state.connection_status.read().await.clone();
+    let readiness = state.readiness_summary().await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "deleted": filename,
+            "archives": archives,
+            "warnings": warnings,
+            "verification": verification,
+            "connections": connections,
+            "readiness": readiness
+        })),
+    )
+        .into_response()
+}
+
+async fn cleanup_takeout_archives(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    {
+        let js = state.job_state.read().await;
+        if *js != JobState::Idle
+            || state.trash_action_active.load(Ordering::SeqCst)
+            || state.active_takeout_uploads.load(Ordering::SeqCst) > 0
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "다른 작업 또는 ZIP 업로드가 실행 중입니다. 완료 후 ZIP을 정리해 주세요.",
+                    "state": *js
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let cfg = state.effective_config().await;
+    let dir_path = Path::new(&cfg.takeout_dir);
+    let existing = list_takeout_archives(dir_path);
+    let mut deleted_count = 0usize;
+    let mut freed_bytes = 0u64;
+
+    for arch in &existing {
+        let p = dir_path.join(&arch.name);
+        if tokio::fs::remove_file(&p).await.is_ok() {
+            deleted_count += 1;
+            freed_bytes += arch.size_bytes;
+        }
+    }
+
+    let verification = verify_single_service(&state, "takeout").await;
+    let archives = list_takeout_archives(dir_path);
+    let warnings = inspect_takeout_archive_warnings(&archives);
+    state
+        .emit_event(
+            "takeout",
+            JobState::Idle,
+            None,
+            format!(
+                "[takeout] 로컬 ZIP 수동 일괄 정리 완료 ({}개 삭제, {} bytes 회수)",
+                deleted_count, freed_bytes
+            ),
+        )
+        .await;
+
+    let connections = state.connection_status.read().await.clone();
+    let readiness = state.readiness_summary().await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "deleted_count": deleted_count,
+            "freed_bytes": freed_bytes,
+            "archives": archives,
+            "warnings": warnings,
             "verification": verification,
             "connections": connections,
             "readiness": readiness
@@ -708,11 +954,14 @@ async fn fetch_takeout_url(
 
     {
         let mut js = state.job_state.write().await;
-        if *js != JobState::Idle || state.trash_action_active.load(Ordering::SeqCst) {
+        if *js != JobState::Idle
+            || state.trash_action_active.load(Ordering::SeqCst)
+            || state.active_takeout_uploads.load(Ordering::SeqCst) > 0
+        {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({
-                    "error": "다른 작업이 실행 중입니다. 완료 후 다시 시도해 주세요.",
+                    "error": "다른 작업 또는 ZIP 업로드가 실행 중입니다. 완료 후 다시 시도해 주세요.",
                     "state": *js
                 })),
             )
@@ -800,7 +1049,7 @@ async fn fetch_takeout_url(
     }
 
     let dest_path = Path::new(&cfg.takeout_dir).join(&safe_name);
-    let part_path = Path::new(&cfg.takeout_dir).join(format!("{}.part", safe_name));
+    let part_path = unique_part_path(Path::new(&cfg.takeout_dir), &safe_name);
     let mut file = match tokio::fs::File::create(&part_path).await {
         Ok(f) => f,
         Err(err) => {
@@ -924,10 +1173,22 @@ async fn fetch_takeout_url(
 
         let _ = file.flush().await;
         drop(file);
-        if dest_path.exists() {
-            let _ = tokio::fs::remove_file(&dest_path).await;
+        let part_for_check = part_path.clone();
+        let zip_check = tokio::task::spawn_blocking(move || validate_zip_file(&part_for_check))
+            .await
+            .map_err(|e| anyhow::anyhow!("ZIP 검증 스레드 오류: {}", e))
+            .and_then(|r| r);
+        if let Err(err) = zip_check {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            state_clone
+                .finish_job(
+                    "takeout",
+                    format!("[takeout] 다운로드된 ZIP 무결성 검증 실패: {}", err),
+                )
+                .await;
+            return;
         }
-        if let Err(err) = tokio::fs::rename(&part_path, &dest_path).await {
+        if let Err(err) = replace_file_atomically(&part_path, &dest_path).await {
             let _ = tokio::fs::remove_file(&part_path).await;
             state_clone
                 .finish_job(
@@ -1011,7 +1272,10 @@ async fn start_job(
 
     {
         let mut js = state.job_state.write().await;
-        if *js != JobState::Idle || state.trash_action_active.load(Ordering::SeqCst) {
+        if *js != JobState::Idle
+            || state.trash_action_active.load(Ordering::SeqCst)
+            || state.active_takeout_uploads.load(Ordering::SeqCst) > 0
+        {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({
@@ -1153,6 +1417,7 @@ pub enum RepairMode {
     ImmichBrokenAssets,
     RestoreTrashedMovs,
     AuditImmichTrash,
+    TakeoutReconcile,
     All,
 }
 
@@ -1196,6 +1461,7 @@ async fn start_repair_job(
             | RepairMode::ImmichBrokenAssets
             | RepairMode::RestoreTrashedMovs
             | RepairMode::AuditImmichTrash
+            | RepairMode::TakeoutReconcile
     ) && (cfg.immich_url.trim().is_empty() || cfg.immich_api_key.trim().is_empty())
     {
         return error_response(
@@ -1206,7 +1472,10 @@ async fn start_repair_job(
 
     {
         let mut js = state.job_state.write().await;
-        if *js != JobState::Idle || state.trash_action_active.load(Ordering::SeqCst) {
+        if *js != JobState::Idle
+            || state.trash_action_active.load(Ordering::SeqCst)
+            || state.active_takeout_uploads.load(Ordering::SeqCst) > 0
+        {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({
@@ -1261,6 +1530,9 @@ async fn start_repair_job(
             }
             RepairMode::AuditImmichTrash => {
                 run_audit_immich_trash_with_limit(state_clone.clone(), cfg, dry_run, limit).await
+            }
+            RepairMode::TakeoutReconcile => {
+                run_takeout_reconcile_with_limit(state_clone.clone(), cfg, dry_run, limit).await
             }
             RepairMode::All => {
                 state_clone.batch_active.store(true, Ordering::SeqCst);
@@ -1356,11 +1628,11 @@ async fn handle_trash_audit_action(
     let _action_lock = state.trash_action_lock.lock().await;
     let _active_guard = {
         let js = state.job_state.write().await;
-        if *js != JobState::Idle {
+        if *js != JobState::Idle || state.active_takeout_uploads.load(Ordering::SeqCst) > 0 {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({
-                    "error": "다른 작업이 실행 중입니다. 작업이 끝난 뒤 단건 처리를 실행해 주세요.",
+                    "error": "다른 작업 또는 ZIP 업로드가 실행 중입니다. 완료 후 단건 처리를 실행해 주세요.",
                     "state": *js
                 })),
             )
@@ -1386,6 +1658,53 @@ async fn get_duplicate_merge_report(State(state): State<Arc<AppState>>) -> impl 
     }
 }
 
+async fn get_takeout_reconcile_report(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let guard = state.takeout_reconcile_report.read().await;
+    match guard.as_ref() {
+        Some(report) => (StatusCode::OK, Json(json!({ "report": report }))).into_response(),
+        None => (StatusCode::OK, Json(json!({ "report": serde_json::Value::Null }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TakeoutReconcileRestoreRequest {
+    asset_id: String,
+}
+
+async fn handle_takeout_reconcile_restore(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TakeoutReconcileRestoreRequest>,
+) -> impl IntoResponse {
+    let asset_id = req.asset_id.trim();
+    if !is_valid_asset_id_param(asset_id) {
+        return error_response(StatusCode::BAD_REQUEST, "유효하지 않은 자산 ID 형식입니다.");
+    }
+
+    let _action_lock = state.trash_action_lock.lock().await;
+    let _active_guard = {
+        let js = state.job_state.write().await;
+        if *js != JobState::Idle || state.active_takeout_uploads.load(Ordering::SeqCst) > 0 {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "다른 작업 또는 ZIP 업로드가 실행 중입니다. 완료 후 복원을 실행해 주세요.",
+                    "state": *js
+                })),
+            )
+                .into_response();
+        }
+        state.trash_action_active.store(true, Ordering::SeqCst);
+        TrashActionActiveGuard {
+            state: Arc::clone(&state),
+        }
+    };
+
+    match execute_single_takeout_trash_restore(&state, asset_id).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => error_response(StatusCode::BAD_GATEWAY, err),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct DuplicateMergeActionRequest {
     duplicate_id: String,
@@ -1408,11 +1727,11 @@ async fn handle_duplicate_merge_action(
     let _action_lock = state.trash_action_lock.lock().await;
     let _active_guard = {
         let js = state.job_state.write().await;
-        if *js != JobState::Idle {
+        if *js != JobState::Idle || state.active_takeout_uploads.load(Ordering::SeqCst) > 0 {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({
-                    "error": "다른 작업이 실행 중입니다. 작업이 끝난 뒤 단건 처리를 실행해 주세요.",
+                    "error": "다른 작업 또는 ZIP 업로드가 실행 중입니다. 완료 후 단건 처리를 실행해 주세요.",
                     "state": *js
                 })),
             )

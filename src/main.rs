@@ -8,6 +8,7 @@ use mybox_immich_sync::pipeline::{
     run_repair_nextcloud_anomalies_with_limit, spawn_auto_sync_scheduler, SyncPipeline,
 };
 use mybox_immich_sync::state::AppState;
+use mybox_immich_sync::takeout_reconcile::run_takeout_reconcile_with_limit;
 use mybox_immich_sync::trash_audit::run_audit_immich_trash_with_limit;
 use mybox_immich_sync::web::{build_router, verify_all_configured};
 use std::net::SocketAddr;
@@ -72,6 +73,8 @@ enum Commands {
         merge_duplicates: bool,
         #[arg(long, default_value_t = false)]
         audit_trash: bool,
+        #[arg(long, default_value_t = false)]
+        reconcile_takeout: bool,
         #[arg(long, default_value_t = false)]
         dry_run: bool,
         #[arg(long)]
@@ -164,10 +167,18 @@ async fn main() -> Result<()> {
             album,
             merge_duplicates,
             audit_trash,
+            reconcile_takeout,
             dry_run,
             limit,
         } => {
-            if audit_trash {
+            if reconcile_takeout {
+                let count =
+                    run_takeout_reconcile_with_limit(state, cfg, dry_run, limit).await?;
+                println!(
+                    "Takeout reconcile (dry_run={}) completed: count={}",
+                    dry_run, count
+                );
+            } else if audit_trash {
                 let count =
                     run_audit_immich_trash_with_limit(state, cfg, dry_run, limit).await?;
                 println!(

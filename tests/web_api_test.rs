@@ -115,6 +115,16 @@ async fn test_web_dashboard_connection_and_job_lifecycle() {
     assert!(html.contains("id=\"settingsView\""));
     assert!(html.contains("id=\"zipDropzone\""));
     assert!(html.contains("id=\"cfgTakeoutDir\""));
+    assert!(html.contains("id=\"cfgTakeoutAutoDelete\""));
+    assert!(html.contains("id=\"btnCleanupTakeoutZips\""));
+    assert!(html.contains("id=\"takeoutWarningsBox\""));
+    assert!(html.contains("id=\"takeoutReconcileModal\""));
+    assert!(html.contains("openTakeoutReconcileModal"));
+    assert!(html.contains("restoreTakeoutTrashAsset"));
+    assert!(html.contains("data-filename=\"${escapeHtml(a.name)}\""));
+    assert!(html.contains("data-asset-id=\"${escapeHtml(e.immich_asset_id)}\""));
+    assert!(!html.contains("deleteTakeoutArchive('"));
+    assert!(!html.contains("restoreTakeoutTrashAsset('"));
     assert!(html.contains("Google 포토 · 드라이브 (Google Takeout)"));
     assert!(!html.contains("id=\"cfgGdriveToken\""));
     assert!(html.contains("id=\"sampleLimitSelect\""));
@@ -482,4 +492,201 @@ async fn test_web_dashboard_connection_and_job_lifecycle() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     }
+}
+
+#[tokio::test]
+async fn test_takeout_upload_integrity_conflict_warnings_and_manual_zip_cleanup() {
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("takeout_api.db");
+    let takeout_dir = temp_dir.path().join("takeout_zips");
+    std::fs::create_dir_all(&takeout_dir).unwrap();
+
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        takeout_dir: takeout_dir.to_str().unwrap().to_string(),
+        ..AppConfig::default()
+    };
+    assert!(!cfg.takeout_auto_delete_zips, "default auto-delete must be false");
+
+    let db = CheckpointDB::connect(&cfg.db_path).await.unwrap();
+    let state = AppState::new(db, cfg);
+    let app = build_router(state.clone());
+
+    // 1. Corrupt/truncated ZIP upload must be rejected with 400 Bad Request and leave no file behind
+    let bad_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/takeout/upload?filename=takeout-2026-001.zip")
+                .body(Body::from(b"PK\x03\x04corrupt_half_uploaded".as_slice()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    assert!(!takeout_dir.join("takeout-2026-001.zip").exists());
+    assert!(!takeout_dir.join("takeout-2026-001.zip.part").exists());
+
+    // 2. Upload while job is running must be rejected with 409 Conflict
+    *state.job_state.write().await = JobState::Syncing;
+    let busy_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/takeout/upload?filename=takeout-2026-001.zip")
+                .body(Body::from(build_sample_takeout_zip_bytes()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(busy_resp.status(), StatusCode::CONFLICT);
+    *state.job_state.write().await = JobState::Idle;
+
+    // 3. Upload -001.zip and -003.zip (skipping -002.zip) -> status reports split ZIP gap warning
+    for fname in ["takeout-2026-001.zip", "takeout-2026-003.zip"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/takeout/upload?filename={}", fname))
+                    .body(Body::from(build_sample_takeout_zip_bytes()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    let status_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status_json: Value =
+        serde_json::from_slice(&to_bytes(status_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(status_json["takeout_info"]["auto_delete_zips"], false);
+    let warnings = status_json["takeout_info"]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].as_str().unwrap().contains("002"));
+
+    // 4. Delete single archive via DELETE /api/takeout/archives/:filename (and reject path traversal)
+    let bad_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/takeout/archives/..secret.zip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_del.status(), StatusCode::BAD_REQUEST);
+
+    let del_one = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/takeout/archives/takeout-2026-003.zip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_one.status(), StatusCode::OK);
+    assert!(!takeout_dir.join("takeout-2026-003.zip").exists());
+    assert!(takeout_dir.join("takeout-2026-001.zip").exists());
+
+    // 5. Manual cleanup via POST /api/takeout/cleanup removes all remaining ZIPs
+    let cleanup_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/takeout/cleanup")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleanup_resp.status(), StatusCode::OK);
+    let cleanup_json: Value =
+        serde_json::from_slice(&to_bytes(cleanup_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(cleanup_json["deleted_count"], 1);
+    assert!(!takeout_dir.join("takeout-2026-001.zip").exists());
+
+    // 6. Filename with apostrophe (`Mom's Photos.zip`) uploads and deletes cleanly
+    let apo_upload = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/takeout/upload?filename=Mom%27s%20Photos.zip")
+                .body(Body::from(build_sample_takeout_zip_bytes()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apo_upload.status(), StatusCode::OK);
+    assert!(takeout_dir.join("Mom's Photos.zip").exists());
+
+    // 7. Active Takeout upload guard blocks concurrent jobs & archive deletions with 409 Conflict
+    state
+        .active_takeout_uploads
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let del_blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/takeout/archives/Mom%27s%20Photos.zip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_blocked.status(), StatusCode::CONFLICT);
+    let job_blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/jobs/start")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "source": "takeout", "mode": "scan" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(job_blocked.status(), StatusCode::CONFLICT);
+    state
+        .active_takeout_uploads
+        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+
+    let apo_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/takeout/archives/Mom%27s%20Photos.zip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(apo_del.status(), StatusCode::OK);
+    assert!(!takeout_dir.join("Mom's Photos.zip").exists());
 }

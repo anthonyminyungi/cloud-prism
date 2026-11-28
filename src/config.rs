@@ -74,6 +74,8 @@ pub struct AppConfig {
     pub gdrive_access_token: String,
     pub gdrive_api_base: String,
     pub takeout_dir: String,
+    #[serde(default)]
+    pub takeout_auto_delete_zips: bool,
     pub immich_url: String,
     pub immich_api_key: String,
     pub enable_nextcloud: bool,
@@ -95,6 +97,7 @@ pub struct RuntimeConfigSummary {
     pub gdrive_configured: bool,
     pub gdrive_api_base: String,
     pub takeout_dir: String,
+    pub takeout_auto_delete_zips: bool,
     pub immich_configured: bool,
     pub immich_url: String,
     pub enable_nextcloud: bool,
@@ -115,6 +118,7 @@ pub struct SettingsUpdateRequest {
     pub gdrive_access_token: Option<String>,
     pub gdrive_api_base: Option<String>,
     pub takeout_dir: Option<String>,
+    pub takeout_auto_delete_zips: Option<bool>,
     pub immich_url: Option<String>,
     pub immich_api_key: Option<String>,
     pub enable_nextcloud: Option<bool>,
@@ -141,6 +145,7 @@ impl Default for AppConfig {
             gdrive_access_token: String::new(),
             gdrive_api_base: DEFAULT_GDRIVE_API_BASE.to_string(),
             takeout_dir: DEFAULT_TAKEOUT_DIR.to_string(),
+            takeout_auto_delete_zips: false,
             immich_url: String::new(),
             immich_api_key: String::new(),
             enable_nextcloud: false,
@@ -234,6 +239,7 @@ impl AppConfig {
             gdrive_configured: !self.gdrive_access_token.is_empty(),
             gdrive_api_base: self.gdrive_api_base.clone(),
             takeout_dir: self.takeout_dir.clone(),
+            takeout_auto_delete_zips: self.takeout_auto_delete_zips,
             immich_configured: !self.immich_url.is_empty() && !self.immich_api_key.is_empty(),
             immich_url: self.immich_url.clone(),
             enable_nextcloud: self.enable_nextcloud,
@@ -274,6 +280,14 @@ impl AppConfig {
             .join("duplicate_merge_report.json")
     }
 
+    pub fn takeout_reconcile_report_path(&self) -> PathBuf {
+        Path::new(&self.db_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("takeout_reconcile_report.json")
+    }
+
     pub fn disk_fallback_tmp_dir(&self) -> PathBuf {
         Path::new(&self.db_path)
             .parent()
@@ -305,6 +319,7 @@ impl AppConfig {
             gdrive_access_token: Some(self.gdrive_access_token.clone()),
             gdrive_api_base: Some(self.gdrive_api_base.clone()),
             takeout_dir: Some(self.takeout_dir.clone()),
+            takeout_auto_delete_zips: Some(self.takeout_auto_delete_zips),
             immich_url: Some(self.immich_url.clone()),
             immich_api_key: Some(self.immich_api_key.clone()),
             enable_nextcloud: Some(self.enable_nextcloud),
@@ -358,6 +373,9 @@ impl AppConfig {
             if !trimmed.is_empty() {
                 self.takeout_dir = trimmed.to_string();
             }
+        }
+        if let Some(auto_del) = req.takeout_auto_delete_zips {
+            self.takeout_auto_delete_zips = auto_del;
         }
         if let Some(ref v) = req.immich_url {
             self.immich_url = normalize_base_url(v);

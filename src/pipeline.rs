@@ -498,6 +498,22 @@ impl SyncPipeline {
             return Ok(());
         }
 
+        if !self.config.takeout_auto_delete_zips {
+            self.state
+                .emit_event(
+                    src,
+                    JobState::Syncing,
+                    None,
+                    format!(
+                        "[{}] Takeout 로컬 ZIP 자동 삭제 옵션이 꺼져 있어 로컬 ZIP {}개를 보존합니다.",
+                        src,
+                        archives.len()
+                    ),
+                )
+                .await;
+            return Ok(());
+        }
+
         if let Some(limit) = self.limit_files {
             self.state
                 .emit_event(
@@ -571,6 +587,21 @@ impl SyncPipeline {
             .db
             .get_uploaded_files_for_delete(src, fetch_limit)
             .await?;
+
+        if uploaded.is_empty() {
+            self.state
+                .emit_event(
+                    src,
+                    JobState::Syncing,
+                    None,
+                    format!(
+                        "[{}] 검증 가능한 신규 백업(UPLOADED) 항목이 0건이어서 로컬 ZIP 아카이브를 보존합니다. 재처리 확인은 [누락 점검]을 사용해 주세요.",
+                        src
+                    ),
+                )
+                .await;
+            return Ok(());
+        }
 
         self.state
             .emit_event(
@@ -861,6 +892,14 @@ impl SyncPipeline {
                     .immich_target
                     .upload_live_photo(&extracted, &file.resource_id, &final_created, modified_at)
                     .await?;
+                if outcome.sync_result == SyncResultKind::Created {
+                    if let Some(ref meta) = downloaded.sidecar_metadata {
+                        let _ = self
+                            .immich_target
+                            .apply_sidecar_metadata_if_missing(&outcome.remote_target_id, meta)
+                            .await;
+                    }
+                }
 
                 let db_size = if !is_livephoto_zip
                     && !is_null_ext
@@ -930,6 +969,14 @@ impl SyncPipeline {
                             modified_at,
                         })
                         .await?;
+                    if outcome.sync_result == SyncResultKind::Created {
+                        if let Some(ref meta) = downloaded.sidecar_metadata {
+                            let _ = self
+                                .immich_target
+                                .apply_sidecar_metadata_if_missing(&outcome.remote_target_id, meta)
+                                .await;
+                        }
+                    }
                     return Ok((
                         downloaded.sha1_hash.clone(),
                         Some(downloaded.size as i64),
@@ -997,6 +1044,15 @@ impl SyncPipeline {
                 modified_at,
             })
             .await?;
+
+        if target_type == TargetType::Immich && outcome.sync_result == SyncResultKind::Created {
+            if let Some(ref meta) = downloaded.sidecar_metadata {
+                let _ = self
+                    .immich_target
+                    .apply_sidecar_metadata_if_missing(&outcome.remote_target_id, meta)
+                    .await;
+            }
+        }
 
         Ok((
             downloaded.sha1_hash.clone(),
@@ -4738,7 +4794,10 @@ pub fn spawn_auto_sync_scheduler(state: Arc<AppState>) {
                     .into_iter()
                     .map(|s| s.as_str().to_string())
                     .collect()
-            };
+            }
+            .into_iter()
+            .filter(|s| s != SourceType::Takeout.as_str())
+            .collect();
             if sources.is_empty() {
                 continue;
             }

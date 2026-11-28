@@ -7,7 +7,7 @@ use crate::router::{
 };
 use crate::sources::{
     build_target_http_client, stream_response_to_temp, DownloadedSourceFile, ExtractedLivePhoto,
-    IO_STREAM_BUFFER_SIZE,
+    SidecarAssetMetadata, IO_STREAM_BUFFER_SIZE,
 };
 use crate::targets::{TargetProvider, UploadContext, UploadOutcome, VerifyStatus};
 use anyhow::{anyhow, Result};
@@ -2557,8 +2557,101 @@ impl ImmichTarget {
         }
         Ok(())
     }
+}
 
-    async fn inspect_asset_status(&self, asset_id: &str) -> VerifyStatus {
+#[derive(Debug, Clone, Default)]
+pub struct TrashedAssetIndex {
+    pub ids: HashSet<String>,
+    pub by_sha1: HashMap<String, ImmichDuplicateAssetDto>,
+}
+
+impl ImmichTarget {
+    pub async fn fetch_trashed_asset_index(&self) -> Result<TrashedAssetIndex> {
+        let mut index = TrashedAssetIndex::default();
+        for vis in [None, Some("archive")] {
+            let mut page: u32 = 1;
+            loop {
+                let (items, next_page) = self
+                    .search_trashed_assets_page(page, 500, vis)
+                    .await?;
+                for item in items {
+                    if !item.is_trashed || item.id.trim().is_empty() {
+                        continue;
+                    }
+                    if index.ids.insert(item.id.clone()) {
+                        if let Some(sha1) = decode_immich_checksum_to_hex(item.checksum.as_deref()) {
+                            index.by_sha1.entry(sha1).or_insert(item);
+                        }
+                    }
+                }
+                match next_page {
+                    Some(np) => page = np,
+                    None => break,
+                }
+            }
+        }
+        Ok(index)
+    }
+
+    /// Non-destructively fills missing GPS, description, or favorite flag from a Takeout sidecar
+    /// onto a newly created Immich asset without overwriting existing EXIF date/timezone or GPS.
+    pub async fn apply_sidecar_metadata_if_missing(
+        &self,
+        asset_id: &str,
+        meta: &SidecarAssetMetadata,
+    ) -> Result<bool> {
+        let Some(clean_id) = is_valid_immich_asset_id_candidate(Some(asset_id)) else {
+            return Ok(false);
+        };
+        if !meta.has_any() {
+            return Ok(false);
+        }
+
+        let Some(detail) = self.get_asset_detail(clean_id).await? else {
+            return Ok(false);
+        };
+        let existing_has_gps = detail
+            .exif_info
+            .as_ref()
+            .and_then(|e| Some((e.latitude?, e.longitude?)))
+            .map(|(lat, lon)| lat.abs() >= 1e-6 || lon.abs() >= 1e-6)
+            .unwrap_or(false);
+        let existing_has_desc = detail
+            .exif_info
+            .as_ref()
+            .and_then(|e| e.description.as_deref())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let existing_favorite = detail.is_favorite;
+
+        let mut req = AssetMetadataUpdateRequest {
+            ids: vec![clean_id.to_string()],
+            ..Default::default()
+        };
+        if !existing_has_gps {
+            if let (Some(lat), Some(lon)) = (meta.latitude, meta.longitude) {
+                req.latitude = Some(lat);
+                req.longitude = Some(lon);
+            }
+        }
+        if !existing_has_desc {
+            if let Some(ref desc) = meta.description {
+                req.description = Some(desc.clone());
+            }
+        }
+        if !existing_favorite && meta.is_favorite == Some(true) {
+            req.is_favorite = Some(true);
+        }
+
+        if !req.has_updates() {
+            return Ok(false);
+        }
+
+        self.update_asset_metadata(&req).await?;
+        Ok(true)
+    }
+
+    pub async fn inspect_asset_status(&self, asset_id: &str) -> VerifyStatus {
         let url = format!("{}/{}", self.endpoint(ENDPOINT_ASSETS), asset_id);
         let resp = match self
             .limiter
@@ -2712,11 +2805,25 @@ impl TargetProvider for ImmichTarget {
             }
         }
 
+        let trashed_index = self.fetch_trashed_asset_index().await.ok();
+
         for chunk in check_items.chunks(500) {
             match self.check_bulk_hashes(chunk).await {
                 Ok(chunk_res) => {
-                    for (res_id, _) in chunk {
+                    for (res_id, sha1) in chunk {
                         if let Some(Some(asset_id)) = chunk_res.get(res_id) {
+                            let sha1_lower = sha1.trim().to_ascii_lowercase();
+                            let is_trashed_hit = trashed_index
+                                .as_ref()
+                                .map(|ti| {
+                                    ti.ids.contains(asset_id)
+                                        || ti.by_sha1.contains_key(&sha1_lower)
+                                })
+                                .unwrap_or(false);
+                            if is_trashed_hit {
+                                out.insert(res_id.clone(), VerifyStatus::TrashedOnTarget);
+                                continue;
+                            }
                             let existing_rec = by_id.get(res_id.as_str()).copied();
                             let needs_id_heal = existing_rec
                                 .map(|rec| {

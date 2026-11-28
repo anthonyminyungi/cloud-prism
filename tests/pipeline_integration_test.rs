@@ -439,11 +439,12 @@ async fn test_takeout_sync_preserves_zip_on_sample_limit_and_auto_deletes_after_
     let takeout_dir = temp_dir.path().join("takeout_staging");
     std::fs::create_dir_all(&takeout_dir).unwrap();
 
+    let fixed_dt = zip::DateTime::from_date_and_time(2026, 5, 1, 12, 0, 0).unwrap();
     let zip_path = takeout_dir.join("takeout-2026-001.zip");
     {
         let file = File::create(&zip_path).unwrap();
         let mut zip = ZipWriter::new(file);
-        let opts = SimpleFileOptions::default();
+        let opts = SimpleFileOptions::default().last_modified_time(fixed_dt);
         zip.start_file("Takeout/Photos/a.jpg", opts).unwrap();
         zip.write_all(b"jpeg_content_alpha").unwrap();
         zip.start_file("Takeout/Photos/b.jpg", opts).unwrap();
@@ -520,17 +521,48 @@ async fn test_takeout_sync_preserves_zip_on_sample_limit_and_auto_deletes_after_
         "Sync before full archive scan completes must NOT delete local Takeout ZIP"
     );
 
-    // 3. Full auto run (no limit) verifies BOTH on Immich and deletes takeout-2026-001.zip
-    let stats_full = full_pipeline.run_auto().await.unwrap();
+    // 3. Full auto run with default `takeout_auto_delete_zips = false` MUST preserve local ZIP
+    let stats_default = full_pipeline.run_auto().await.unwrap();
+    assert_eq!(stats_default.uploaded_immich_created, 2);
+    assert_eq!(stats_default.pending_files, 0);
+    assert_eq!(stats_default.failed_files, 0);
+    assert!(
+        zip_path.exists(),
+        "Default takeout_auto_delete_zips=false must preserve local Takeout ZIP"
+    );
+
+    // 4. Full auto run with opt-in `takeout_auto_delete_zips = true` verifies BOTH on Immich and deletes ZIP
+    let mut cfg_auto_del = state.effective_config().await;
+    cfg_auto_del.takeout_auto_delete_zips = true;
+    let auto_del_pipeline =
+        SyncPipeline::from_config(state.clone(), cfg_auto_del.clone(), "takeout").unwrap();
+    let stats_full = auto_del_pipeline.run_auto().await.unwrap();
     assert_eq!(stats_full.uploaded_immich_created, 2);
     assert_eq!(stats_full.pending_files, 0);
     assert_eq!(stats_full.failed_files, 0);
     assert_eq!(stats_full.deleted_files, 2);
     assert!(
         !zip_path.exists(),
-        "Local Takeout ZIP must be automatically deleted after full verified sync"
+        "Local Takeout ZIP must be automatically deleted when takeout_auto_delete_zips=true after full verified sync"
     );
     assert!(!state.readiness_summary().await.sync_tab_enabled);
+
+    // 5. Re-uploading the exact same ZIP after all rows are DELETED must NOT delete the ZIP with 0 verified items!
+    {
+        let file = File::create(&zip_path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().last_modified_time(fixed_dt);
+        zip.start_file("Takeout/Photos/a.jpg", opts).unwrap();
+        zip.write_all(b"jpeg_content_alpha").unwrap();
+        zip.start_file("Takeout/Photos/b.jpg", opts).unwrap();
+        zip.write_all(b"jpeg_content_bravo").unwrap();
+        zip.finish().unwrap();
+    }
+    let _ = auto_del_pipeline.run_auto().await.unwrap();
+    assert!(
+        zip_path.exists(),
+        "Re-uploading ZIP when 0 UPLOADED items exist to verify must NOT auto-delete the ZIP"
+    );
 }
 
 #[tokio::test]
@@ -1003,6 +1035,7 @@ async fn test_takeout_combined_photos_and_drive_routes_photos_to_immich_and_docs
         db_path: db_path.to_str().unwrap().to_string(),
         tmp_dir: tmp_download_dir.to_str().unwrap().to_string(),
         takeout_dir: takeout_dir.to_str().unwrap().to_string(),
+        takeout_auto_delete_zips: true,
         immich_url: mock_server.uri(),
         immich_api_key: "test_immich_key".to_string(),
         enable_nextcloud: true,
@@ -1084,6 +1117,7 @@ async fn test_takeout_preserves_zip_when_nextcloud_disabled_and_archive_contains
         db_path: db_path.to_str().unwrap().to_string(),
         tmp_dir: tmp_download_dir.to_str().unwrap().to_string(),
         takeout_dir: takeout_dir.to_str().unwrap().to_string(),
+        takeout_auto_delete_zips: true,
         immich_url: mock_server.uri(),
         immich_api_key: "test_key".to_string(),
         enable_nextcloud: false, // Nextcloud disabled!
@@ -4011,4 +4045,607 @@ async fn test_merge_immich_duplicates_partial_hold_manual_merge_toctou_and_devic
     .unwrap();
     assert_eq!(ok_merge_json["resolution"], "merged");
     assert_eq!(ok_merge_json["summary"]["merged_groups"], 1);
+}
+
+#[tokio::test]
+async fn test_immich_inspect_exists_batch_separates_trashed_from_present_on_bulk_reject() {
+    use mybox_immich_sync::db::FileRecord;
+    use mybox_immich_sync::limiter::RateLimiter;
+    use mybox_immich_sync::targets::immich::ImmichTarget;
+    use mybox_immich_sync::targets::{TargetProvider, VerifyStatus};
+
+    let mock_server = MockServer::start().await;
+
+    // Immich bulk-upload-check returns "reject" for BOTH active and trashed assets
+    Mock::given(method("POST"))
+        .and(path("/api/assets/bulk-upload-check"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [
+                { "id": "res_active", "action": "reject", "assetId": "asset-active-1" },
+                { "id": "res_trashed", "action": "reject", "assetId": "asset-trashed-2" }
+            ]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // Immich search/metadata (trashed assets) reports asset-trashed-2 as trashed
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "asset-trashed-2",
+                        "originalFileName": "trashed.jpg",
+                        "isTrashed": true,
+                        "checksum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let target = ImmichTarget::new(
+        mock_server.uri(),
+        "api-key".to_string(),
+        RateLimiter::new(100.0, 1),
+    );
+
+    let make_rec = |res_id: &str, sha1: &str| FileRecord {
+        source_type: "takeout".to_string(),
+        resource_id: res_id.to_string(),
+        name: format!("{}.jpg", res_id),
+        parent_path: "/".to_string(),
+        size: 100,
+        created_time: "2025-01-01T00:00:00Z".to_string(),
+        modified_time: "2025-01-01T00:00:00Z".to_string(),
+        target_type: "immich".to_string(),
+        sha1_hash: Some(sha1.to_string()),
+        remote_target_id: None,
+        sync_result: Some("created".to_string()),
+        status: "UPLOADED".to_string(),
+        retry_count: 0,
+        error_msg: None,
+        updated_at: "2025-01-01T00:00:00Z".to_string(),
+    };
+
+    let files = vec![
+        make_rec("res_active", "1111111111111111111111111111111111111111"),
+        make_rec("res_trashed", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    ];
+
+    let map = target.inspect_exists_batch(&files).await;
+    assert!(matches!(
+        map.get("res_active"),
+        Some(VerifyStatus::Present { .. })
+    ));
+    assert_eq!(
+        map.get("res_trashed"),
+        Some(&VerifyStatus::TrashedOnTarget)
+    );
+}
+
+#[tokio::test]
+async fn test_takeout_reconcile_winner_skip_trash_warn_restore_album_dedup_and_missing_upload() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use mybox_immich_sync::db::FileUpsert;
+    use mybox_immich_sync::takeout_reconcile::run_takeout_reconcile;
+    use mybox_immich_sync::web::build_router;
+    use sha1::{Digest, Sha1};
+    use std::fs::File;
+    use std::io::Write;
+    use tower::ServiceExt;
+    use wiremock::matchers::body_json;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    let mock_server = MockServer::start().await;
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("reconcile.db");
+    let tmp_dir = temp_dir.path().join("tmp");
+    let takeout_dir = temp_dir.path().join("takeout");
+    std::fs::create_dir_all(&takeout_dir).unwrap();
+
+    let active_bytes = b"active_photo_bytes_111";
+    let winner_loser_bytes = b"merged_loser_jpg_bytes_222";
+    let trashed_bytes = b"trashed_photo_bytes_333";
+    let missing_bytes = b"missing_photo_bytes_444";
+
+    let sha_trashed = hex::encode(Sha1::digest(trashed_bytes));
+
+    // Build a Takeout ZIP with:
+    // 1. active.jpg (in both year folder AND album folder -> must dedup album copy!)
+    // 2. merged_loser.jpg (original SHA-1 not in Immich, but DB points to alive winner asset -> must SKIP!)
+    // 3. trashed.jpg (SHA-1 in Immich Trash -> must WARN & NOT auto-restore/re-upload!)
+    // 4. missing.jpg + sidecar with GPS/description/favorited -> truly missing -> upload in Step 2!
+    // 5. Google Photos/휴지통/ignored.jpg -> must skip as trash folder
+    // 6. Drive/config.json -> preserved as Nextcloud file (missing -> uploaded to Nextcloud in Step 2!)
+    let zip_path = takeout_dir.join("takeout-20261128-001.zip");
+    {
+        let f = File::create(&zip_path).unwrap();
+        let mut zip = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default();
+
+        zip.start_file("Takeout/Google 포토/Photos from 2024/active.jpg", opts)
+            .unwrap();
+        zip.write_all(active_bytes).unwrap();
+        // Exact album duplicate of active.jpg
+        zip.start_file("Takeout/Google 포토/제주여행/active.jpg", opts)
+            .unwrap();
+        zip.write_all(active_bytes).unwrap();
+
+        zip.start_file(
+            "Takeout/Google 포토/Photos from 2024/merged_loser.jpg",
+            opts,
+        )
+        .unwrap();
+        zip.write_all(winner_loser_bytes).unwrap();
+
+        zip.start_file("Takeout/Google 포토/Photos from 2024/trashed.jpg", opts)
+            .unwrap();
+        zip.write_all(trashed_bytes).unwrap();
+
+        zip.start_file("Takeout/Google 포토/Photos from 2024/missing.jpg", opts)
+            .unwrap();
+        zip.write_all(missing_bytes).unwrap();
+        zip.start_file(
+            "Takeout/Google 포토/Photos from 2024/missing.jpg.supplemental-metadata.json",
+            opts,
+        )
+        .unwrap();
+        zip.write_all(
+            r#"{"title":"missing.jpg","description":"복구 사진","favorited":true,"photoTakenTime":{"timestamp":"1735689600"},"geoData":{"latitude":37.5665,"longitude":126.9780}}"#.as_bytes(),
+        )
+        .unwrap();
+
+        zip.start_file("Takeout/Google 포토/휴지통/ignored.jpg", opts)
+            .unwrap();
+        zip.write_all(b"trash_folder_bytes").unwrap();
+
+        zip.start_file("Takeout/드라이브/개발/config.json", opts)
+            .unwrap();
+        zip.write_all(br#"{"ok":true}"#).unwrap();
+
+        zip.finish().unwrap();
+    }
+
+    let db = CheckpointDB::connect(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    // Seed prior DB state (all marked DELETED from previous run!)
+    // merged_loser.jpg was remapped to winner `asset-heic-winner`
+    db.upsert_files(&[FileUpsert {
+        source_type: "takeout".to_string(),
+        resource_id: "Takeout/Google 포토/Photos from 2024/merged_loser.jpg".to_string(),
+        name: "merged_loser.jpg".to_string(),
+        parent_path: "/Photos from 2024".to_string(),
+        size: winner_loser_bytes.len() as i64,
+        created_time: "2024-05-01T00:00:00Z".to_string(),
+        modified_time: "2024-05-01T00:00:00Z".to_string(),
+        target_type: "immich".to_string(),
+        sha1_hash: Some("winner_heic_sha1".to_string()),
+    }])
+    .await
+    .unwrap();
+    db.mark_file_uploaded(
+        "takeout",
+        "Takeout/Google 포토/Photos from 2024/merged_loser.jpg",
+        "winner_heic_sha1",
+        "asset-heic-winner",
+        "duplicate",
+    )
+    .await
+    .unwrap();
+    db.mark_file_deleted(
+        "takeout",
+        "Takeout/Google 포토/Photos from 2024/merged_loser.jpg",
+    )
+    .await
+    .unwrap();
+
+    // Mock Immich trashed index: trashed.jpg is in Immich Trash
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "asset-in-trash-3",
+                        "originalFileName": "trashed.jpg",
+                        "isTrashed": true,
+                        "checksum": sha_trashed
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // Mock Immich bulk-upload-check: active -> reject, trashed -> reject, merged_loser -> accept, missing -> accept
+    Mock::given(method("POST"))
+        .and(path("/api/assets/bulk-upload-check"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [
+                { "id": "Takeout/Google 포토/Photos from 2024/active.jpg", "action": "reject", "assetId": "asset-active-1" },
+                { "id": "Takeout/Google 포토/Photos from 2024/trashed.jpg", "action": "reject", "assetId": "asset-in-trash-3" },
+                { "id": "Takeout/Google 포토/Photos from 2024/merged_loser.jpg", "action": "accept" },
+                { "id": "Takeout/Google 포토/Photos from 2024/missing.jpg", "action": "accept" }
+            ]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // Mock GET /api/assets/asset-heic-winner -> alive (!isTrashed)
+    Mock::given(method("GET"))
+        .and(path("/api/assets/asset-heic-winner"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "asset-heic-winner",
+            "isTrashed": false
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // Mock Nextcloud PROPFIND (missing) + MKCOL + PUT for config.json
+    Mock::given(method("PROPFIND"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("MKCOL"))
+        .respond_with(ResponseTemplate::new(201))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(
+            "/remote.php/dav/files/ncuser/GoogleDrive/%EA%B0%9C%EB%B0%9C/config.json",
+        ))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    // Mock Immich upload for missing.jpg ONLY (expect exactly 1 upload!)
+    Mock::given(method("POST"))
+        .and(path("/api/assets"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": "asset-missing-restored-4",
+            "status": "created"
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    // Mock GET detail (no EXIF GPS/desc yet) + PUT metadata for sidecar GPS/desc/favorite
+    Mock::given(method("GET"))
+        .and(path("/api/assets/asset-missing-restored-4"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "asset-missing-restored-4",
+            "originalFileName": "missing.jpg",
+            "isFavorite": false,
+            "isTrashed": false,
+            "exifInfo": {}
+        })))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/assets"))
+        .and(body_json(json!({
+            "ids": ["asset-missing-restored-4"],
+            "isFavorite": true,
+            "latitude": 37.5665,
+            "longitude": 126.978,
+            "description": "복구 사진"
+        })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    // Mock single trash restore endpoint for asset-in-trash-3
+    Mock::given(method("POST"))
+        .and(path("/api/trash/restore/assets"))
+        .and(body_json(json!({ "ids": ["asset-in-trash-3"] })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        tmp_dir: tmp_dir.to_str().unwrap().to_string(),
+        takeout_dir: takeout_dir.to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "test-key".to_string(),
+        enable_nextcloud: true,
+        nextcloud_url: mock_server.uri(),
+        nextcloud_user: "ncuser".to_string(),
+        nextcloud_app_password: "ncpw".to_string(),
+        nextcloud_base_dir: "/".to_string(),
+        rate_limit_rps: 200.0,
+        max_retries: 1,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    // Step 1: Dry-Run
+    let missing_count = run_takeout_reconcile(state.clone(), cfg.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(missing_count, 2, "1 missing Immich + 1 missing Nextcloud");
+
+    let rep = state
+        .takeout_reconcile_report
+        .read()
+        .await
+        .clone()
+        .expect("reconcile report must be saved");
+    assert_eq!(rep.summary.deduped_album_copies, 1);
+    assert_eq!(rep.summary.skipped_trash_folder, 1);
+    assert_eq!(rep.summary.already_in_immich, 1);
+    assert_eq!(rep.summary.covered_by_merged_winner, 1);
+    assert_eq!(rep.summary.in_immich_trash, 1);
+    assert_eq!(rep.summary.missing_immich, 1);
+    assert_eq!(rep.summary.missing_nextcloud, 1);
+    assert!(zip_path.exists(), "Dry-run must preserve ZIP");
+
+    // Step 2: Execute missing-only upload (reuses saved report without re-hashing!)
+    let uploaded = run_takeout_reconcile(state.clone(), cfg.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(uploaded, 2);
+    assert!(zip_path.exists(), "Reconcile must preserve ZIP");
+
+    let rep_after = state
+        .takeout_reconcile_report
+        .read()
+        .await
+        .clone()
+        .unwrap();
+    assert_eq!(rep_after.summary.uploaded_immich, 1);
+    assert_eq!(rep_after.summary.uploaded_nextcloud, 1);
+    assert_eq!(rep_after.summary.missing_immich, 0);
+    assert_eq!(rep_after.summary.missing_nextcloud, 0);
+    assert_eq!(rep_after.summary.in_immich_trash, 1);
+
+    // Step 3: Single-click restore of `asset-in-trash-3` via POST /api/takeout/reconcile-restore
+    let app = build_router(state.clone());
+    let restore_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/takeout/reconcile-restore")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "asset_id": "asset-in-trash-3" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restore_resp.status(), StatusCode::OK);
+    let restore_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(restore_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restore_json["restored_entries"], 1);
+    assert_eq!(restore_json["summary"]["restored_from_trash"], 1);
+    assert_eq!(restore_json["summary"]["in_immich_trash"], 0);
+}
+
+#[tokio::test]
+async fn test_takeout_reconcile_edge_cases_incomplete_cache_winner_error_and_retry() {
+    use mybox_immich_sync::db::FileUpsert;
+    use mybox_immich_sync::limiter::RateLimiter;
+    use mybox_immich_sync::sources::SidecarAssetMetadata;
+    use mybox_immich_sync::takeout_reconcile::{
+        run_takeout_reconcile, run_takeout_reconcile_with_limit, TakeoutReconcileResolution,
+        TakeoutReconcileVerdict,
+    };
+    use mybox_immich_sync::targets::immich::ImmichTarget;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    let mock_server = MockServer::start().await;
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("reconcile_edge.db");
+    let tmp_dir = temp_dir.path().join("tmp");
+    let takeout_dir = temp_dir.path().join("takeout");
+    std::fs::create_dir_all(&takeout_dir).unwrap();
+
+    let zip_path = takeout_dir.join("takeout-edge-001.zip");
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+
+        zip.start_file("Takeout/Google 포토/Photos from 2024/loser_err.jpg", opts)
+            .unwrap();
+        zip.write_all(b"loser_winner_503_bytes").unwrap();
+
+        zip.start_file("Takeout/Google 포토/Photos from 2024/retry_me.jpg", opts)
+            .unwrap();
+        zip.write_all(b"retry_upload_bytes").unwrap();
+
+        zip.finish().unwrap();
+    }
+
+    let db = CheckpointDB::connect(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    db.upsert_files(&[FileUpsert {
+        source_type: "takeout".to_string(),
+        resource_id: "Takeout/Google 포토/Photos from 2024/loser_err.jpg".to_string(),
+        name: "loser_err.jpg".to_string(),
+        parent_path: "/Photos from 2024".to_string(),
+        size: 22,
+        created_time: "2024-05-01T00:00:00Z".to_string(),
+        modified_time: "2024-05-01T00:00:00Z".to_string(),
+        target_type: "immich".to_string(),
+        sha1_hash: Some("winner_503_sha1".to_string()),
+    }])
+    .await
+    .unwrap();
+    db.mark_file_uploaded(
+        "takeout",
+        "Takeout/Google 포토/Photos from 2024/loser_err.jpg",
+        "winner_503_sha1",
+        "asset-winner-503",
+        "duplicate",
+    )
+    .await
+    .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/assets/bulk-upload-check"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [
+                { "id": "Takeout/Google 포토/Photos from 2024/loser_err.jpg", "action": "accept" },
+                { "id": "Takeout/Google 포토/Photos from 2024/retry_me.jpg", "action": "accept" }
+            ]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // Winner status returns 503 -> must be classified as Failed (NOT MissingImmich!)
+    Mock::given(method("GET"))
+        .and(path("/api/assets/asset-winner-503"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&mock_server)
+        .await;
+
+    // First POST /api/assets fails with 400 (non-retryable), second succeeds with 201!
+    let upload_attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_clone = Arc::clone(&upload_attempts);
+    Mock::given(method("POST"))
+        .and(path("/api/assets"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let n = attempts_clone.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(400).set_body_string("simulated transient failure")
+            } else {
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "id": "asset-retry-ok",
+                    "status": "created"
+                }))
+            }
+        })
+        .mount(&mock_server)
+        .await;
+
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        tmp_dir: tmp_dir.to_str().unwrap().to_string(),
+        takeout_dir: takeout_dir.to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "test-key".to_string(),
+        enable_nextcloud: false,
+        rate_limit_rps: 200.0,
+        max_retries: 0,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    // 1. Limited Dry-Run (limit = 1) must set `is_complete = false`
+    let _ = run_takeout_reconcile_with_limit(state.clone(), cfg.clone(), true, Some(1))
+        .await
+        .unwrap();
+    let limited_rep = state
+        .takeout_reconcile_report
+        .read()
+        .await
+        .clone()
+        .unwrap();
+    assert!(
+        !limited_rep.is_complete,
+        "Limited dry-run report must not be marked complete"
+    );
+
+    // 2. Full Step 2 must NOT reuse the incomplete limited report; it scans both files,
+    //    classifies `loser_err.jpg` as Failed (winner 503), and tries uploading ONLY `retry_me.jpg` (which fails on attempt 1)
+    let uploaded_first = run_takeout_reconcile(state.clone(), cfg.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(uploaded_first, 0);
+    assert_eq!(upload_attempts.load(Ordering::SeqCst), 1);
+
+    let rep_after_fail = state
+        .takeout_reconcile_report
+        .read()
+        .await
+        .clone()
+        .unwrap();
+    assert!(rep_after_fail.is_complete);
+    assert_eq!(rep_after_fail.summary.missing_immich, 1);
+    assert_eq!(
+        rep_after_fail.summary.failed, 2,
+        "1 winner-503 failure + 1 upload failure"
+    );
+    let loser_entry = rep_after_fail
+        .entries
+        .iter()
+        .find(|e| e.name == "loser_err.jpg")
+        .unwrap();
+    assert_eq!(loser_entry.verdict, TakeoutReconcileVerdict::Failed);
+    let retry_entry = rep_after_fail
+        .entries
+        .iter()
+        .find(|e| e.name == "retry_me.jpg")
+        .unwrap();
+    assert_eq!(retry_entry.verdict, TakeoutReconcileVerdict::MissingImmich);
+    assert_eq!(retry_entry.resolution, TakeoutReconcileResolution::Failed);
+
+    // 3. Re-running Step 2 reuses the complete report and retries the previously Failed missing entry!
+    let uploaded_retry = run_takeout_reconcile(state.clone(), cfg.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(uploaded_retry, 1);
+    assert_eq!(upload_attempts.load(Ordering::SeqCst), 2);
+
+    let rep_after_retry = state
+        .takeout_reconcile_report
+        .read()
+        .await
+        .clone()
+        .unwrap();
+    assert_eq!(rep_after_retry.summary.uploaded_immich, 1);
+    assert_eq!(rep_after_retry.summary.missing_immich, 0);
+    assert_eq!(
+        rep_after_retry.summary.failed, 1,
+        "Retry success must decrement upload failure while keeping winner-503 failure"
+    );
+
+    // 4. `apply_sidecar_metadata_if_missing` must NOT PUT when `get_asset_detail` fails (503)
+    let immich = ImmichTarget::new(
+        mock_server.uri(),
+        "test-key".to_string(),
+        RateLimiter::new(200.0, 0),
+    );
+    let meta = SidecarAssetMetadata {
+        latitude: Some(37.5),
+        longitude: Some(127.0),
+        description: Some("should not overwrite".to_string()),
+        is_favorite: Some(true),
+    };
+    let err_res = immich
+        .apply_sidecar_metadata_if_missing("asset-winner-503", &meta)
+        .await;
+    assert!(
+        err_res.is_err(),
+        "Transient get_asset_detail failure must propagate error instead of overwriting metadata"
+    );
 }
