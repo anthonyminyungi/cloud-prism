@@ -1,4 +1,6 @@
-use mybox_immich_sync::db::{CheckpointDB, FileUpsert};
+use mybox_immich_sync::db::{
+    CheckpointDB, EventLogInsert, FileUpsert, MAX_PERSISTED_EVENT_LOGS, MAX_PERSISTED_JOB_RUNS,
+};
 use tempfile::TempDir;
 
 #[tokio::test]
@@ -839,4 +841,292 @@ async fn test_immich_same_parent_name_does_not_mangle_filename_and_reconciled_up
     assert_eq!(updated.remote_target_id.as_deref(), Some("asset-restored-1"));
     assert_eq!(updated.sha1_hash.as_deref(), Some("sha1_restored"));
     assert_eq!(updated.size, 1024);
+}
+
+#[tokio::test]
+async fn test_event_logs_insert_filter_after_id_and_prune() {
+    let db = CheckpointDB::connect(":memory:").await.unwrap();
+
+    let run_1 = db
+        .create_job_run("web", "sync", "mybox", false)
+        .await
+        .unwrap();
+    let run_2 = db
+        .create_job_run("scheduler", "auto", "gdrive", true)
+        .await
+        .unwrap();
+
+    let id_1 = db
+        .insert_event_log(&EventLogInsert {
+            run_id: Some(run_1),
+            timestamp: "2026-11-29T00:00:01Z".to_string(),
+            source: "mybox".to_string(),
+            state: "syncing".to_string(),
+            level: "info".to_string(),
+            current_file: Some("a.jpg".to_string()),
+            message: "info message".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let id_2 = db
+        .insert_event_log(&EventLogInsert {
+            run_id: Some(run_1),
+            timestamp: "2026-11-29T00:00:02Z".to_string(),
+            source: "mybox".to_string(),
+            state: "syncing".to_string(),
+            level: "warn".to_string(),
+            current_file: Some("b.jpg".to_string()),
+            message: "warn message".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let id_3 = db
+        .insert_event_log(&EventLogInsert {
+            run_id: Some(run_2),
+            timestamp: "2026-11-29T00:00:03Z".to_string(),
+            source: "gdrive".to_string(),
+            state: "scanning".to_string(),
+            level: "error".to_string(),
+            current_file: None,
+            message: "error message".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let id_4 = db
+        .insert_event_log(&EventLogInsert {
+            run_id: None,
+            timestamp: "2026-11-29T00:00:04Z".to_string(),
+            source: "system".to_string(),
+            state: "idle".to_string(),
+            level: "info".to_string(),
+            current_file: None,
+            message: "detached info".to_string(),
+        })
+        .await
+        .unwrap();
+
+    assert!(id_1 < id_2 && id_2 < id_3 && id_3 < id_4);
+
+    // Chronological ascending order when after_id is None
+    let all_none = db.get_event_logs(None, None, None, 500).await.unwrap();
+    let all_explicit = db
+        .get_event_logs(Some("all"), None, None, 500)
+        .await
+        .unwrap();
+    assert_eq!(all_none, all_explicit);
+    assert_eq!(
+        all_none.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![id_1, id_2, id_3, id_4]
+    );
+
+    // Level filtering: "warn" includes warn + error; "error" includes only error; other exact match
+    let warn_plus = db
+        .get_event_logs(Some("warn"), None, None, 500)
+        .await
+        .unwrap();
+    assert_eq!(
+        warn_plus.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![id_2, id_3]
+    );
+
+    let err_only = db
+        .get_event_logs(Some("error"), None, None, 500)
+        .await
+        .unwrap();
+    assert_eq!(err_only.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_3]);
+
+    let info_only = db
+        .get_event_logs(Some("info"), None, None, 500)
+        .await
+        .unwrap();
+    assert_eq!(
+        info_only.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![id_1, id_4]
+    );
+
+    // run_id filtering
+    let run1_logs = db
+        .get_event_logs(None, Some(run_1), None, 500)
+        .await
+        .unwrap();
+    assert_eq!(
+        run1_logs.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![id_1, id_2]
+    );
+
+    // after_id cursor returns strictly id > after_id in ascending order
+    let backfilled = db
+        .get_event_logs(None, None, Some(id_2), 500)
+        .await
+        .unwrap();
+    assert_eq!(
+        backfilled.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![id_3, id_4]
+    );
+
+    // limit = 0 clamps to 1
+    let latest_one = db.get_event_logs(None, None, None, 0).await.unwrap();
+    assert_eq!(latest_one.len(), 1);
+    assert_eq!(latest_one[0].id, id_4);
+
+    // Insert up to id = 2100 so periodic pruning (id % 100 == 0) triggers at id = 2000 and 2100
+    for n in (id_4 + 1)..=2100 {
+        let inserted_id = db
+            .insert_event_log(&EventLogInsert {
+                run_id: None,
+                timestamp: "2026-11-29T00:01:00Z".to_string(),
+                source: "mybox".to_string(),
+                state: "syncing".to_string(),
+                level: "info".to_string(),
+                current_file: None,
+                message: format!("bulk log {}", n),
+            })
+            .await
+            .unwrap();
+        assert_eq!(inserted_id, n);
+    }
+
+    // limit = 999 clamps to 500
+    let clamped_500 = db.get_event_logs(None, None, None, 999).await.unwrap();
+    assert_eq!(clamped_500.len(), 500);
+    assert_eq!(clamped_500.first().unwrap().id, 1601);
+    assert_eq!(clamped_500.last().unwrap().id, 2100);
+
+    // Paginate via after_id to verify exact retained count == MAX_PERSISTED_EVENT_LOGS (2000)
+    let mut total_retained = Vec::new();
+    let mut cursor = Some(0i64);
+    loop {
+        let batch = db.get_event_logs(None, None, cursor, 500).await.unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        cursor = Some(batch.last().unwrap().id);
+        total_retained.extend(batch);
+    }
+    assert_eq!(total_retained.len() as u64, MAX_PERSISTED_EVENT_LOGS);
+    assert_eq!(total_retained.first().unwrap().id, 101);
+    assert_eq!(total_retained.last().unwrap().id, 2100);
+
+    // Insert 5 more rows (not hitting % 100), then call prune_old_event_logs explicitly
+    for n in 2101..=2105 {
+        db.insert_event_log(&EventLogInsert {
+            run_id: None,
+            timestamp: "2026-11-29T00:02:00Z".to_string(),
+            source: "mybox".to_string(),
+            state: "idle".to_string(),
+            level: "info".to_string(),
+            current_file: None,
+            message: format!("extra {}", n),
+        })
+        .await
+        .unwrap();
+    }
+    let pruned = db.prune_old_event_logs().await.unwrap();
+    assert_eq!(pruned, 5);
+
+    let mut total_after_manual_prune = 0u64;
+    let mut cursor = Some(0i64);
+    loop {
+        let batch = db.get_event_logs(None, None, cursor, 500).await.unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        cursor = Some(batch.last().unwrap().id);
+        total_after_manual_prune += batch.len() as u64;
+    }
+    assert_eq!(total_after_manual_prune, MAX_PERSISTED_EVENT_LOGS);
+}
+
+#[tokio::test]
+async fn test_job_runs_lifecycle_recover_scoped_and_prune() {
+    let db = CheckpointDB::connect(":memory:").await.unwrap();
+
+    let web_done = db
+        .create_job_run("web", "sync", "mybox", false)
+        .await
+        .unwrap();
+    let web_running = db
+        .create_job_run("web", "auto", "gdrive", true)
+        .await
+        .unwrap();
+    let sched_running = db
+        .create_job_run("scheduler", "auto", "mybox", false)
+        .await
+        .unwrap();
+    let cli_running = db
+        .create_job_run("cli", "scan", "takeout", false)
+        .await
+        .unwrap();
+
+    db.finish_job_run(web_done, "completed", 42, 1, Some("완료 42건"))
+        .await
+        .unwrap();
+
+    // Recover only web + scheduler running rows; cli running & web completed must remain untouched
+    let recovered = db
+        .recover_interrupted_runs(&["web", "scheduler"])
+        .await
+        .unwrap();
+    assert_eq!(recovered, 2);
+    assert_eq!(db.recover_interrupted_runs(&[]).await.unwrap(), 0);
+
+    let runs = db.get_recent_job_runs(50).await.unwrap();
+    assert_eq!(runs.len(), 4);
+    assert_eq!(
+        runs.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![cli_running, sched_running, web_running, web_done]
+    );
+
+    let by_id: std::collections::HashMap<i64, _> = runs.into_iter().map(|r| (r.id, r)).collect();
+
+    let r_done = &by_id[&web_done];
+    assert_eq!(r_done.status, "completed");
+    assert!(r_done.finished_at.is_some());
+    assert_eq!(r_done.processed_count, 42);
+    assert_eq!(r_done.error_count, 1);
+    assert_eq!(r_done.summary.as_deref(), Some("완료 42건"));
+    assert!(!r_done.dry_run);
+
+    let r_web_int = &by_id[&web_running];
+    assert_eq!(r_web_int.status, "interrupted");
+    assert!(r_web_int.finished_at.is_some());
+    assert_eq!(
+        r_web_int.summary.as_deref(),
+        Some("프로세스 비정상 종료 또는 재시작으로 중단됨")
+    );
+    assert!(r_web_int.dry_run);
+
+    let r_sched_int = &by_id[&sched_running];
+    assert_eq!(r_sched_int.status, "interrupted");
+    assert!(r_sched_int.finished_at.is_some());
+    assert_eq!(
+        r_sched_int.summary.as_deref(),
+        Some("프로세스 비정상 종료 또는 재시작으로 중단됨")
+    );
+
+    let r_cli = &by_id[&cli_running];
+    assert_eq!(r_cli.status, "running");
+    assert!(r_cli.finished_at.is_none());
+    assert!(r_cli.summary.is_none());
+
+    // Create additional runs to exceed MAX_PERSISTED_JOB_RUNS (200) -> total 210 runs
+    for _ in 5..=210 {
+        db.create_job_run("web", "sync", "mybox", false)
+            .await
+            .unwrap();
+    }
+
+    // limit = 500 clamps to MAX_PERSISTED_JOB_RUNS (200)
+    let recent = db.get_recent_job_runs(500).await.unwrap();
+    assert_eq!(recent.len() as u64, MAX_PERSISTED_JOB_RUNS);
+    assert_eq!(recent.first().unwrap().id, 210);
+    assert_eq!(recent.last().unwrap().id, 11);
+
+    // limit = 0 clamps to 1
+    let one = db.get_recent_job_runs(0).await.unwrap();
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].id, 210);
 }

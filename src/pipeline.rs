@@ -501,7 +501,7 @@ impl SyncPipeline {
 
         if !self.config.takeout_auto_delete_zips {
             self.state
-                .emit_event(
+                .emit_warn(
                     src,
                     JobState::Syncing,
                     None,
@@ -517,7 +517,7 @@ impl SyncPipeline {
 
         if let Some(limit) = self.limit_files {
             self.state
-                .emit_event(
+                .emit_warn(
                     src,
                     JobState::Syncing,
                     None,
@@ -537,7 +537,7 @@ impl SyncPipeline {
                 .unwrap_or(0);
             if skipped_docs > 0 {
                 self.state
-                    .emit_event(
+                    .emit_warn(
                         src,
                         JobState::Syncing,
                         None,
@@ -554,7 +554,7 @@ impl SyncPipeline {
         let stats = self.state.db.get_stats(src).await?;
         if stats.scanned_folders == 0 || stats.pending_folders > 0 {
             self.state
-                .emit_event(
+                .emit_warn(
                     src,
                     JobState::Syncing,
                     None,
@@ -569,7 +569,7 @@ impl SyncPipeline {
 
         if stats.total_files == 0 || stats.pending_files > 0 || stats.failed_files > 0 {
             self.state
-                .emit_event(
+                .emit_warn(
                     src,
                     JobState::Syncing,
                     None,
@@ -591,7 +591,7 @@ impl SyncPipeline {
 
         if uploaded.is_empty() {
             self.state
-                .emit_event(
+                .emit_warn(
                     src,
                     JobState::Syncing,
                     None,
@@ -636,7 +636,7 @@ impl SyncPipeline {
                     Some(VerifyStatus::Present { .. }) => unreachable!(),
                 };
                 self.state
-                    .emit_event(
+                    .emit_warn(
                         src,
                         JobState::Syncing,
                         Some(file.name.clone()),
@@ -668,7 +668,7 @@ impl SyncPipeline {
                 }
                 Err(err) => {
                     self.state
-                        .emit_event(
+                        .emit_warn(
                             src,
                             JobState::Syncing,
                             Some(arch.name.clone()),
@@ -776,7 +776,7 @@ impl SyncPipeline {
                     .mark_file_failed(src, &file.resource_id, &err_str, max_retries)
                     .await;
                 self.state
-                    .emit_event(
+                    .emit_error(
                         src,
                         JobState::Syncing,
                         Some(file.name.clone()),
@@ -1161,7 +1161,7 @@ impl SyncPipeline {
                 if missing_count > 0 && alive_count == 0 && target_total >= 5 {
                     tripped_targets.insert(tt);
                     self.state
-                        .emit_event(
+                        .emit_warn(
                             src,
                             JobState::Deleting,
                             None,
@@ -1216,7 +1216,7 @@ impl SyncPipeline {
                         if held_sample_logs < MAX_HELD_SAMPLE_LOGS {
                             held_sample_logs += 1;
                             self.state
-                                .emit_event(
+                                .emit_warn(
                                     src,
                                     JobState::Deleting,
                                     Some(file.name.clone()),
@@ -1234,7 +1234,7 @@ impl SyncPipeline {
                     if held_sample_logs < MAX_HELD_SAMPLE_LOGS {
                         held_sample_logs += 1;
                         self.state
-                            .emit_event(
+                            .emit_warn(
                                 src,
                                 JobState::Deleting,
                                 Some(file.name.clone()),
@@ -1251,7 +1251,7 @@ impl SyncPipeline {
                     if held_sample_logs < MAX_HELD_SAMPLE_LOGS {
                         held_sample_logs += 1;
                         self.state
-                            .emit_event(
+                            .emit_warn(
                                 src,
                                 JobState::Deleting,
                                 Some(file.name.clone()),
@@ -1339,7 +1339,7 @@ impl SyncPipeline {
                         if fail_logs < 30 {
                             fail_logs += 1;
                             self.state
-                                .emit_event(
+                                .emit_error(
                                     src,
                                     JobState::Deleting,
                                     Some(file.name.clone()),
@@ -1476,7 +1476,7 @@ pub async fn run_repair_nextcloud_anomalies_with_limit(
                     Ok(d) => d,
                     Err(err) => {
                         state
-                            .emit_event(
+                            .emit_error(
                                 "repair",
                                 JobState::Syncing,
                                 Some(file.name.clone()),
@@ -1580,7 +1580,7 @@ pub async fn run_repair_nextcloud_anomalies_with_limit(
                     }
                     Err(err) => {
                         state
-                            .emit_event(
+                            .emit_error(
                                 "repair",
                                 JobState::Syncing,
                                 Some(file.name.clone()),
@@ -1662,7 +1662,7 @@ pub async fn run_repair_nextcloud_anomalies_with_limit(
                         }
                         Err(err) => {
                             state
-                                .emit_event(
+                                .emit_error(
                                     "repair",
                                     JobState::Syncing,
                                     Some(file.name.clone()),
@@ -1722,7 +1722,7 @@ pub async fn run_repair_nextcloud_anomalies_with_limit(
                         }
                         Err(err) => {
                             state
-                                .emit_event(
+                                .emit_error(
                                     "repair",
                                     JobState::Syncing,
                                     Some(file.name.clone()),
@@ -1782,7 +1782,7 @@ pub async fn run_repair_nextcloud_anomalies_with_limit(
                         }
                         Err(err) => {
                             state
-                                .emit_event(
+                                .emit_error(
                                     "repair",
                                     JobState::Syncing,
                                     Some(file.name.clone()),
@@ -1794,7 +1794,7 @@ pub async fn run_repair_nextcloud_anomalies_with_limit(
                 }
                 None => {
                     state
-                        .emit_event(
+                        .emit_warn(
                             "repair",
                             JobState::Syncing,
                             Some(file.name.clone()),
@@ -1920,7 +1920,7 @@ pub async fn run_stage_gdrive_to_immich_album_with_limit(
             }
             Err(err) => {
                 state
-                    .emit_event(
+                    .emit_error(
                         "repair",
                         JobState::Syncing,
                         None,
@@ -1972,7 +1972,7 @@ pub async fn run_stage_gdrive_to_immich_album_with_limit(
             }
             None => {
                 state
-                    .emit_event(
+                    .emit_warn(
                         "repair",
                         JobState::Syncing,
                         Some(file.name.clone()),
@@ -2156,7 +2156,7 @@ pub async fn run_move_immich_album_to_nextcloud_with_limit(
             Ok(d) => d,
             Err(err) => {
                 state
-                    .emit_event(
+                    .emit_error(
                         "repair",
                         JobState::Syncing,
                         Some(filename.clone()),
@@ -2186,7 +2186,7 @@ pub async fn run_move_immich_album_to_nextcloud_with_limit(
             Ok(o) => o,
             Err(err) => {
                 state
-                    .emit_event(
+                    .emit_error(
                         "repair",
                         JobState::Syncing,
                         Some(filename.clone()),
@@ -2206,7 +2206,7 @@ pub async fn run_move_immich_album_to_nextcloud_with_limit(
             .unwrap_or(false);
         if !verified {
             state
-                .emit_event(
+                .emit_warn(
                     "repair",
                     JobState::Syncing,
                     Some(filename.clone()),
@@ -2227,7 +2227,7 @@ pub async fn run_move_immich_album_to_nextcloud_with_limit(
         }
         if let Err(err) = immich_target.delete_assets(&ids_to_delete).await {
             state
-                .emit_event(
+                .emit_error(
                     "repair",
                     JobState::Syncing,
                     Some(filename.clone()),
@@ -2521,7 +2521,7 @@ pub async fn execute_duplicate_merge_plan(
         .await
     {
         state
-            .emit_event(
+            .emit_warn(
                 "repair",
                 job_state,
                 Some(plan.winner.original_file_name.clone()),
@@ -2779,7 +2779,7 @@ pub async fn run_merge_immich_duplicates_with_limit(
                     reason: msg.clone(),
                 });
                 state
-                    .emit_event(
+                    .emit_warn(
                         "repair",
                         JobState::Syncing,
                         Some(initial_plan.winner.original_file_name.clone()),
@@ -2811,7 +2811,7 @@ pub async fn run_merge_immich_duplicates_with_limit(
                         reason: msg.clone(),
                     });
                     state
-                        .emit_event(
+                        .emit_warn(
                             "repair",
                             JobState::Syncing,
                             Some(initial_plan.winner.original_file_name.clone()),
@@ -2832,7 +2832,7 @@ pub async fn run_merge_immich_duplicates_with_limit(
                         hold_reasons.push(reason.clone());
                         loser_reports.push(loser_entry_from_sim(loser, false, None, reason));
                         state
-                            .emit_event(
+                            .emit_warn(
                                 "repair",
                                 JobState::Syncing,
                                 Some(loser.original_file_name.clone()),
@@ -2857,7 +2857,7 @@ pub async fn run_merge_immich_duplicates_with_limit(
                         hold_reasons.push(reason.clone());
                         loser_reports.push(loser_entry_from_sim(loser, false, None, reason.clone()));
                         state
-                            .emit_event(
+                            .emit_warn(
                                 "repair",
                                 JobState::Syncing,
                                 Some(loser.original_file_name.clone()),
@@ -2895,7 +2895,7 @@ pub async fn run_merge_immich_duplicates_with_limit(
                             burst_reason.clone(),
                         ));
                         state
-                            .emit_event(
+                            .emit_warn(
                                 "repair",
                                 JobState::Syncing,
                                 Some(loser.original_file_name.clone()),
@@ -2944,7 +2944,7 @@ pub async fn run_merge_immich_duplicates_with_limit(
                                             reason.clone(),
                                         ));
                                         state
-                                            .emit_event(
+                                            .emit_warn(
                                                 "repair",
                                                 JobState::Syncing,
                                                 Some(loser.original_file_name.clone()),
@@ -2968,7 +2968,7 @@ pub async fn run_merge_immich_duplicates_with_limit(
                                             err_msg.clone(),
                                         ));
                                         state
-                                            .emit_event(
+                                            .emit_warn(
                                                 "repair",
                                                 JobState::Syncing,
                                                 Some(loser.original_file_name.clone()),
@@ -3026,7 +3026,7 @@ pub async fn run_merge_immich_duplicates_with_limit(
                                     reason.clone(),
                                 ));
                                 state
-                                    .emit_event(
+                                    .emit_warn(
                                         "repair",
                                         JobState::Syncing,
                                         Some(loser.original_file_name.clone()),
@@ -3047,7 +3047,7 @@ pub async fn run_merge_immich_duplicates_with_limit(
                             hold_reasons.push(reason.clone());
                             loser_reports.push(loser_entry_from_sim(loser, false, None, reason));
                             state
-                                .emit_event(
+                                .emit_warn(
                                     "repair",
                                     JobState::Syncing,
                                     Some(loser.original_file_name.clone()),
@@ -3116,7 +3116,7 @@ pub async fn run_merge_immich_duplicates_with_limit(
                                 reason.clone(),
                             ));
                             state
-                                .emit_event(
+                                .emit_warn(
                                     "repair",
                                     JobState::Syncing,
                                     Some(loser.original_file_name.clone()),
@@ -3219,7 +3219,7 @@ pub async fn run_merge_immich_duplicates_with_limit(
                             reason: msg.clone(),
                         });
                         state
-                            .emit_event(
+                            .emit_error(
                                 "repair",
                                 JobState::Syncing,
                                 Some(plan.winner.original_file_name.clone()),
@@ -3275,7 +3275,7 @@ pub async fn run_merge_immich_duplicates_with_limit(
                         reason: err_msg.clone(),
                     });
                     state
-                        .emit_event(
+                        .emit_error(
                             "repair",
                             JobState::Syncing,
                             Some(plan.winner.original_file_name.clone()),
@@ -3378,7 +3378,7 @@ pub async fn run_merge_immich_duplicates_with_limit(
                     reason: msg.clone(),
                 });
                 state
-                    .emit_event(
+                    .emit_error(
                         "repair",
                         JobState::Syncing,
                         Some(plan.winner.original_file_name.clone()),
@@ -3470,7 +3470,7 @@ pub async fn run_merge_immich_duplicates_with_limit(
             save_duplicate_merge_report(&config.duplicate_merge_report_path(), &report)
         {
             state
-                .emit_event(
+                .emit_warn(
                     "repair",
                     JobState::Syncing,
                     None,
@@ -3867,7 +3867,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
 
     if transient_errors > 0 {
         state
-            .emit_event(
+            .emit_warn(
                 "repair",
                 JobState::Syncing,
                 None,
@@ -3955,7 +3955,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
             Ok(opt) => opt,
             Err(err) => {
                 state
-                    .emit_event(
+                    .emit_error(
                         "repair",
                         JobState::Syncing,
                         Some(filename.clone()),
@@ -4050,7 +4050,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                 Ok(res) => res,
                 Err(err) => {
                     state
-                        .emit_event(
+                        .emit_error(
                             "repair",
                             JobState::Syncing,
                             Some(filename.clone()),
@@ -4076,7 +4076,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                         Ok(_) => {}
                         Err(err) => {
                             state
-                                .emit_event(
+                                .emit_error(
                                     "repair",
                                     JobState::Syncing,
                                     Some(filename.clone()),
@@ -4155,7 +4155,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                                 Ok((vid_id, _)) => vid_id,
                                 Err(err) => {
                                     state
-                                        .emit_event(
+                                        .emit_error(
                                             "repair",
                                             JobState::Syncing,
                                             Some(filename.clone()),
@@ -4172,7 +4172,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                             };
                             if is_valid_immich_asset_id_candidate(Some(&vid_id)).is_none() {
                                 state
-                                    .emit_event(
+                                    .emit_error(
                                         "repair",
                                         JobState::Syncing,
                                         Some(filename.clone()),
@@ -4191,7 +4191,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                                 .await
                             {
                                 state
-                                    .emit_event(
+                                    .emit_error(
                                         "repair",
                                         JobState::Syncing,
                                         Some(filename.clone()),
@@ -4217,7 +4217,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                     .await
                     {
                         state
-                            .emit_event(
+                            .emit_error(
                                 "repair",
                                 JobState::Syncing,
                                 Some(filename.clone()),
@@ -4237,7 +4237,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                         .await
                     {
                         state
-                            .emit_event(
+                            .emit_error(
                                 "repair",
                                 JobState::Syncing,
                                 Some(filename.clone()),
@@ -4270,7 +4270,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                         .await
                     {
                         state
-                            .emit_event(
+                            .emit_warn(
                                 "repair",
                                 JobState::Syncing,
                                 Some(filename.clone()),
@@ -4336,7 +4336,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                         Ok(o) => o,
                         Err(err) => {
                             state
-                                .emit_event(
+                                .emit_error(
                                     "repair",
                                     JobState::Syncing,
                                     Some(filename.clone()),
@@ -4357,7 +4357,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                         || new_id == asset.id
                     {
                         state
-                            .emit_event(
+                            .emit_error(
                                 "repair",
                                 JobState::Syncing,
                                 Some(filename.clone()),
@@ -4381,7 +4381,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                     .await
                     {
                         state
-                            .emit_event(
+                            .emit_error(
                                 "repair",
                                 JobState::Syncing,
                                 Some(filename.clone()),
@@ -4401,7 +4401,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                         .await
                     {
                         state
-                            .emit_event(
+                            .emit_error(
                                 "repair",
                                 JobState::Syncing,
                                 Some(filename.clone()),
@@ -4434,7 +4434,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                         .await
                     {
                         state
-                            .emit_event(
+                            .emit_warn(
                                 "repair",
                                 JobState::Syncing,
                                 Some(filename.clone()),
@@ -4498,7 +4498,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                     Ok(Some(d)) if !d.is_trashed => d,
                     Ok(_) => {
                         state
-                            .emit_event(
+                            .emit_warn(
                                 "repair",
                                 JobState::Syncing,
                                 Some(filename.clone()),
@@ -4514,7 +4514,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                     }
                     Err(err) => {
                         state
-                            .emit_event(
+                            .emit_error(
                                 "repair",
                                 JobState::Syncing,
                                 Some(filename.clone()),
@@ -4539,7 +4539,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                 .await
                 {
                     state
-                        .emit_event(
+                        .emit_error(
                             "repair",
                             JobState::Syncing,
                             Some(filename.clone()),
@@ -4559,7 +4559,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                     .await
                 {
                     state
-                        .emit_event(
+                        .emit_error(
                             "repair",
                             JobState::Syncing,
                             Some(filename.clone()),
@@ -4594,7 +4594,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                     .await
                 {
                     state
-                        .emit_event(
+                        .emit_warn(
                             "repair",
                             JobState::Syncing,
                             Some(filename.clone()),
@@ -4642,7 +4642,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                     }
                     Err(err) => {
                         state
-                            .emit_event(
+                            .emit_error(
                                 "repair",
                                 JobState::Syncing,
                                 Some(filename.clone()),
@@ -4664,7 +4664,7 @@ pub async fn run_repair_immich_broken_assets_with_limit(
                 .await
             {
                 state
-                    .emit_event(
+                    .emit_error(
                         "repair",
                         JobState::Syncing,
                         Some(filename.clone()),
@@ -4899,14 +4899,11 @@ pub async fn run_restore_immich_trashed_movs_with_limit(
         restored += chunk.len() as u64;
         state.processed_files.store(restored, Ordering::SeqCst);
         state
-            .emit_event(
+            .emit_progress_throttled(
                 "repair",
                 JobState::Syncing,
                 chunk.last().map(|(_, name)| name.clone()),
-                format!(
-                    "[{}] .MOV {} / {}건 복원 완료...",
-                    mode_tag, restored, total_targets
-                ),
+                || format!("[{}] .MOV {} / {}건 복원 완료...", mode_tag, restored, total_targets),
             )
             .await;
     }
@@ -4976,6 +4973,8 @@ pub fn spawn_auto_sync_scheduler(state: Arc<AppState>) {
                     *js = JobState::Scanning;
                 }
 
+                let run_guard = state.start_job_run("scheduler", "auto", src_key, false).await;
+
                 state
                     .emit_event(
                         src_key,
@@ -4989,21 +4988,26 @@ pub fn spawn_auto_sync_scheduler(state: Arc<AppState>) {
                     .await;
 
                 match SyncPipeline::from_config(state.clone(), current_cfg.clone(), src_key) {
-                    Ok(pipeline) => {
-                        if let Err(err) = pipeline.run_auto().await {
-                            state
-                                .finish_job(
-                                    src_key,
-                                    format!("[자동 스케줄러] 작업 중 오류 발생: {}", err),
-                                )
-                                .await;
+                    Ok(pipeline) => match pipeline.run_auto().await {
+                        Ok(_) => {
+                            run_guard.finish(true, None, None).await;
                         }
-                    }
+                        Err(err) => {
+                            let msg = format!("[자동 스케줄러] 작업 중 오류 발생: {}", err);
+                            state.finish_job_error(src_key, msg.clone()).await;
+                            run_guard.finish(false, None, Some(msg)).await;
+                        }
+                    },
                     Err(err) => {
-                        state
-                            .finish_job(src_key, format!("[자동 스케줄러] 초기화 실패: {}", err))
-                            .await;
+                        let msg = format!("[자동 스케줄러] 초기화 실패: {}", err);
+                        state.finish_job_error(src_key, msg.clone()).await;
+                        run_guard.finish(false, None, Some(msg)).await;
                     }
+                }
+
+                if state.is_stopping() {
+                    state.stop_flag.store(false, Ordering::SeqCst);
+                    break;
                 }
             }
         }

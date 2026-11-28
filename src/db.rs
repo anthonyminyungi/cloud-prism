@@ -15,6 +15,9 @@ use std::str::FromStr;
 
 pub const SCAN_STATUS_PENDING: &str = "PENDING";
 pub const SCAN_STATUS_SCANNED: &str = "SCANNED";
+pub const MAX_PERSISTED_EVENT_LOGS: u64 = 2000;
+pub const MAX_PERSISTED_JOB_RUNS: u64 = 200;
+const EVENT_LOG_PRUNE_EVERY: i64 = 100;
 
 fn disambiguate_filename(filename: &str, resource_id: &str) -> String {
     let safe_id: String = resource_id
@@ -90,8 +93,72 @@ pub mod file_entity {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+pub mod event_log_entity {
+    use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
+    #[sea_orm(table_name = "event_logs")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = true)]
+        pub id: i64,
+        pub run_id: Option<i64>,
+        pub timestamp: String,
+        pub source: String,
+        pub state: String,
+        pub level: String,
+        pub current_file: Option<String>,
+        pub message: String,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod job_run_entity {
+    use sea_orm::entity::prelude::*;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Deserialize)]
+    #[sea_orm(table_name = "job_runs")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = true)]
+        pub id: i64,
+        pub trigger: String,
+        pub job_type: String,
+        pub source: String,
+        pub dry_run: bool,
+        pub status: String,
+        pub started_at: String,
+        pub finished_at: Option<String>,
+        pub processed_count: i64,
+        pub error_count: i64,
+        pub summary: Option<String>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 pub type FolderRecord = folder_entity::Model;
 pub type FileRecord = file_entity::Model;
+pub type EventLogRecord = event_log_entity::Model;
+pub type JobRunRecord = job_run_entity::Model;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventLogInsert {
+    pub run_id: Option<i64>,
+    pub timestamp: String,
+    pub source: String,
+    pub state: String,
+    pub level: String,
+    pub current_file: Option<String>,
+    pub message: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileUpsert {
@@ -167,7 +234,8 @@ impl CheckpointDB {
         let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path))?
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal);
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(std::time::Duration::from_secs(5));
 
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
@@ -197,6 +265,20 @@ impl CheckpointDB {
                 .if_not_exists(),
         );
         self.conn.execute(create_files).await?;
+
+        let create_event_logs = builder.build(
+            schema
+                .create_table_from_entity(event_log_entity::Entity)
+                .if_not_exists(),
+        );
+        self.conn.execute(create_event_logs).await?;
+
+        let create_job_runs = builder.build(
+            schema
+                .create_table_from_entity(job_run_entity::Entity)
+                .if_not_exists(),
+        );
+        self.conn.execute(create_job_runs).await?;
 
         let indexes = [
             Index::create()
@@ -233,6 +315,25 @@ impl CheckpointDB {
                 .name("idx_files_remote_target")
                 .table(file_entity::Entity)
                 .col(file_entity::Column::RemoteTargetId)
+                .to_owned(),
+            Index::create()
+                .if_not_exists()
+                .name("idx_event_logs_run_id")
+                .table(event_log_entity::Entity)
+                .col(event_log_entity::Column::RunId)
+                .to_owned(),
+            Index::create()
+                .if_not_exists()
+                .name("idx_event_logs_level_id")
+                .table(event_log_entity::Entity)
+                .col(event_log_entity::Column::Level)
+                .col(event_log_entity::Column::Id)
+                .to_owned(),
+            Index::create()
+                .if_not_exists()
+                .name("idx_job_runs_status")
+                .table(job_run_entity::Entity)
+                .col(job_run_entity::Column::Status)
                 .to_owned(),
         ];
 
@@ -1428,6 +1529,212 @@ impl CheckpointDB {
             .await?;
 
         Ok(res.rows_affected)
+    }
+
+    pub async fn insert_event_log(&self, entry: &EventLogInsert) -> Result<i64> {
+        let active = event_log_entity::ActiveModel {
+            id: sea_orm::ActiveValue::NotSet,
+            run_id: Set(entry.run_id),
+            timestamp: Set(entry.timestamp.clone()),
+            source: Set(entry.source.clone()),
+            state: Set(entry.state.clone()),
+            level: Set(entry.level.clone()),
+            current_file: Set(entry.current_file.clone()),
+            message: Set(entry.message.clone()),
+        };
+        let res = event_log_entity::Entity::insert(active)
+            .exec(&self.conn)
+            .await?;
+        let new_id = res.last_insert_id;
+
+        if new_id > 0 && new_id % EVENT_LOG_PRUNE_EVERY == 0 {
+            if let Err(err) = self.prune_old_event_logs().await {
+                eprintln!("[event_logs prune failed] {}", err);
+            }
+        }
+
+        Ok(new_id)
+    }
+
+    pub async fn prune_old_event_logs(&self) -> Result<u64> {
+        let cutoff: Option<i64> = event_log_entity::Entity::find()
+            .select_only()
+            .column(event_log_entity::Column::Id)
+            .order_by_desc(event_log_entity::Column::Id)
+            .offset(MAX_PERSISTED_EVENT_LOGS.saturating_sub(1))
+            .into_tuple()
+            .one(&self.conn)
+            .await?;
+
+        let Some(min_keep_id) = cutoff else {
+            return Ok(0);
+        };
+
+        let res = event_log_entity::Entity::delete_many()
+            .filter(event_log_entity::Column::Id.lt(min_keep_id))
+            .exec(&self.conn)
+            .await?;
+        Ok(res.rows_affected)
+    }
+
+    pub async fn get_event_logs(
+        &self,
+        level: Option<&str>,
+        run_id: Option<i64>,
+        after_id: Option<i64>,
+        limit: u64,
+    ) -> Result<Vec<EventLogRecord>> {
+        let clamped_limit = limit.clamp(1, 500);
+        let mut query = event_log_entity::Entity::find();
+
+        let normalized_level = level
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        match normalized_level.as_deref() {
+            None | Some("all") => {}
+            Some("warn") => {
+                query = query.filter(event_log_entity::Column::Level.is_in(["warn", "error"]));
+            }
+            Some("error") => {
+                query = query.filter(event_log_entity::Column::Level.eq("error"));
+            }
+            Some(other) => {
+                query = query.filter(event_log_entity::Column::Level.eq(other));
+            }
+        }
+
+        if let Some(rid) = run_id {
+            query = query.filter(event_log_entity::Column::RunId.eq(rid));
+        }
+
+        if let Some(after) = after_id {
+            let rows = query
+                .filter(event_log_entity::Column::Id.gt(after))
+                .order_by_asc(event_log_entity::Column::Id)
+                .limit(clamped_limit)
+                .all(&self.conn)
+                .await?;
+            Ok(rows)
+        } else {
+            let mut rows = query
+                .order_by_desc(event_log_entity::Column::Id)
+                .limit(clamped_limit)
+                .all(&self.conn)
+                .await?;
+            rows.reverse();
+            Ok(rows)
+        }
+    }
+
+    pub async fn create_job_run(
+        &self,
+        trigger: &str,
+        job_type: &str,
+        source: &str,
+        dry_run: bool,
+    ) -> Result<i64> {
+        let now = Utc::now().to_rfc3339();
+        let active = job_run_entity::ActiveModel {
+            id: sea_orm::ActiveValue::NotSet,
+            trigger: Set(trigger.to_string()),
+            job_type: Set(job_type.to_string()),
+            source: Set(source.to_string()),
+            dry_run: Set(dry_run),
+            status: Set("running".to_string()),
+            started_at: Set(now),
+            finished_at: Set(None),
+            processed_count: Set(0),
+            error_count: Set(0),
+            summary: Set(None),
+        };
+        let res = job_run_entity::Entity::insert(active)
+            .exec(&self.conn)
+            .await?;
+        let new_id = res.last_insert_id;
+
+        match job_run_entity::Entity::find()
+            .select_only()
+            .column(job_run_entity::Column::Id)
+            .order_by_desc(job_run_entity::Column::Id)
+            .offset(MAX_PERSISTED_JOB_RUNS.saturating_sub(1))
+            .into_tuple::<i64>()
+            .one(&self.conn)
+            .await
+        {
+            Ok(Some(min_keep_id)) => {
+                if let Err(err) = job_run_entity::Entity::delete_many()
+                    .filter(job_run_entity::Column::Id.lt(min_keep_id))
+                    .exec(&self.conn)
+                    .await
+                {
+                    eprintln!("[job_runs prune delete failed] {}", err);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("[job_runs prune cutoff query failed] {}", err);
+            }
+        }
+
+        Ok(new_id)
+    }
+
+    pub async fn finish_job_run(
+        &self,
+        run_id: i64,
+        status: &str,
+        processed_count: i64,
+        error_count: i64,
+        summary: Option<&str>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        job_run_entity::Entity::update_many()
+            .col_expr(job_run_entity::Column::Status, Expr::value(status))
+            .col_expr(job_run_entity::Column::FinishedAt, Expr::value(Some(now)))
+            .col_expr(
+                job_run_entity::Column::ProcessedCount,
+                Expr::value(processed_count),
+            )
+            .col_expr(job_run_entity::Column::ErrorCount, Expr::value(error_count))
+            .col_expr(
+                job_run_entity::Column::Summary,
+                Expr::value(summary.map(str::to_string)),
+            )
+            .filter(job_run_entity::Column::Id.eq(run_id))
+            .exec(&self.conn)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn recover_interrupted_runs(&self, triggers: &[&str]) -> Result<u64> {
+        if triggers.is_empty() {
+            return Ok(0);
+        }
+        let now = Utc::now().to_rfc3339();
+        let res = job_run_entity::Entity::update_many()
+            .col_expr(job_run_entity::Column::Status, Expr::value("interrupted"))
+            .col_expr(job_run_entity::Column::FinishedAt, Expr::value(Some(now)))
+            .col_expr(
+                job_run_entity::Column::Summary,
+                Expr::value(Some(
+                    "프로세스 비정상 종료 또는 재시작으로 중단됨".to_string(),
+                )),
+            )
+            .filter(job_run_entity::Column::Status.eq("running"))
+            .filter(job_run_entity::Column::Trigger.is_in(triggers.iter().copied()))
+            .exec(&self.conn)
+            .await?;
+        Ok(res.rows_affected)
+    }
+
+    pub async fn get_recent_job_runs(&self, limit: u64) -> Result<Vec<JobRunRecord>> {
+        let clamped_limit = limit.clamp(1, MAX_PERSISTED_JOB_RUNS);
+        let rows = job_run_entity::Entity::find()
+            .order_by_desc(job_run_entity::Column::Id)
+            .limit(clamped_limit)
+            .all(&self.conn)
+            .await?;
+        Ok(rows)
     }
 }
 

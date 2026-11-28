@@ -5334,3 +5334,330 @@ async fn test_preview_transient_500_fails_closed_positive_preview_passes_and_leg
     assert_eq!(e_500.verdict, TrashAuditVerdict::NeedsReview);
     assert!(e_500.reason.contains("Fail-Closed"));
 }
+
+#[tokio::test]
+async fn test_logging_pipeline_separation_redaction_hydration_and_job_run_guard() {
+    use mybox_immich_sync::state::{
+        redact_sensitive_urls, EventKind, JobRunStatus, LogLevel, MAX_RECENT_LOGS,
+    };
+    use std::sync::atomic::Ordering;
+
+    // 1. Constants, enum helpers, and URL redaction edge cases
+    assert_eq!(MAX_RECENT_LOGS, 200);
+    assert_eq!(LogLevel::Info.as_str(), "info");
+    assert_eq!(LogLevel::Warn.as_str(), "warn");
+    assert_eq!(LogLevel::Error.as_str(), "error");
+    assert_eq!(LogLevel::Info.as_upper(), "INFO");
+    assert_eq!(LogLevel::Warn.as_upper(), "WARN");
+    assert_eq!(LogLevel::Error.as_upper(), "ERROR");
+    assert_eq!(LogLevel::from_str_lossy("warn"), LogLevel::Warn);
+    assert_eq!(LogLevel::from_str_lossy("ERROR"), LogLevel::Error);
+    assert_eq!(LogLevel::from_str_lossy("unknown"), LogLevel::Info);
+    assert_eq!(JobRunStatus::Completed.as_str(), "completed");
+    assert_eq!(JobRunStatus::Stopped.as_str(), "stopped");
+    assert_eq!(JobRunStatus::Failed.as_str(), "failed");
+    assert_eq!(JobRunStatus::Interrupted.as_str(), "interrupted");
+
+    assert_eq!(
+        redact_sensitive_urls(
+            "다운로드 https://takeout.google.com/dl/archive.zip?token=secret&sig=xyz123 완료"
+        ),
+        "다운로드 https://takeout.google.com/dl/archive.zip?*** 완료"
+    );
+    assert_eq!(
+        redact_sensitive_urls(
+            "(http://a.b/c?k=1), [https://d.e/f?k=2], \"https://g.h/i?k=3\", 'http://j.k/l?k=4', <https://m.n/o?k=5>"
+        ),
+        "(http://a.b/c?***), [https://d.e/f?***], \"https://g.h/i?***\", 'http://j.k/l?***', <https://m.n/o?***>"
+    );
+    assert_eq!(
+        redact_sensitive_urls("https://immich.local/api/assets — 정말 삭제할까요? 확인"),
+        "https://immich.local/api/assets — 정말 삭제할까요? 확인"
+    );
+
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("test_state_logging.db");
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        ..AppConfig::default()
+    };
+
+    let db = CheckpointDB::connect(&cfg.db_path).await.unwrap();
+    let state = AppState::new(db, cfg.clone());
+    let mut rx = state.event_tx.subscribe();
+
+    // 2. Active run + progress/log separation + run_id isolation
+    let guard1 = state.start_job_run("web", "sync", "mybox", false).await;
+    let rid1 = state.active_run_id.load(Ordering::SeqCst);
+    assert!(rid1 > 0);
+
+    state
+        .emit_progress_throttled("mybox", JobState::Syncing, Some("tick.jpg".into()), || {
+            "진행 틱 1/10".to_string()
+        })
+        .await;
+
+    let progress_ev = rx.try_recv().expect("SSE must receive progress event");
+    assert_eq!(progress_ev.kind, EventKind::Progress);
+    assert_eq!(progress_ev.level, LogLevel::Info);
+    assert_eq!(progress_ev.id, None);
+    assert_eq!(progress_ev.run_id, Some(rid1));
+    assert_eq!(progress_ev.current_file.as_deref(), Some("tick.jpg"));
+    assert_eq!(state.current_file.read().await.as_deref(), Some("tick.jpg"));
+    assert!(
+        state.recent_logs.read().await.is_empty(),
+        "emit_progress_throttled must NOT push to recent_logs"
+    );
+    assert!(
+        state
+            .db
+            .get_event_logs(None, None, None, 50)
+            .await
+            .unwrap()
+            .is_empty(),
+        "emit_progress_throttled must NOT write to SQLite event_logs"
+    );
+
+    state
+        .emit_event(
+            "mybox",
+            JobState::Syncing,
+            Some("photo.jpg".into()),
+            "URL https://dl.example.com/photo.jpg?auth=secret_token 업로드 시작",
+        )
+        .await;
+    state
+        .emit_warn("mybox", JobState::Syncing, None, "재시도 경고 발생")
+        .await;
+    state
+        .emit_error("mybox", JobState::Syncing, None, "업로드 오류 발생")
+        .await;
+
+    // Detached and system logs must stay isolated (run_id = None, no error_count bump)
+    state
+        .emit_detached_log(
+            LogLevel::Error,
+            "mybox",
+            JobState::Syncing,
+            None,
+            "단발 액션 오류",
+        )
+        .await;
+    state
+        .emit_event("system", JobState::Syncing, None, "시스템 설정 변경")
+        .await;
+
+    assert_eq!(
+        state.active_run_errors.load(Ordering::SeqCst),
+        1,
+        "only attached run error must increment active_run_errors"
+    );
+
+    let ev_info = rx.try_recv().unwrap();
+    assert_eq!(ev_info.kind, EventKind::Log);
+    assert_eq!(ev_info.level, LogLevel::Info);
+    assert!(ev_info.id.is_some());
+    assert_eq!(ev_info.run_id, Some(rid1));
+    assert!(ev_info.message.contains("https://dl.example.com/photo.jpg?***"));
+    assert!(!ev_info.message.contains("secret_token"));
+
+    let ev_warn = rx.try_recv().unwrap();
+    assert_eq!(ev_warn.level, LogLevel::Warn);
+    assert_eq!(ev_warn.run_id, Some(rid1));
+
+    let ev_err = rx.try_recv().unwrap();
+    assert_eq!(ev_err.level, LogLevel::Error);
+    assert_eq!(ev_err.run_id, Some(rid1));
+
+    let ev_detached = rx.try_recv().unwrap();
+    assert_eq!(ev_detached.level, LogLevel::Error);
+    assert_eq!(ev_detached.run_id, None);
+
+    let ev_sys = rx.try_recv().unwrap();
+    assert_eq!(ev_sys.source, "system");
+    assert_eq!(ev_sys.run_id, None);
+
+    assert_eq!(state.recent_logs.read().await.len(), 5);
+    let run1_logs = state
+        .db
+        .get_event_logs(None, Some(rid1), None, 50)
+        .await
+        .unwrap();
+    assert_eq!(run1_logs.len(), 3);
+    assert!(run1_logs[0]
+        .message
+        .contains("https://dl.example.com/photo.jpg?***"));
+    assert!(!run1_logs[0].message.contains("secret_token"));
+
+    guard1
+        .finish(
+            true,
+            Some(17),
+            Some("완료 https://dl.example.com/done?sig=hidden".to_string()),
+        )
+        .await;
+    assert_eq!(state.active_run_id.load(Ordering::SeqCst), 0);
+
+    let ev_post_commit = rx
+        .try_recv()
+        .expect("JobRunGuard::finish must emit post-commit SSE progress event");
+    assert_eq!(ev_post_commit.kind, EventKind::Progress);
+    assert_eq!(ev_post_commit.id, None);
+    assert_eq!(ev_post_commit.run_id, Some(rid1));
+    assert_eq!(
+        ev_post_commit.message,
+        "완료 https://dl.example.com/done?***"
+    );
+    let runs_after_finish1 = state.db.get_recent_job_runs(10).await.unwrap();
+    assert_eq!(
+        runs_after_finish1
+            .iter()
+            .find(|r| r.id == rid1)
+            .unwrap()
+            .status,
+        "completed",
+        "job_runs row must already be committed as completed when post-commit SSE event arrives"
+    );
+    assert_eq!(
+        state.recent_logs.read().await.len(),
+        5,
+        "post-commit SSE progress event must not append to recent_logs"
+    );
+    assert_eq!(
+        state
+            .db
+            .get_event_logs(None, None, None, 50)
+            .await
+            .unwrap()
+            .len(),
+        5,
+        "post-commit SSE progress event must not insert into event_logs"
+    );
+
+    // 3. Stopped run via request_stop + finish_job
+    let guard2 = state.start_job_run("web", "auto", "mybox", false).await;
+    let rid2 = state.active_run_id.load(Ordering::SeqCst);
+    state.begin_phase("mybox", JobState::Syncing, 5).await;
+    state.processed_files.store(3, Ordering::SeqCst);
+    assert!(state.request_stop().await);
+    assert!(state.active_run_stopped.load(Ordering::SeqCst));
+    state.finish_job("mybox", "안전 정지로 종료됨").await;
+    guard2.finish(true, None, None).await;
+    assert_eq!(state.active_run_id.load(Ordering::SeqCst), 0);
+
+    // 4. Failed run via finish_job_error
+    let guard3 = state
+        .start_job_run("web", "takeout_fetch", "takeout", false)
+        .await;
+    let rid3 = state.active_run_id.load(Ordering::SeqCst);
+    state.begin_phase("takeout", JobState::Syncing, 2).await;
+    state
+        .finish_job_error(
+            "takeout",
+            "다운로드 실패 https://storage.example.com/a.zip?token=leakme",
+        )
+        .await;
+    assert_eq!(*state.job_state.read().await, JobState::Idle);
+    assert!(state.current_file.read().await.is_none());
+    assert_eq!(state.active_run_errors.load(Ordering::SeqCst), 1);
+    guard3.finish(false, Some(0), None).await;
+    assert_eq!(state.active_run_id.load(Ordering::SeqCst), 0);
+
+    // 5. Unfinished JobRunGuard Drop -> resets active_run_id and marks run interrupted
+    let rid4 = {
+        let guard4 = state.start_job_run("scheduler", "auto", "mybox", false).await;
+        let rid = state.active_run_id.load(Ordering::SeqCst);
+        assert!(rid > 0);
+        drop(guard4);
+        rid
+    };
+    assert_eq!(
+        state.active_run_id.load(Ordering::SeqCst),
+        0,
+        "JobRunGuard::Drop must immediately reset active_run_id to 0"
+    );
+
+    let mut run4_interrupted = false;
+    for _ in 0..50 {
+        let runs = state.db.get_recent_job_runs(20).await.unwrap();
+        if let Some(r4) = runs.iter().find(|r| r.id == rid4) {
+            if r4.status == "interrupted" {
+                assert_eq!(
+                    r4.summary.as_deref(),
+                    Some("작업이 예기치 않게 중단되었습니다.")
+                );
+                run4_interrupted = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        run4_interrupted,
+        "JobRunGuard::Drop must persist status='interrupted'"
+    );
+
+    let runs = state.db.get_recent_job_runs(20).await.unwrap();
+    let r1 = runs.iter().find(|r| r.id == rid1).unwrap();
+    assert_eq!(r1.status, "completed");
+    assert_eq!(r1.processed_count, 17);
+    assert_eq!(r1.error_count, 1);
+    assert_eq!(
+        r1.summary.as_deref(),
+        Some("완료 https://dl.example.com/done?***")
+    );
+
+    let r2 = runs.iter().find(|r| r.id == rid2).unwrap();
+    assert_eq!(r2.status, "stopped");
+    assert_eq!(r2.processed_count, 3);
+    assert_eq!(r2.summary.as_deref(), Some("안전 정지로 종료됨"));
+
+    let r3 = runs.iter().find(|r| r.id == rid3).unwrap();
+    assert_eq!(r3.status, "failed");
+    assert_eq!(r3.processed_count, 0);
+    assert_eq!(r3.error_count, 1);
+    assert_eq!(
+        r3.summary.as_deref(),
+        Some("다운로드 실패 https://storage.example.com/a.zip?***")
+    );
+
+    // 6. Startup hydration & interrupted web/scheduler recovery (preserving cli)
+    let stale_web = state
+        .db
+        .create_job_run("web", "scan", "mybox", false)
+        .await
+        .unwrap();
+    let active_cli = state
+        .db
+        .create_job_run("cli", "sync", "mybox", false)
+        .await
+        .unwrap();
+
+    let db2 = CheckpointDB::connect(&cfg.db_path).await.unwrap();
+    let state2 = AppState::new(db2, cfg.clone());
+    assert!(state2.recent_logs.read().await.is_empty());
+
+    state2.initialize_log_state().await;
+
+    let hydrated = state2.recent_logs.read().await.clone();
+    assert!(
+        hydrated.len() >= 6,
+        "hydrated recent_logs must include persisted logs plus recovery warning"
+    );
+    let last_log = hydrated.back().unwrap();
+    assert_eq!(last_log.source, "system");
+    assert_eq!(last_log.level, LogLevel::Warn);
+    assert_eq!(last_log.run_id, None);
+    assert!(last_log.message.contains("1건"));
+    assert!(last_log.message.contains("중단됨"));
+
+    let runs_after = state2.db.get_recent_job_runs(20).await.unwrap();
+    assert_eq!(
+        runs_after.iter().find(|r| r.id == stale_web).unwrap().status,
+        "interrupted"
+    );
+    assert_eq!(
+        runs_after.iter().find(|r| r.id == active_cli).unwrap().status,
+        "running"
+    );
+}

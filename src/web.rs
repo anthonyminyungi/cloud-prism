@@ -14,7 +14,7 @@ use crate::sources::sanitize_filename;
 use crate::sources::takeout::{
     inspect_takeout_archive_warnings, list_takeout_archives, validate_zip_file,
 };
-use crate::state::{AppState, JobState, ServiceConnectionStatus};
+use crate::state::{AppState, JobState, LogLevel, ServiceConnectionStatus};
 use crate::takeout_reconcile::{
     execute_single_takeout_trash_restore, run_takeout_reconcile_with_limit,
 };
@@ -55,6 +55,15 @@ pub enum JobMode {
 }
 
 impl JobMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            JobMode::Auto => "auto",
+            JobMode::Scan => "scan",
+            JobMode::Sync => "sync",
+            JobMode::Delete => "delete",
+        }
+    }
+
     pub fn initial_state(&self) -> JobState {
         match self {
             JobMode::Auto | JobMode::Scan => JobState::Scanning,
@@ -107,6 +116,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/takeout/reconcile-restore",
             post(handle_takeout_reconcile_restore),
         )
+        .route("/api/logs", get(get_logs))
+        .route("/api/job-runs", get(get_job_runs))
         .route("/api/events", get(sse_events))
         .with_state(state)
 }
@@ -461,7 +472,8 @@ async fn set_takeout_path(
     let archives = list_takeout_archives(trimmed);
     let current_state = *state.job_state.read().await;
     state
-        .emit_event(
+        .emit_detached_log(
+            LogLevel::Info,
             "takeout",
             current_state,
             None,
@@ -514,8 +526,13 @@ async fn update_settings(
                 ),
                 _ => "설정이 저장되어 반영되었습니다.".to_string(),
             };
+            let log_level = if verification.as_ref().is_some_and(|v| !v.ok) {
+                LogLevel::Warn
+            } else {
+                LogLevel::Info
+            };
             state
-                .emit_event("system", current_state, None, log_msg)
+                .emit_detached_log(log_level, "system", current_state, None, log_msg)
                 .await;
 
             let connections = state.connection_status.read().await.clone();
@@ -699,7 +716,8 @@ async fn upload_takeout_zip(
     let warnings = inspect_takeout_archive_warnings(&archives);
     let current_state = *state.job_state.read().await;
     state
-        .emit_event(
+        .emit_detached_log(
+            LogLevel::Info,
             "takeout",
             current_state,
             None,
@@ -793,7 +811,8 @@ async fn delete_takeout_archive(
     let archives = list_takeout_archives(&cfg.takeout_dir);
     let warnings = inspect_takeout_archive_warnings(&archives);
     state
-        .emit_event(
+        .emit_detached_log(
+            LogLevel::Info,
             "takeout",
             JobState::Idle,
             Some(filename.clone()),
@@ -853,7 +872,8 @@ async fn cleanup_takeout_archives(State(state): State<Arc<AppState>>) -> impl In
     let archives = list_takeout_archives(dir_path);
     let warnings = inspect_takeout_archive_warnings(&archives);
     state
-        .emit_event(
+        .emit_detached_log(
+            LogLevel::Info,
             "takeout",
             JobState::Idle,
             None,
@@ -1070,6 +1090,9 @@ async fn fetch_takeout_url(
         );
     }
 
+    let run_guard = state
+        .start_job_run("web", "takeout_fetch", "takeout", false)
+        .await;
     state.stop_flag.store(false, Ordering::SeqCst);
     state
         .begin_phase("takeout", JobState::Scanning, total_bytes)
@@ -1094,122 +1117,110 @@ async fn fetch_takeout_url(
     let initial_written = initial_buf.len() as u64;
 
     let handle = tokio::spawn(async move {
-        let mut written = initial_written;
-        let mut last_logged_bytes = written;
-        const LOG_STEP_BYTES: u64 = 10 * 1024 * 1024; // 10 MB
+        let outcome: Result<Option<u64>, String> = async {
+            let mut written = initial_written;
+            let mut last_logged_bytes = written;
+            const LOG_STEP_BYTES: u64 = 10 * 1024 * 1024; // 10 MB
 
-        while let Some(chunk_res) = stream.next().await {
-            if state_clone.is_stopping() {
-                drop(file);
-                let _ = tokio::fs::remove_file(&part_path).await;
-                state_clone
-                    .finish_job(
-                        "takeout",
-                        format!(
-                            "[takeout] 사용자 요청으로 ZIP 다운로드 중단 및 임시파일 삭제: {}",
-                            name_for_task
-                        ),
-                    )
-                    .await;
-                state_clone.stop_flag.store(false, Ordering::SeqCst);
-                return;
-            }
-
-            match chunk_res {
-                Ok(chunk) => {
-                    if let Err(err) = file.write_all(&chunk).await {
-                        drop(file);
-                        let _ = tokio::fs::remove_file(&part_path).await;
-                        state_clone
-                            .finish_job(
-                                "takeout",
-                                format!("[takeout] 디스크 쓰기 실패 ({}): {}", name_for_task, err),
-                            )
-                            .await;
-                        return;
-                    }
-                    written += chunk.len() as u64;
-                    state_clone.processed_files.store(written, Ordering::SeqCst);
-
-                    if written.saturating_sub(last_logged_bytes) >= LOG_STEP_BYTES {
-                        last_logged_bytes = written;
-                        let mb = written as f64 / (1024.0 * 1024.0);
-                        let msg = if total_bytes > 0 {
-                            let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
-                            format!(
-                                "[takeout] ZIP 수신 중: {} ({:.1} MB / {:.1} MB)",
-                                name_for_task, mb, total_mb
-                            )
-                        } else {
-                            format!("[takeout] ZIP 수신 중: {} ({:.1} MB)", name_for_task, mb)
-                        };
-                        state_clone
-                            .emit_event(
-                                "takeout",
-                                JobState::Scanning,
-                                Some(name_for_task.clone()),
-                                msg,
-                            )
-                            .await;
-                    }
+            let mut stopped = false;
+            while let Some(chunk_res) = stream.next().await {
+                if state_clone.is_stopping() {
+                    stopped = true;
+                    break;
                 }
-                Err(err) => {
-                    drop(file);
-                    let _ = tokio::fs::remove_file(&part_path).await;
+
+                let chunk = chunk_res.map_err(|err| {
+                    format!(
+                        "[takeout] 다운로드 스트림 중단 ({}): {}",
+                        name_for_task,
+                        format_error_chain(&err)
+                    )
+                })?;
+
+                file.write_all(&chunk).await.map_err(|err| {
+                    format!("[takeout] 디스크 쓰기 실패 ({}): {}", name_for_task, err)
+                })?;
+                written += chunk.len() as u64;
+                state_clone.processed_files.store(written, Ordering::SeqCst);
+
+                if written.saturating_sub(last_logged_bytes) >= LOG_STEP_BYTES {
+                    last_logged_bytes = written;
+                    let mb = written as f64 / (1024.0 * 1024.0);
+                    let msg = if total_bytes > 0 {
+                        let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
+                        format!(
+                            "[takeout] ZIP 수신 중: {} ({:.1} MB / {:.1} MB)",
+                            name_for_task, mb, total_mb
+                        )
+                    } else {
+                        format!("[takeout] ZIP 수신 중: {} ({:.1} MB)", name_for_task, mb)
+                    };
                     state_clone
-                        .finish_job(
+                        .emit_progress_throttled(
                             "takeout",
-                            format!(
-                                "[takeout] 다운로드 스트림 중단 ({}): {}",
-                                name_for_task,
-                                format_error_chain(&err)
-                            ),
+                            JobState::Scanning,
+                            Some(name_for_task.clone()),
+                            || msg,
                         )
                         .await;
-                    return;
                 }
             }
-        }
 
-        let _ = file.flush().await;
-        drop(file);
-        let part_for_check = part_path.clone();
-        let zip_check = tokio::task::spawn_blocking(move || validate_zip_file(&part_for_check))
-            .await
-            .map_err(|e| anyhow::anyhow!("ZIP 검증 스레드 오류: {}", e))
-            .and_then(|r| r);
-        if let Err(err) = zip_check {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            state_clone
-                .finish_job(
-                    "takeout",
-                    format!("[takeout] 다운로드된 ZIP 무결성 검증 실패: {}", err),
-                )
-                .await;
-            return;
-        }
-        if let Err(err) = replace_file_atomically(&part_path, &dest_path).await {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            state_clone
-                .finish_job(
-                    "takeout",
-                    format!("[takeout] 다운로드 파일 저장 실패: {}", err),
-                )
-                .await;
-            return;
-        }
+            if stopped {
+                drop(file);
+                Ok(None)
+            } else {
+                let _ = file.flush().await;
+                drop(file);
+                let part_for_check = part_path.clone();
+                tokio::task::spawn_blocking(move || validate_zip_file(&part_for_check))
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "[takeout] 다운로드된 ZIP 무결성 검증 실패: ZIP 검증 스레드 오류: {}",
+                            e
+                        )
+                    })?
+                    .map_err(|err| {
+                        format!("[takeout] 다운로드된 ZIP 무결성 검증 실패: {}", err)
+                    })?;
 
-        let _ = verify_single_service(&state_clone, "takeout").await;
-        let mb = written as f64 / (1024.0 * 1024.0);
-        state_clone
-            .finish_job(
-                "takeout",
-                format!(
+                replace_file_atomically(&part_path, &dest_path)
+                    .await
+                    .map_err(|err| format!("[takeout] 다운로드 파일 저장 실패: {}", err))?;
+
+                Ok(Some(written))
+            }
+        }
+        .await;
+
+        match outcome {
+            Ok(Some(written)) => {
+                let _ = verify_single_service(&state_clone, "takeout").await;
+                let mb = written as f64 / (1024.0 * 1024.0);
+                let msg = format!(
                     "[takeout] URL 다운로드 및 검증 완료: {} ({:.2} MB) — 이제 [동기화] 탭에서 실행할 수 있습니다.",
                     name_for_task, mb
-                ),
-            )
-            .await;
+                );
+                state_clone.finish_job("takeout", msg.clone()).await;
+                run_guard.finish(true, Some(1), Some(msg)).await;
+            }
+            Ok(None) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                let msg = format!(
+                    "[takeout] 사용자 요청으로 ZIP 다운로드 중단 및 임시파일 삭제: {}",
+                    name_for_task
+                );
+                state_clone.finish_job("takeout", msg.clone()).await;
+                run_guard.finish(true, Some(0), Some(msg)).await;
+            }
+            Err(msg) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                state_clone.finish_job_error("takeout", msg.clone()).await;
+                run_guard.finish(false, Some(0), Some(msg)).await;
+            }
+        }
+        state_clone.stop_flag.store(false, Ordering::SeqCst);
     });
 
     *state.job_handle.lock().await = Some(handle);
@@ -1321,6 +1332,10 @@ async fn start_job(
                 return;
             }
 
+            let run_guard = state_clone
+                .start_job_run("web", mode.as_str(), &source, dry_run)
+                .await;
+
             if total_sources > 1 {
                 state_clone
                     .emit_event(
@@ -1348,22 +1363,27 @@ async fn start_job(
                 }
             };
 
-            if let Err(err) = res {
-                state_clone.batch_active.store(false, Ordering::SeqCst);
-                state_clone
-                    .finish_job(&source, format!("작업 중 오류 발생: {}", err))
-                    .await;
-                state_clone.stop_flag.store(false, Ordering::SeqCst);
-                return;
-            }
-
-            if !is_last && state_clone.is_stopping() {
-                state_clone.batch_active.store(false, Ordering::SeqCst);
-                state_clone
-                    .finish_job(&source, "일괄 실행 도중 안전 일시정지되었습니다.")
-                    .await;
-                state_clone.stop_flag.store(false, Ordering::SeqCst);
-                return;
+            match res {
+                Ok(_) => {
+                    if !is_last && state_clone.is_stopping() {
+                        state_clone.batch_active.store(false, Ordering::SeqCst);
+                        state_clone
+                            .finish_job(&source, "일괄 실행 도중 안전 일시정지되었습니다.")
+                            .await;
+                        run_guard.finish(true, None, None).await;
+                        state_clone.stop_flag.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                    run_guard.finish(true, None, None).await;
+                }
+                Err(err) => {
+                    state_clone.batch_active.store(false, Ordering::SeqCst);
+                    let msg = format!("작업 중 오류 발생: {}", err);
+                    state_clone.finish_job_error(&source, msg.clone()).await;
+                    run_guard.finish(false, None, Some(msg)).await;
+                    state_clone.stop_flag.store(false, Ordering::SeqCst);
+                    return;
+                }
             }
         }
 
@@ -1419,6 +1439,22 @@ pub enum RepairMode {
     AuditImmichTrash,
     TakeoutReconcile,
     All,
+}
+
+impl RepairMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RepairMode::Anomalies => "anomalies",
+            RepairMode::StageGdriveToAlbum => "stage_gdrive_to_album",
+            RepairMode::AlbumToNextcloud => "album_to_nextcloud",
+            RepairMode::ImmichDuplicates => "immich_duplicates",
+            RepairMode::ImmichBrokenAssets => "immich_broken_assets",
+            RepairMode::RestoreTrashedMovs => "restore_trashed_movs",
+            RepairMode::AuditImmichTrash => "audit_trash",
+            RepairMode::TakeoutReconcile => "takeout_reconcile",
+            RepairMode::All => "all",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1492,8 +1528,18 @@ async fn start_repair_job(
     let state_clone = state.clone();
     let mode = req.mode;
     let album_for_task = album_name.clone();
+    let job_type = format!("repair:{}", mode.as_str());
+    let run_source = if mode == RepairMode::TakeoutReconcile {
+        "takeout"
+    } else {
+        "repair"
+    };
 
     let handle = tokio::spawn(async move {
+        let run_guard = state_clone
+            .start_job_run("web", &job_type, run_source, dry_run)
+            .await;
+
         let res = match mode {
             RepairMode::Anomalies => {
                 run_repair_nextcloud_anomalies_with_limit(state_clone.clone(), cfg, limit).await
@@ -1566,11 +1612,16 @@ async fn start_repair_job(
             }
         };
 
-        if let Err(err) = res {
-            state_clone.batch_active.store(false, Ordering::SeqCst);
-            state_clone
-                .finish_job("repair", format!("사후 보정 중 오류 발생: {:#}", err))
-                .await;
+        match res {
+            Ok(count) => {
+                run_guard.finish(true, Some(count as i64), None).await;
+            }
+            Err(err) => {
+                state_clone.batch_active.store(false, Ordering::SeqCst);
+                let msg = format!("사후 보정 중 오류 발생: {:#}", err);
+                state_clone.finish_job_error(run_source, msg.clone()).await;
+                run_guard.finish(false, Some(0), Some(msg)).await;
+            }
         }
         state_clone.stop_flag.store(false, Ordering::SeqCst);
     });
@@ -1793,6 +1844,52 @@ async fn proxy_immich_thumbnail(
             .into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(err) => error_response(StatusCode::BAD_GATEWAY, err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LogsQuery {
+    level: Option<String>,
+    run_id: Option<i64>,
+    after_id: Option<i64>,
+    limit: Option<u64>,
+}
+
+async fn get_logs(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LogsQuery>,
+) -> impl IntoResponse {
+    let level = q
+        .level
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+
+    match state
+        .db
+        .get_event_logs(level.as_deref(), q.run_id, q.after_id, limit)
+        .await
+    {
+        Ok(logs) => (StatusCode::OK, Json(json!({ "logs": logs }))).into_response(),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct JobRunsQuery {
+    limit: Option<u64>,
+}
+
+async fn get_job_runs(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<JobRunsQuery>,
+) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+
+    match state.db.get_recent_job_runs(limit).await {
+        Ok(runs) => (StatusCode::OK, Json(json!({ "runs": runs }))).into_response(),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
 
@@ -2260,5 +2357,227 @@ mod tests {
         assert_eq!(delete_json["resolution"], "deleted");
         assert_eq!(delete_json["summary"]["deleted_count"], 1);
         assert_eq!(delete_json["summary"]["restored_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_takeout_url_records_failed_and_completed_job_runs_with_item_counts() {
+        use std::io::Write;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let takeout_dir = tmp.path().join("takeout");
+        std::fs::create_dir_all(&takeout_dir).unwrap();
+
+        let cfg = AppConfig {
+            db_path: tmp.path().join("fetch_run.db").to_str().unwrap().to_string(),
+            takeout_dir: takeout_dir.to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        let db = CheckpointDB::connect(&cfg.db_path).await.unwrap();
+        let state = AppState::new(db, cfg);
+        let app = build_router(state.clone());
+
+        // 1. Corrupt ZIP starting with "PK" passes header sniff, then fails validate_zip_file
+        let mut corrupt_bytes = b"PK\x03\x04".to_vec();
+        corrupt_bytes.extend_from_slice(&vec![0xAB; 256]);
+        Mock::given(method("GET"))
+            .and(path("/corrupt.zip"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(corrupt_bytes, "application/zip"),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/takeout/fetch-url")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "url": format!("{}/corrupt.zip", mock_server.uri()),
+                            "filename": "corrupt.zip"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+        if let Some(handle) = state.job_handle.lock().await.take() {
+            handle.await.unwrap();
+        }
+
+        let runs = state.db.get_recent_job_runs(10).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].trigger, "web");
+        assert_eq!(runs[0].job_type, "takeout_fetch");
+        assert_eq!(runs[0].source, "takeout");
+        assert_eq!(runs[0].status, "failed");
+        assert_eq!(runs[0].processed_count, 0);
+        assert!(runs[0].error_count >= 1);
+        assert!(runs[0]
+            .summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("무결성 검증 실패"));
+
+        let run_logs = state
+            .db
+            .get_event_logs(None, Some(runs[0].id), None, 20)
+            .await
+            .unwrap();
+        assert!(
+            run_logs
+                .iter()
+                .any(|l| l.message.contains("URL에서 NAS로 ZIP 직접 다운로드 시작")),
+            "initial start log should attach to run_id"
+        );
+        assert!(
+            run_logs.iter().any(|l| l.level == "error"),
+            "failure error log should attach to run_id"
+        );
+
+        // 2. Valid ZIP records status = "completed" and processed_count = 1 (never raw byte count)
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("Takeout/hello.txt", options).unwrap();
+            writer.write_all(b"hello takeout archive").unwrap();
+            writer.finish().unwrap();
+        }
+        let valid_zip = cursor.into_inner();
+        assert!(valid_zip.len() > 10);
+
+        Mock::given(method("GET"))
+            .and(path("/valid.zip"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(valid_zip, "application/zip"),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/takeout/fetch-url")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "url": format!("{}/valid.zip", mock_server.uri()),
+                            "filename": "valid.zip"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::ACCEPTED);
+
+        if let Some(handle) = state.job_handle.lock().await.take() {
+            handle.await.unwrap();
+        }
+
+        let runs = state.db.get_recent_job_runs(10).await.unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].trigger, "web");
+        assert_eq!(runs[0].job_type, "takeout_fetch");
+        assert_eq!(runs[0].source, "takeout");
+        assert_eq!(runs[0].status, "completed");
+        assert_eq!(runs[0].processed_count, 1);
+        assert_eq!(runs[0].error_count, 0);
+    }
+
+    #[tokio::test]
+    async fn test_start_job_and_repair_job_record_web_job_runs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let takeout_dir = tmp.path().join("takeout_empty");
+        std::fs::create_dir_all(&takeout_dir).unwrap();
+
+        let cfg = AppConfig {
+            db_path: tmp.path().join("start_job.db").to_str().unwrap().to_string(),
+            takeout_dir: takeout_dir.to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        let db = CheckpointDB::connect(&cfg.db_path).await.unwrap();
+        let state = AppState::new(db, cfg);
+        let app = build_router(state.clone());
+
+        // 1. POST /api/jobs/start (scan on empty takeout dir) -> trigger = "web", job_type = "scan"
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/jobs/start")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "source": "takeout",
+                            "mode": "scan"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+        if let Some(handle) = state.job_handle.lock().await.take() {
+            handle.await.unwrap();
+        }
+
+        let runs = state.db.get_recent_job_runs(10).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].trigger, "web");
+        assert_eq!(runs[0].job_type, "scan");
+        assert_eq!(runs[0].source, "takeout");
+        assert_eq!(runs[0].status, "completed");
+        assert!(!runs[0].dry_run);
+
+        // 2. POST /api/jobs/repair (anomalies on empty DB) -> trigger = "web", job_type = "repair:anomalies"
+        let repair_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/jobs/repair")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "mode": "anomalies"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repair_resp.status(), StatusCode::ACCEPTED);
+
+        if let Some(handle) = state.job_handle.lock().await.take() {
+            handle.await.unwrap();
+        }
+
+        let runs = state.db.get_recent_job_runs(10).await.unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].trigger, "web");
+        assert_eq!(runs[0].job_type, "repair:anomalies");
+        assert_eq!(runs[0].source, "repair");
+        assert_eq!(runs[0].status, "completed");
+        assert_eq!(runs[0].processed_count, 0);
     }
 }

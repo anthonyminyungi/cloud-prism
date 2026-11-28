@@ -662,6 +662,8 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
       padding: 8px 12px;
       border-bottom: 1px solid var(--border);
       background: var(--surface-subtle);
@@ -714,16 +716,144 @@
       font-size: 12.5px;
     }
 
+    .log-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .filter-chip {
+      border: 1px solid transparent;
+      border-radius: 4px;
+    }
+
+    .filter-chip.active {
+      background: var(--surface);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
     .log-line {
       padding: 2px 0;
       color: var(--text);
       word-break: break-all;
     }
 
+    .log-line[data-level="warn"] {
+      color: var(--warn);
+    }
+
+    .log-line[data-level="error"] {
+      color: var(--err);
+    }
+
     .log-time {
       color: var(--subtle);
       margin-right: 10px;
       user-select: none;
+    }
+
+    .log-lvl {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 600;
+      margin-right: 8px;
+      user-select: none;
+    }
+
+    .run-row {
+      border-bottom: 1px solid var(--border);
+    }
+
+    .run-row:last-child {
+      border-bottom: none;
+    }
+
+    .run-head {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 8px 10px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: background 0.12s;
+    }
+
+    .run-head:hover {
+      background: var(--surface-hover);
+    }
+
+    .run-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 12px;
+    }
+
+    .run-meta-left,
+    .run-meta-right {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .run-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--muted);
+    }
+
+    .run-badge.ok {
+      color: var(--ok);
+      border-color: rgba(16, 185, 129, 0.35);
+      background: rgba(16, 185, 129, 0.12);
+    }
+
+    .run-badge.warn {
+      color: var(--warn);
+      border-color: rgba(245, 158, 11, 0.35);
+      background: rgba(245, 158, 11, 0.12);
+    }
+
+    .run-badge.err {
+      color: var(--err);
+      border-color: rgba(239, 68, 68, 0.35);
+      background: rgba(239, 68, 68, 0.12);
+    }
+
+    .run-badge.muted {
+      color: var(--muted);
+      background: var(--surface-subtle);
+      border-color: var(--border);
+    }
+
+    .run-summary {
+      font-size: 12px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .run-logs-drawer {
+      margin: 4px 0 8px 14px;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--surface-subtle);
+      max-height: 220px;
+      overflow-y: auto;
+      font-size: 12px;
     }
 
     .failure-row {
@@ -1508,22 +1638,28 @@
       </div>
     </section>
 
-    <!-- 공통 하단 실시간 로그 & 실패 내역 콘솔 -->
+    <!-- 공통 하단 실시간 로그 · 작업 이력 · 실패 내역 콘솔 -->
     <section id="sharedViewerPanel" class="viewer-panel">
       <div class="viewer-header">
         <div id="viewerTabs" class="viewer-tabs">
           <button id="tabLogsBtn" class="vtab-btn active" onclick="switchViewerTab('logs')">실시간 로그</button>
+          <button id="tabRunsBtn" class="vtab-btn" onclick="switchViewerTab('runs')">작업 이력</button>
           <button id="tabFailuresBtn" class="vtab-btn" onclick="switchViewerTab('failures')">
             실패 항목
             <span id="failureCountBadge" class="count-pill num">0</span>
           </button>
         </div>
-        <div>
-          <button id="clearLogsBtn" class="btn btn-ghost" onclick="clearLogs()">로그 지우기</button>
+        <div id="logToolbar" class="log-toolbar">
+          <button id="logFilterAllBtn" class="btn btn-ghost filter-chip active" onclick="setLogLevelFilter('all')">전체</button>
+          <button id="logFilterWarnBtn" class="btn btn-ghost filter-chip" onclick="setLogLevelFilter('warn')">경고·오류</button>
+          <button id="clearLogsBtn" class="btn btn-ghost" onclick="clearLogs()">화면 지우기</button>
         </div>
       </div>
       <div id="logConsole" class="viewer-body mono">
-        <div class="log-line"><span class="log-time">[시스템]</span>대시보드 연결됨. 실시간 이벤트 스트림 수신 대기 중.</div>
+        <div class="log-line" data-level="info"><span class="log-time">[시스템]</span>대시보드 연결됨. 실시간 이벤트 스트림 수신 대기 중.</div>
+      </div>
+      <div id="jobRunsView" class="viewer-body" style="display:none;">
+        <div id="jobRunsList"><div class="empty-state">작업 이력을 불러오는 중...</div></div>
       </div>
       <div id="failureView" class="viewer-body" style="display:none;">
         <div id="failureList"></div>
@@ -1631,10 +1767,20 @@
     let settingsFormInitialized = false;
     let currentJobState = 'idle';
     let initialLogsLoaded = false;
+    let activeViewerTab = 'logs';
+    let logLevelFilter = 'all';
+    let logFilterSeq = 0;
+    let seenLogIds = new Set();
+    let lastSeenLogId = 0;
+    let sseConnectedOnce = false;
+    let expandedRunIds = new Set();
+    let runLogsCache = new Map();
+    let latestJobRuns = [];
     let pendingDeleteSource = null;
     let cleanupIncludeTargetDeleted = localStorage.getItem('cp_include_target_deleted') === 'true';
     let statusFetchInFlight = false;
     let statusRefreshTimer = null;
+    let jobRunsRefreshTimer = null;
     let logScrollPending = false;
     let latestReadiness = {
       targets_ready: false,
@@ -1649,6 +1795,37 @@
       gdrive: 'Google Drive',
       takeout: 'Google 포토 · 드라이브 (Takeout)',
       repair: '사후 보정 · 핀포인트 이동'
+    };
+
+    const JOB_TYPE_LABELS = {
+      auto: '자동 동기화',
+      scan: '스캔',
+      sync: '동기화',
+      delete: '원격 정리',
+      takeout_fetch: 'Takeout URL 다운로드',
+      'repair:anomalies': 'Nextcloud 이상 파일 복구',
+      'repair:stage_gdrive_to_album': 'Drive 사진 앨범 분류',
+      'repair:album_to_nextcloud': 'Immich 앨범 → Nextcloud 이동',
+      'repair:immich_duplicates': 'Immich 중복 스마트 병합',
+      'repair:immich_broken_assets': 'Immich 깨진 파일 복구',
+      'repair:restore_trashed_movs': '휴지통 .MOV 복원',
+      'repair:audit_trash': 'Immich 휴지통 역감사',
+      'repair:takeout_reconcile': 'Takeout 누락 점검·보충',
+      'repair:all': '사후 보정 일괄 실행'
+    };
+
+    const TRIGGER_LABELS = {
+      web: '웹',
+      scheduler: '스케줄러',
+      cli: 'CLI'
+    };
+
+    const RUN_STATUS_META = {
+      running: { label: '진행 중', cls: 'ok' },
+      completed: { label: '완료', cls: 'ok' },
+      stopped: { label: '일시정지', cls: 'warn' },
+      failed: { label: '실패', cls: 'err' },
+      interrupted: { label: '중단됨', cls: 'err' }
     };
 
     function updateThemeButtonLabel() {
@@ -1689,16 +1866,62 @@
     }
 
     function switchViewerTab(tab) {
-      const isLogs = tab === 'logs';
-      document.getElementById('tabLogsBtn').classList.toggle('active', isLogs);
-      document.getElementById('tabFailuresBtn').classList.toggle('active', !isLogs);
-      document.getElementById('logConsole').style.display = isLogs ? 'block' : 'none';
-      document.getElementById('failureView').style.display = isLogs ? 'none' : 'block';
-      document.getElementById('clearLogsBtn').style.display = isLogs ? 'inline-flex' : 'none';
+      activeViewerTab = (tab === 'runs' || tab === 'failures') ? tab : 'logs';
+      document.getElementById('tabLogsBtn').classList.toggle('active', activeViewerTab === 'logs');
+      document.getElementById('tabRunsBtn').classList.toggle('active', activeViewerTab === 'runs');
+      document.getElementById('tabFailuresBtn').classList.toggle('active', activeViewerTab === 'failures');
+      document.getElementById('logConsole').style.display = activeViewerTab === 'logs' ? 'block' : 'none';
+      document.getElementById('jobRunsView').style.display = activeViewerTab === 'runs' ? 'block' : 'none';
+      document.getElementById('failureView').style.display = activeViewerTab === 'failures' ? 'block' : 'none';
+      const toolbar = document.getElementById('logToolbar');
+      if (toolbar) toolbar.style.display = activeViewerTab === 'logs' ? 'flex' : 'none';
+      if (activeViewerTab === 'runs') {
+        fetchJobRuns();
+      }
     }
 
     function clearLogs() {
-      document.getElementById('logConsole').innerHTML = '';
+      const box = document.getElementById('logConsole');
+      if (box) box.innerHTML = '';
+    }
+
+    function formatLogTime(input) {
+      if (input === null || input === undefined || input === '') return '';
+      if (typeof input === 'string' && !/^\d{4}-\d{2}-\d{2}[T ]/.test(input)) {
+        return input;
+      }
+      const d = input instanceof Date ? input : new Date(input);
+      if (Number.isNaN(d.getTime())) {
+        return String(input);
+      }
+      const pad = (n) => String(n).padStart(2, '0');
+      const timeStr = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+      const now = new Date();
+      if (
+        d.getFullYear() !== now.getFullYear() ||
+        d.getMonth() !== now.getMonth() ||
+        d.getDate() !== now.getDate()
+      ) {
+        return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${timeStr}`;
+      }
+      return timeStr;
+    }
+
+    function formatDuration(startedAt, finishedAt) {
+      if (!finishedAt) return '진행 중';
+      const startMs = new Date(startedAt).getTime();
+      const endMs = new Date(finishedAt).getTime();
+      if (Number.isNaN(startMs) || Number.isNaN(endMs)) return '-';
+      const secs = Math.max(0, Math.round((endMs - startMs) / 1000));
+      if (secs < 60) return `${secs}초`;
+      if (secs < 3600) {
+        const mins = Math.floor(secs / 60);
+        const remSecs = secs % 60;
+        return `${mins}분 ${remSecs}초`;
+      }
+      const hrs = Math.floor(secs / 3600);
+      const mins = Math.floor((secs % 3600) / 60);
+      return `${hrs}시간 ${mins}분`;
     }
 
     function escapeHtml(raw) {
@@ -1734,18 +1957,37 @@
       localStorage.setItem('cp_include_target_deleted', cleanupIncludeTargetDeleted ? 'true' : 'false');
     }
 
-    function appendLog(time, msg) {
+    function appendLog(timeOrIso, msg, level = 'info', logId = null) {
+      const lvl = (level === 'warn' || level === 'error') ? level : 'info';
+      if (logId !== null && logId !== undefined) {
+        if (seenLogIds.has(logId)) return;
+        seenLogIds.add(logId);
+        if (logId > lastSeenLogId) lastSeenLogId = logId;
+      }
+      if (logLevelFilter === 'warn' && lvl === 'info') {
+        return;
+      }
       const box = document.getElementById('logConsole');
+      if (!box) return;
+      const emptyPlaceholder = box.querySelector('.log-empty-placeholder');
+      if (emptyPlaceholder) emptyPlaceholder.remove();
       while (box.childElementCount >= 200) {
         box.removeChild(box.firstElementChild);
       }
       const div = document.createElement('div');
       div.className = 'log-line';
+      div.dataset.level = lvl;
       const timeSpan = document.createElement('span');
       timeSpan.className = 'log-time';
-      timeSpan.textContent = `[${time}]`;
+      timeSpan.textContent = `[${formatLogTime(timeOrIso)}]`;
       div.appendChild(timeSpan);
-      div.appendChild(document.createTextNode(msg));
+      if (lvl === 'warn' || lvl === 'error') {
+        const lvlSpan = document.createElement('span');
+        lvlSpan.className = 'log-lvl';
+        lvlSpan.textContent = lvl === 'error' ? '[ERROR]' : '[WARN]';
+        div.appendChild(lvlSpan);
+      }
+      div.appendChild(document.createTextNode(msg || ''));
       box.appendChild(div);
       if (!logScrollPending) {
         logScrollPending = true;
@@ -1754,6 +1996,201 @@
           box.scrollTop = box.scrollHeight;
         });
       }
+    }
+
+    async function setLogLevelFilter(level) {
+      logLevelFilter = (level === 'warn') ? 'warn' : 'all';
+      const allBtn = document.getElementById('logFilterAllBtn');
+      const warnBtn = document.getElementById('logFilterWarnBtn');
+      if (allBtn) allBtn.classList.toggle('active', logLevelFilter === 'all');
+      if (warnBtn) warnBtn.classList.toggle('active', logLevelFilter === 'warn');
+
+      const requestedFilter = logLevelFilter;
+      const reqSeq = ++logFilterSeq;
+      try {
+        const res = await fetch(`/api/logs?level=${encodeURIComponent(requestedFilter)}&limit=200`);
+        if (!res.ok || reqSeq !== logFilterSeq) return;
+        const data = await res.json();
+        if (reqSeq !== logFilterSeq || logLevelFilter !== requestedFilter) return;
+        const box = document.getElementById('logConsole');
+        if (!box) return;
+        box.innerHTML = '';
+        seenLogIds = new Set();
+        const logs = Array.isArray(data.logs) ? data.logs : [];
+        if (logs.length === 0) {
+          const emptyDiv = document.createElement('div');
+          emptyDiv.className = 'log-line log-empty-placeholder';
+          emptyDiv.dataset.level = 'info';
+          const timeSpan = document.createElement('span');
+          timeSpan.className = 'log-time';
+          timeSpan.textContent = '[시스템]';
+          emptyDiv.appendChild(timeSpan);
+          emptyDiv.appendChild(document.createTextNode('표시할 로그가 없습니다.'));
+          box.appendChild(emptyDiv);
+          return;
+        }
+        for (const ev of logs) {
+          appendLog(ev.timestamp, ev.message || '', ev.level || 'info', ev.id ?? null);
+        }
+      } catch (_) { }
+    }
+
+    function formatJobTypeLabel(jobType) {
+      return JOB_TYPE_LABELS[jobType] || jobType || '-';
+    }
+
+    function formatTriggerLabel(trigger) {
+      return TRIGGER_LABELS[trigger] || trigger || '-';
+    }
+
+    function formatRunSourceLabel(source) {
+      if (source === 'system') return '시스템';
+      return SOURCE_NAMES[source] || source || '-';
+    }
+
+    function renderRunLogLinesHtml(logs) {
+      if (!Array.isArray(logs) || logs.length === 0) {
+        return '<div class="empty-state" style="padding:8px 0;">이 작업에 기록된 로그가 없습니다.</div>';
+      }
+      return logs.map(ev => {
+        const lvl = (ev.level === 'warn' || ev.level === 'error') ? ev.level : 'info';
+        const lvlTag = lvl === 'error'
+          ? '<span class="log-lvl">[ERROR]</span>'
+          : (lvl === 'warn' ? '<span class="log-lvl">[WARN]</span>' : '');
+        return `<div class="log-line" data-level="${escapeHtml(lvl)}"><span class="log-time">[${escapeHtml(formatLogTime(ev.timestamp))}]</span>${lvlTag}${escapeHtml(ev.message || '')}</div>`;
+      }).join('');
+    }
+
+    function renderJobRuns() {
+      const listEl = document.getElementById('jobRunsList');
+      if (!listEl) return;
+      if (!Array.isArray(latestJobRuns) || latestJobRuns.length === 0) {
+        listEl.innerHTML = '<div class="empty-state">기록된 작업 이력이 없습니다.</div>';
+        return;
+      }
+
+      listEl.innerHTML = latestJobRuns.map(r => {
+        const runId = Number(r.id);
+        const statusMeta = RUN_STATUS_META[r.status] || { label: r.status || '-', cls: 'muted' };
+        const isExpanded = expandedRunIds.has(runId);
+        const errCount = Number(r.error_count || 0);
+        const procCount = Number(r.processed_count || 0);
+        const dryBadge = r.dry_run ? '<span class="run-badge muted">Dry-Run</span>' : '';
+        const errHtml = errCount > 0
+          ? `<span style="color:var(--err);font-weight:600;">오류 ${errCount.toLocaleString()}건</span>`
+          : `<span>오류 0건</span>`;
+        const summaryHtml = r.summary
+          ? `<div class="run-summary" title="${escapeHtml(r.summary)}">${escapeHtml(r.summary)}</div>`
+          : '';
+        const cachedEntry = runLogsCache.get(runId);
+        const hasFreshCache = cachedEntry && cachedEntry.status === (r.status || '') && (r.status || '') !== 'running';
+        const drawerInner = isExpanded
+          ? (hasFreshCache
+            ? renderRunLogLinesHtml(cachedEntry.logs)
+            : '<div class="empty-state" style="padding:8px 0;">작업 로그를 불러오는 중...</div>')
+          : '';
+
+        return `
+          <div class="run-row">
+            <div class="run-head" data-run-id="${escapeHtml(runId)}" data-run-status="${escapeHtml(r.status || '')}" onclick="toggleRunLogs(this)">
+              <div class="run-meta">
+                <div class="run-meta-left">
+                  <span class="num" style="color:var(--subtle);">${escapeHtml(formatLogTime(r.started_at))}</span>
+                  <span class="num" style="color:var(--muted);">${escapeHtml(formatDuration(r.started_at, r.finished_at))}</span>
+                  <span class="run-badge muted">${escapeHtml(formatTriggerLabel(r.trigger))}</span>
+                  <span style="font-weight:600;color:var(--text);">${escapeHtml(formatJobTypeLabel(r.job_type))}</span>
+                  ${dryBadge}
+                  <span style="color:var(--muted);">${escapeHtml(formatRunSourceLabel(r.source))}</span>
+                </div>
+                <div class="run-meta-right">
+                  <span class="num" style="color:var(--muted);">처리 ${procCount.toLocaleString()}건 · ${errHtml}</span>
+                  <span class="run-badge ${escapeHtml(statusMeta.cls)}">${escapeHtml(statusMeta.label)}</span>
+                </div>
+              </div>
+              ${summaryHtml}
+            </div>
+            <div class="run-logs-drawer mono" id="runDrawer-${escapeHtml(runId)}" style="display:${isExpanded ? 'block' : 'none'};">${drawerInner}</div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function fetchJobRuns() {
+      const listEl = document.getElementById('jobRunsList');
+      try {
+        const res = await fetch('/api/job-runs?limit=50');
+        if (!res.ok) {
+          if (listEl) listEl.innerHTML = '<div class="empty-state">작업 이력을 불러오지 못했습니다.</div>';
+          return;
+        }
+        const data = await res.json();
+        latestJobRuns = Array.isArray(data.runs) ? data.runs : [];
+        renderJobRuns();
+        for (const runId of expandedRunIds) {
+          const run = latestJobRuns.find(x => Number(x.id) === runId);
+          const cached = runLogsCache.get(runId);
+          if (run && (!cached || cached.status !== (run.status || '') || run.status === 'running')) {
+            loadRunLogsIntoDrawer(runId, run.status || '');
+          }
+        }
+      } catch (_) {
+        if (listEl) listEl.innerHTML = '<div class="empty-state">작업 이력 조회 중 네트워크 오류가 발생했습니다.</div>';
+      }
+    }
+
+    async function loadRunLogsIntoDrawer(runId, runStatus = '') {
+      const drawer = document.getElementById(`runDrawer-${runId}`);
+      if (!drawer) return;
+      try {
+        const res = await fetch(`/api/logs?run_id=${encodeURIComponent(runId)}&limit=200`);
+        if (!res.ok) {
+          drawer.innerHTML = '<div class="empty-state" style="padding:8px 0;">로그를 불러오지 못했습니다.</div>';
+          return;
+        }
+        const data = await res.json();
+        const logs = Array.isArray(data.logs) ? data.logs : [];
+        if (runStatus && runStatus !== 'running') {
+          runLogsCache.set(runId, { status: runStatus, logs });
+        } else {
+          runLogsCache.delete(runId);
+        }
+        if (expandedRunIds.has(runId)) {
+          const currentDrawer = document.getElementById(`runDrawer-${runId}`);
+          if (currentDrawer) {
+            currentDrawer.innerHTML = renderRunLogLinesHtml(logs);
+          }
+        }
+      } catch (_) {
+        const currentDrawer = document.getElementById(`runDrawer-${runId}`);
+        if (currentDrawer) {
+          currentDrawer.innerHTML = '<div class="empty-state" style="padding:8px 0;">로그 조회 중 오류가 발생했습니다.</div>';
+        }
+      }
+    }
+
+    async function toggleRunLogs(el) {
+      if (!el || !el.dataset) return;
+      const runId = Number(el.dataset.runId);
+      if (!Number.isFinite(runId)) return;
+      const runStatus = el.dataset.runStatus || '';
+      const drawer = document.getElementById(`runDrawer-${runId}`);
+      if (!drawer) return;
+
+      if (expandedRunIds.has(runId)) {
+        expandedRunIds.delete(runId);
+        drawer.style.display = 'none';
+        return;
+      }
+
+      expandedRunIds.add(runId);
+      drawer.style.display = 'block';
+      const cached = runLogsCache.get(runId);
+      if (cached && cached.status === runStatus && runStatus !== 'running') {
+        drawer.innerHTML = renderRunLogLinesHtml(cached.logs);
+        return;
+      }
+      drawer.innerHTML = '<div class="empty-state" style="padding:8px 0;">작업 로그를 불러오는 중...</div>';
+      await loadRunLogsIntoDrawer(runId, runStatus);
     }
 
     async function verifyAllConnections() {
@@ -1939,7 +2376,7 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        appendLog(new Date().toLocaleTimeString(), `ZIP 삭제 실패: ${data.error || filename}`);
+        appendLog(new Date(), `ZIP 삭제 실패: ${data.error || filename}`, 'error');
         return;
       }
       fetchStatus();
@@ -1950,7 +2387,7 @@
       const res = await fetch('/api/takeout/cleanup', { method: 'POST' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        appendLog(new Date().toLocaleTimeString(), `ZIP 일괄 정리 실패: ${data.error || res.status}`);
+        appendLog(new Date(), `ZIP 일괄 정리 실패: ${data.error || res.status}`, 'error');
         return;
       }
       fetchStatus();
@@ -1979,6 +2416,16 @@
       statusRefreshTimer = setTimeout(() => {
         statusRefreshTimer = null;
         fetchStatus();
+      }, delayMs);
+    }
+
+    function scheduleJobRunsRefresh(delayMs = 120) {
+      if (jobRunsRefreshTimer) {
+        clearTimeout(jobRunsRefreshTimer);
+      }
+      jobRunsRefreshTimer = setTimeout(() => {
+        jobRunsRefreshTimer = null;
+        fetchJobRuns();
       }, delayMs);
     }
 
@@ -2428,7 +2875,7 @@
       if (!initialLogsLoaded && Array.isArray(d.recent_logs)) {
         initialLogsLoaded = true;
         for (const ev of d.recent_logs) {
-          appendLog((ev.timestamp || '').slice(11, 19), ev.message || '');
+          appendLog(ev.timestamp, ev.message || '', ev.level || 'info', ev.id ?? null);
         }
       }
     }
@@ -2462,7 +2909,7 @@
         body: JSON.stringify({ sources, mode, dry_run: dryRun, include_target_deleted, limit })
       });
       if (res.status === 409) {
-        appendLog(new Date().toLocaleTimeString(), '이미 실행 중인 작업이 있습니다.');
+        appendLog(new Date(), '이미 실행 중인 작업이 있습니다.', 'warn');
         return;
       }
       fetchStatus();
@@ -2493,7 +2940,7 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        appendLog(new Date().toLocaleTimeString(), `사후 보정 시작 실패: ${data.error || res.statusText}`);
+        appendLog(new Date(), `사후 보정 시작 실패: ${data.error || res.statusText}`, 'error');
         return;
       }
       fetchStatus();
@@ -3076,7 +3523,7 @@
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          appendLog(new Date().toLocaleTimeString(), `단건 처리 실패: ${data.error || res.statusText}`);
+          appendLog(new Date(), `단건 처리 실패: ${data.error || res.statusText}`, 'error');
           setTrashAuditAssetButtonsBusy(assetId, false);
           return;
         }
@@ -3099,7 +3546,7 @@
         }
         fetchStatus();
       } catch (err) {
-        appendLog(new Date().toLocaleTimeString(), `단건 처리 오류: ${err}`);
+        appendLog(new Date(), `단건 처리 오류: ${err}`, 'error');
         setTrashAuditAssetButtonsBusy(assetId, false);
       }
     }
@@ -3587,7 +4034,7 @@
         if (!res.ok) {
           const msg = `중복 단건 처리 실패: ${data.error || res.statusText}`;
           dupMergeActionError = msg;
-          appendLog(new Date().toLocaleTimeString(), msg);
+          appendLog(new Date(), msg, 'error');
           renderDupMergeModal();
           return;
         }
@@ -3610,7 +4057,7 @@
       } catch (err) {
         const msg = `중복 단건 처리 오류: ${err}`;
         dupMergeActionError = msg;
-        appendLog(new Date().toLocaleTimeString(), msg);
+        appendLog(new Date(), msg, 'error');
         renderDupMergeModal();
       }
     }
@@ -3892,13 +4339,35 @@
 
     function connectSSE() {
       const es = new EventSource('/api/events');
+      es.onopen = async () => {
+        if (sseConnectedOnce) {
+          try {
+            const url = lastSeenLogId > 0
+              ? `/api/logs?after_id=${lastSeenLogId}&level=${encodeURIComponent(logLevelFilter)}&limit=200`
+              : `/api/logs?level=${encodeURIComponent(logLevelFilter)}&limit=200`;
+            const res = await fetch(url);
+            if (res.ok) {
+              const data = await res.json();
+              for (const ev of (data.logs || [])) {
+                appendLog(ev.timestamp, ev.message || '', ev.level || 'info', ev.id ?? null);
+              }
+            }
+          } catch (_) { }
+        }
+        sseConnectedOnce = true;
+      };
       es.onmessage = (e) => {
         try {
           const ev = JSON.parse(e.data);
-          appendLog((ev.timestamp || '').slice(11, 19), ev.message || '');
+          if (ev.kind !== 'progress') {
+            appendLog(ev.timestamp, ev.message || '', ev.level || 'info', ev.id ?? null);
+          }
+          const isEmptyProgress = ev.kind === 'progress' && !ev.current_file && !ev.message;
           const labelText = ev.current_file ? `${ev.current_file}` : (ev.message || '대기 중');
-          document.getElementById('currentFileLabel').textContent = labelText;
-          if (ev.state === 'deleting' || (ev.state === 'idle' && ev.source === 'mybox')) {
+          if (!isEmptyProgress) {
+            document.getElementById('currentFileLabel').textContent = labelText;
+          }
+          if (!isEmptyProgress && (ev.state === 'deleting' || (ev.state === 'idle' && ev.source === 'mybox'))) {
             document.getElementById('cleanupTaskLabel').textContent = ev.message || labelText;
           }
           const pct = ev.total_files > 0
@@ -3924,9 +4393,16 @@
             else if (ev.state === 'stopping') { dot.classList.add('warn'); text.textContent = '안전 정지 중'; }
           }
 
+          const prevState = currentJobState;
           if (ev.state === 'idle' || ev.state !== currentJobState) {
             currentJobState = ev.state || currentJobState;
             scheduleStatusRefresh(150);
+          }
+          if (ev.state === 'idle' && (prevState !== 'idle' || ev.run_id != null)) {
+            runLogsCache.clear();
+            if (activeViewerTab === 'runs') {
+              scheduleJobRunsRefresh(80);
+            }
           }
 
           latestJobBannerText = (ev.state && ev.state !== 'idle')

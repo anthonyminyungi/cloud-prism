@@ -2,7 +2,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use mybox_immich_sync::config::AppConfig;
 use mybox_immich_sync::db::CheckpointDB;
-use mybox_immich_sync::state::{AppState, JobState};
+use mybox_immich_sync::state::{AppState, JobState, LogLevel};
 use mybox_immich_sync::web::build_router;
 use serde_json::{json, Value};
 use std::io::{Cursor, Write};
@@ -148,9 +148,7 @@ async fn test_web_dashboard_connection_and_job_lifecycle() {
     assert!(panel_pos > modal_pos);
     assert!(html.contains("toggleTheme"));
     assert!(html.contains("escapeHtml"));
-    assert!(!html.contains("linear-gradient("));
-    assert!(!html.contains("📦"));
-    assert!(!html.contains("🚀"));
+    assert_ui_3_tab_console_and_constraints(&html);
 
     // 2. Before connection verification, Sync and Cleanup tabs are locked (disabled)
     let init_status_resp = app
@@ -689,4 +687,255 @@ async fn test_takeout_upload_integrity_conflict_warnings_and_manual_zip_cleanup(
         .unwrap();
     assert_eq!(apo_del.status(), StatusCode::OK);
     assert!(!takeout_dir.join("Mom's Photos.zip").exists());
+}
+
+#[tokio::test]
+async fn test_logs_and_job_runs_api_endpoints() {
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("logs_api_test.db");
+
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        ..AppConfig::default()
+    };
+    let db = CheckpointDB::connect(&cfg.db_path).await.unwrap();
+    let state = AppState::new(db, cfg);
+    let app = build_router(state.clone());
+
+    // 1. Seed an older completed run
+    let older_guard = state.start_job_run("scheduler", "auto", "mybox", false).await;
+    state
+        .emit_event("mybox", JobState::Syncing, None, "older info log")
+        .await;
+    older_guard
+        .finish(true, Some(3), Some("older run done".to_string()))
+        .await;
+
+    // 2. Seed a newer run with info, warn, error, and a detached system log emitted mid-run
+    let newer_guard = state.start_job_run("web", "sync", "takeout", true).await;
+    let newer_run_id = newer_guard.run_id().expect("run_id must be created");
+
+    state
+        .emit_event(
+            "takeout",
+            JobState::Syncing,
+            Some("a.jpg".to_string()),
+            "newer info log",
+        )
+        .await;
+    state
+        .emit_warn(
+            "takeout",
+            JobState::Syncing,
+            Some("b.jpg".to_string()),
+            "newer warn log",
+        )
+        .await;
+    state
+        .emit_detached_log(
+            LogLevel::Info,
+            "system",
+            JobState::Idle,
+            None,
+            "detached system setting saved",
+        )
+        .await;
+    state
+        .emit_error(
+            "takeout",
+            JobState::Syncing,
+            Some("c.jpg".to_string()),
+            "newer error log",
+        )
+        .await;
+    newer_guard
+        .finish(true, Some(7), Some("newer run summary".to_string()))
+        .await;
+
+    // 3. GET /api/job-runs?limit=10 returns newest run first with expected fields
+    let runs_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/job-runs?limit=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(runs_resp.status(), StatusCode::OK);
+    let runs_json: Value =
+        serde_json::from_slice(&to_bytes(runs_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let runs = runs_json["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["id"], newer_run_id);
+    assert_eq!(runs[0]["trigger"], "web");
+    assert_eq!(runs[0]["status"], "completed");
+    assert_eq!(runs[0]["processed_count"], 7);
+    assert_eq!(runs[0]["error_count"], 1);
+    assert_eq!(runs[0]["summary"], "newer run summary");
+
+    // 4. GET /api/logs?level=warn&run_id=<id> returns warn + error only in ascending order
+    let warn_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/logs?level=warn&run_id={}", newer_run_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(warn_resp.status(), StatusCode::OK);
+    let warn_json: Value =
+        serde_json::from_slice(&to_bytes(warn_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let warn_logs = warn_json["logs"].as_array().unwrap();
+    assert_eq!(warn_logs.len(), 2);
+    assert_eq!(warn_logs[0]["level"], "warn");
+    assert_eq!(warn_logs[0]["message"], "newer warn log");
+    assert_eq!(warn_logs[0]["run_id"], newer_run_id);
+    assert_eq!(warn_logs[1]["level"], "error");
+    assert_eq!(warn_logs[1]["message"], "newer error log");
+    assert_eq!(warn_logs[1]["run_id"], newer_run_id);
+    let warn_id = warn_logs[0]["id"].as_i64().unwrap();
+    let error_id = warn_logs[1]["id"].as_i64().unwrap();
+    assert!(warn_id < error_id);
+
+    // 4b. Case-insensitive level query parameter (?level=WARN) returns the same warn + error rows
+    let upper_warn_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/logs?level=WARN&run_id={}", newer_run_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upper_warn_resp.status(), StatusCode::OK);
+    let upper_warn_json: Value = serde_json::from_slice(
+        &to_bytes(upper_warn_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let upper_warn_logs = upper_warn_json["logs"].as_array().unwrap();
+    assert_eq!(upper_warn_logs.len(), 2);
+    assert_eq!(upper_warn_logs[0]["level"], "warn");
+    assert_eq!(upper_warn_logs[0]["message"], "newer warn log");
+    assert_eq!(upper_warn_logs[1]["level"], "error");
+    assert_eq!(upper_warn_logs[1]["message"], "newer error log");
+
+    // 5. GET /api/logs?level=error returns error only
+    let err_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/logs?level=error")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_resp.status(), StatusCode::OK);
+    let err_json: Value =
+        serde_json::from_slice(&to_bytes(err_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let err_logs = err_json["logs"].as_array().unwrap();
+    assert_eq!(err_logs.len(), 1);
+    assert_eq!(err_logs[0]["level"], "error");
+    assert_eq!(err_logs[0]["message"], "newer error log");
+
+    // 6. GET /api/logs?after_id=<warn_id> returns strictly newer logs only (detached + error)
+    let after_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/logs?after_id={}", warn_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_resp.status(), StatusCode::OK);
+    let after_json: Value =
+        serde_json::from_slice(&to_bytes(after_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let after_logs = after_json["logs"].as_array().unwrap();
+    assert_eq!(after_logs.len(), 2);
+    assert!(after_logs[0]["id"].as_i64().unwrap() > warn_id);
+    assert!(after_logs[1]["id"].as_i64().unwrap() > after_logs[0]["id"].as_i64().unwrap());
+    assert_eq!(after_logs[0]["message"], "detached system setting saved");
+    assert!(after_logs[0]["run_id"].is_null());
+    assert_eq!(after_logs[1]["message"], "newer error log");
+
+    // 7. GET /api/status recent_logs includes id, kind = "log", level, and run_id = null for detached system logs
+    let status_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_json: Value =
+        serde_json::from_slice(&to_bytes(status_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let recent_logs = status_json["recent_logs"].as_array().unwrap();
+    let sys_log = recent_logs
+        .iter()
+        .find(|l| l["message"] == "detached system setting saved")
+        .expect("detached system log must appear in recent_logs");
+    assert!(sys_log["id"].as_i64().is_some());
+    assert_eq!(sys_log["kind"], "log");
+    assert_eq!(sys_log["level"], "info");
+    assert!(sys_log["run_id"].is_null());
+}
+
+fn assert_ui_3_tab_console_and_constraints(html: &str) {
+    assert!(html.contains("id=\"tabLogsBtn\""));
+    assert!(html.contains("id=\"tabRunsBtn\""));
+    assert!(html.contains("id=\"tabFailuresBtn\""));
+    assert!(html.contains("id=\"jobRunsView\""));
+    assert!(html.contains("id=\"jobRunsList\""));
+    assert!(html.contains("id=\"logToolbar\""));
+    assert!(html.contains("id=\"logFilterAllBtn\""));
+    assert!(html.contains("id=\"logFilterWarnBtn\""));
+    assert!(html.contains("화면 지우기"));
+    assert!(html.contains("/api/job-runs"));
+    assert!(html.contains("/api/logs"));
+    assert!(html.contains("formatLogTime"));
+    assert!(html.contains("after_id="));
+    assert!(html.contains("ev.kind !== 'progress'"));
+    assert!(html.contains("data-run-id="));
+    assert!(!html.contains("linear-gradient("));
+    assert!(!html.contains("📦"));
+    assert!(!html.contains("🚀"));
+}
+
+#[tokio::test]
+async fn test_ui_html_contains_3_tab_log_console_and_no_forbidden_tokens() {
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("ui_html_test.db");
+
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        ..AppConfig::default()
+    };
+    let db = CheckpointDB::connect(&cfg.db_path).await.unwrap();
+    let state = AppState::new(db, cfg);
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let html = String::from_utf8_lossy(&html_bytes);
+    assert_ui_3_tab_console_and_constraints(&html);
 }

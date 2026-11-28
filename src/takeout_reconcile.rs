@@ -15,7 +15,7 @@ use crate::sources::{
     join_remote_path, resolve_temp_dir, sanitize_filename, try_extract_livephoto_zip,
     SourceProvider,
 };
-use crate::state::{AppState, JobState};
+use crate::state::{AppState, JobState, LogLevel};
 use crate::targets::immich::{is_valid_immich_asset_id_candidate, ImmichTarget};
 use crate::targets::nextcloud::NextcloudTarget;
 use crate::targets::{TargetProvider, UploadContext, VerifyStatus};
@@ -480,7 +480,7 @@ pub async fn run_takeout_reconcile_with_limit(
                 }
                 state.processed_files.fetch_add(1, Ordering::SeqCst);
                 state
-                    .emit_event(
+                    .emit_error(
                         "takeout",
                         JobState::Syncing,
                         Some(entry.name.clone()),
@@ -1392,7 +1392,8 @@ pub async fn execute_single_takeout_trash_restore(
 
     let current_state = *state.job_state.read().await;
     state
-        .emit_event(
+        .emit_detached_log(
+            LogLevel::Info,
             "takeout",
             current_state,
             None,

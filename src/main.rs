@@ -91,6 +91,7 @@ async fn main() -> Result<()> {
 
     match cli.command.unwrap_or(Commands::Serve { port: cfg.port }) {
         Commands::Serve { port } => {
+            state.initialize_log_state().await;
             let boot_state = state.clone();
             tokio::spawn(async move {
                 let _ = verify_all_configured(&boot_state).await;
@@ -103,33 +104,81 @@ async fn main() -> Result<()> {
             axum::serve(listener, app).await?;
         }
         Commands::Auto { source, limit } => {
-            let pipeline = SyncPipeline::from_config(state, cfg, &source)?.with_limit(limit);
-            let stats = pipeline.run_auto().await?;
-            println!("Auto completed: {:?}", stats);
+            let pipeline =
+                SyncPipeline::from_config(state.clone(), cfg, &source)?.with_limit(limit);
+            let run_guard = state.start_job_run("cli", "auto", &source, false).await;
+            match pipeline.run_auto().await {
+                Ok(stats) => {
+                    run_guard.finish(true, None, None).await;
+                    println!("Auto completed: {:?}", stats);
+                }
+                Err(err) => {
+                    let msg = format!("{:#}", err);
+                    state.finish_job_error(&source, msg.clone()).await;
+                    run_guard.finish(false, None, Some(msg)).await;
+                    return Err(err);
+                }
+            }
         }
         Commands::Scan { source, limit } => {
-            let pipeline = SyncPipeline::from_config(state, cfg, &source)?.with_limit(limit);
-            let stats = pipeline.run_scan().await?;
-            println!("Scan completed: {:?}", stats);
+            let pipeline =
+                SyncPipeline::from_config(state.clone(), cfg, &source)?.with_limit(limit);
+            let run_guard = state.start_job_run("cli", "scan", &source, false).await;
+            match pipeline.run_scan().await {
+                Ok(stats) => {
+                    run_guard.finish(true, None, None).await;
+                    println!("Scan completed: {:?}", stats);
+                }
+                Err(err) => {
+                    let msg = format!("{:#}", err);
+                    state.finish_job_error(&source, msg.clone()).await;
+                    run_guard.finish(false, None, Some(msg)).await;
+                    return Err(err);
+                }
+            }
         }
         Commands::Sync { source, limit } => {
-            let pipeline = SyncPipeline::from_config(state, cfg, &source)?.with_limit(limit);
-            let stats = pipeline.run_sync().await?;
-            println!("Sync completed: {:?}", stats);
+            let pipeline =
+                SyncPipeline::from_config(state.clone(), cfg, &source)?.with_limit(limit);
+            let run_guard = state.start_job_run("cli", "sync", &source, false).await;
+            match pipeline.run_sync().await {
+                Ok(stats) => {
+                    run_guard.finish(true, None, None).await;
+                    println!("Sync completed: {:?}", stats);
+                }
+                Err(err) => {
+                    let msg = format!("{:#}", err);
+                    state.finish_job_error(&source, msg.clone()).await;
+                    run_guard.finish(false, None, Some(msg)).await;
+                    return Err(err);
+                }
+            }
         }
         Commands::Delete {
             source,
             dry_run,
             include_target_deleted,
         } => {
-            let pipeline = SyncPipeline::from_config(state, cfg, &source)?;
-            let stats = pipeline
+            let pipeline = SyncPipeline::from_config(state.clone(), cfg, &source)?;
+            let run_guard = state.start_job_run("cli", "delete", &source, dry_run).await;
+            match pipeline
                 .run_delete_with_options(dry_run, include_target_deleted)
-                .await?;
-            println!(
-                "Delete (dry_run={}, include_target_deleted={}) completed: {:?}",
-                dry_run, include_target_deleted, stats
-            );
+                .await
+            {
+                Ok(stats) => {
+                    run_guard.finish(true, None, None).await;
+                    println!(
+                        "Delete (dry_run={}, include_target_deleted={}) completed: {:?}",
+                        dry_run, include_target_deleted, stats
+                    );
+                }
+                Err(err) => {
+                    let msg = format!("{:#}", err);
+                    state.finish_job_error(&source, msg.clone()).await;
+                    run_guard.finish(false, None, Some(msg)).await;
+                    return Err(err);
+                }
+            }
         }
         Commands::Status { source } => {
             let stats = state.db.get_stats(&source).await?;
@@ -171,41 +220,96 @@ async fn main() -> Result<()> {
             dry_run,
             limit,
         } => {
-            if reconcile_takeout {
-                let count =
-                    run_takeout_reconcile_with_limit(state, cfg, dry_run, limit).await?;
-                println!(
-                    "Takeout reconcile (dry_run={}) completed: count={}",
-                    dry_run, count
-                );
+            let (job_type, run_source) = if reconcile_takeout {
+                ("repair:takeout_reconcile", "takeout")
             } else if audit_trash {
-                let count =
-                    run_audit_immich_trash_with_limit(state, cfg, dry_run, limit).await?;
-                println!(
-                    "Immich trash reverse-audit (dry_run={}) completed: count={}",
-                    dry_run, count
-                );
+                ("repair:audit_trash", "repair")
             } else if merge_duplicates {
-                let merged =
-                    run_merge_immich_duplicates_with_limit(state, cfg, dry_run, limit).await?;
-                println!(
-                    "Duplicate smart-merge (dry_run={}) completed: groups_merged={}",
-                    dry_run, merged
-                );
+                ("repair:immich_duplicates", "repair")
             } else {
-                let repaired =
-                    run_repair_nextcloud_anomalies_with_limit(state.clone(), cfg.clone(), limit)
-                        .await?;
-                let moved = if cfg.enable_nextcloud {
-                    run_move_immich_album_to_nextcloud_with_limit(state, cfg, &album, limit)
-                        .await?
-                } else {
-                    0
-                };
-                println!(
-                    "Repair completed: anomalies_repaired={}, album_moved={}",
-                    repaired, moved
-                );
+                ("repair:all", "repair")
+            };
+            let run_guard = state
+                .start_job_run("cli", job_type, run_source, dry_run)
+                .await;
+
+            let res: Result<(u64, String)> = if reconcile_takeout {
+                run_takeout_reconcile_with_limit(state.clone(), cfg, dry_run, limit)
+                    .await
+                    .map(|count| {
+                        (
+                            count,
+                            format!(
+                                "Takeout reconcile (dry_run={}) completed: count={}",
+                                dry_run, count
+                            ),
+                        )
+                    })
+            } else if audit_trash {
+                run_audit_immich_trash_with_limit(state.clone(), cfg, dry_run, limit)
+                    .await
+                    .map(|count| {
+                        (
+                            count,
+                            format!(
+                                "Immich trash reverse-audit (dry_run={}) completed: count={}",
+                                dry_run, count
+                            ),
+                        )
+                    })
+            } else if merge_duplicates {
+                run_merge_immich_duplicates_with_limit(state.clone(), cfg, dry_run, limit)
+                    .await
+                    .map(|merged| {
+                        (
+                            merged,
+                            format!(
+                                "Duplicate smart-merge (dry_run={}) completed: groups_merged={}",
+                                dry_run, merged
+                            ),
+                        )
+                    })
+            } else {
+                match run_repair_nextcloud_anomalies_with_limit(state.clone(), cfg.clone(), limit)
+                    .await
+                {
+                    Ok(repaired) => {
+                        let moved_res = if cfg.enable_nextcloud {
+                            run_move_immich_album_to_nextcloud_with_limit(
+                                state.clone(),
+                                cfg,
+                                &album,
+                                limit,
+                            )
+                            .await
+                        } else {
+                            Ok(0)
+                        };
+                        moved_res.map(|moved| {
+                            (
+                                repaired + moved,
+                                format!(
+                                    "Repair completed: anomalies_repaired={}, album_moved={}",
+                                    repaired, moved
+                                ),
+                            )
+                        })
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+
+            match res {
+                Ok((count, done_line)) => {
+                    run_guard.finish(true, Some(count as i64), None).await;
+                    println!("{}", done_line);
+                }
+                Err(err) => {
+                    let msg = format!("{:#}", err);
+                    state.finish_job_error(run_source, msg.clone()).await;
+                    run_guard.finish(false, Some(0), Some(msg)).await;
+                    return Err(err);
+                }
             }
         }
     }

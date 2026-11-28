@@ -1,6 +1,6 @@
 use crate::config::AppConfig;
 use crate::limiter::RateLimiter;
-use crate::state::{AppState, JobState};
+use crate::state::{AppState, JobState, LogLevel};
 use crate::targets::immich::{
     asset_capture_epoch_secs, asset_capture_iso, format_quality_tier, normalize_filename_stem,
     normalized_asset_media_kind, ImmichDuplicateAssetDto, ImmichTarget, SmartSearchOutcome,
@@ -2014,7 +2014,7 @@ pub async fn run_audit_immich_trash_with_limit(
             report.recompute_summary();
             if let Err(err) = save_report(&report_path, &report) {
                 state
-                    .emit_event(
+                    .emit_warn(
                         "repair",
                         JobState::Deleting,
                         None,
@@ -2048,7 +2048,7 @@ pub async fn run_audit_immich_trash_with_limit(
                 Err(err) => {
                     failed_batches += 1;
                     state
-                        .emit_event(
+                        .emit_error(
                             "repair",
                             JobState::Deleting,
                             None,
@@ -2070,7 +2070,7 @@ pub async fn run_audit_immich_trash_with_limit(
         report.recompute_summary();
         if let Err(err) = save_report(&report_path, &report) {
             state
-                .emit_event(
+                .emit_warn(
                     "repair",
                     JobState::Deleting,
                     None,
@@ -2175,7 +2175,8 @@ pub async fn execute_single_trash_action(
     if let Some(ref snapshot) = report_snapshot {
         if let Err(err) = save_report(&cfg.trash_audit_report_path(), snapshot) {
             state
-                .emit_event(
+                .emit_detached_log(
+                    LogLevel::Warn,
                     "repair",
                     JobState::Idle,
                     Some(asset_id.to_string()),
@@ -2190,7 +2191,8 @@ pub async fn execute_single_trash_action(
         TrashSingleAction::Delete => "영구 삭제",
     };
     state
-        .emit_event(
+        .emit_detached_log(
+            LogLevel::Info,
             "repair",
             JobState::Idle,
             Some(asset_id.to_string()),

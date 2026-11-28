@@ -1,6 +1,6 @@
 use crate::limiter::RateLimiter;
 use crate::pipeline::execute_duplicate_merge_plan;
-use crate::state::{AppState, JobState};
+use crate::state::{AppState, JobState, LogLevel};
 use crate::targets::immich::{
     asset_capture_iso, asset_stack_id, evaluate_duplicate_group, normalized_asset_media_kind,
     parse_immich_duration_secs, DuplicateGroupEvaluation, ImmichDuplicateAssetDto, ImmichTarget,
@@ -349,7 +349,8 @@ pub async fn execute_single_duplicate_merge_action(
             save_duplicate_merge_report(&cfg.duplicate_merge_report_path(), snapshot)
         {
             state
-                .emit_event(
+                .emit_detached_log(
+                    LogLevel::Warn,
                     "repair",
                     JobState::Idle,
                     Some(clean_id.to_string()),
@@ -364,7 +365,8 @@ pub async fn execute_single_duplicate_merge_action(
         DuplicateMergeSingleAction::Dismiss => "Immich 중복 해제 완료",
     };
     state
-        .emit_event(
+        .emit_detached_log(
+            LogLevel::Info,
             "repair",
             JobState::Idle,
             Some(clean_id.to_string()),
