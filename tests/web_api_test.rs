@@ -124,7 +124,18 @@ async fn test_web_dashboard_connection_and_job_lifecycle() {
     assert!(html.contains("id=\"btnRestoreTrashedMovExecute\""));
     assert!(html.contains("id=\"btnAuditTrashDryRun\""));
     assert!(html.contains("id=\"btnAuditTrashExecute\""));
+    assert!(html.contains("id=\"btnOpenTrashAuditModal\""));
+    assert!(html.contains("id=\"trashAuditModal\""));
     assert!(html.contains("id=\"trashAuditPanel\""));
+    assert!(html.contains("id=\"btnModalAuditTrashExecute\""));
+    assert!(html.contains("id=\"btnCloseTrashAuditModal\""));
+    assert!(html.contains("id=\"trashAuditModalBody\""));
+    assert!(html.contains("role=\"dialog\""));
+    assert!(html.contains("openTrashAuditModal"));
+    assert!(html.contains("closeTrashAuditModal"));
+    let modal_pos = html.find("id=\"trashAuditModal\"").unwrap();
+    let panel_pos = html.find("id=\"trashAuditPanel\"").unwrap();
+    assert!(panel_pos > modal_pos);
     assert!(html.contains("toggleTheme"));
     assert!(html.contains("escapeHtml"));
     assert!(!html.contains("linear-gradient("));
