@@ -27,15 +27,24 @@ const DELETE_CHUNK_SIZE: usize = 100;
 const SAFE_MAX_DHASH_DISTANCE: u32 = 6;
 const SAFE_MIN_RGB_CORRELATION: f32 = 0.96;
 const SAFE_MAX_CHROMA_MAE: f32 = 0.08;
+const SAFE_MAX_PATCH_CHROMA_MAE: f32 = 0.14;
 const SAFE_MAX_ASPECT_RATIO_DIFF: f64 = 0.05;
 const SAFE_MAX_PATCH_MAE: f32 = 0.07;
 const REVIEW_MAX_DHASH_DISTANCE: u32 = 14;
 const REVIEW_MIN_RGB_CORRELATION: f32 = 0.85;
 const RESOLUTION_DOWNGRADE_RATIO: f64 = 1.15;
+const MIN_RGB_STD_DEV: f64 = 0.015;
+
+const VIDEO_SAFE_MAX_DHASH_DISTANCE: u32 = 10;
+const VIDEO_SAFE_MIN_RGB_CORRELATION: f32 = 0.90;
+const VIDEO_SAFE_MAX_CHROMA_MAE: f32 = 0.10;
+const VIDEO_MAX_DURATION_ABS_DIFF_SECS: f64 = 2.0;
+const VIDEO_MAX_DURATION_REL_DIFF: f64 = 0.05;
 
 const PATCH_LUMA_SIZE: usize = 128;
-const PATCH_GRID: usize = 8;
-const PATCH_BLOCK_SIZE: usize = 16; // 8 * 16 = 128
+const PATCH_BLOCK_SIZE: usize = 16; // 128x128 (8x8), 64x256 (4x16), or 256x64 (16x4) = 16 KB
+const TALL_ASPECT_THRESHOLD: f64 = 0.65;
+const WIDE_ASPECT_THRESHOLD: f64 = 1.54;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -239,6 +248,8 @@ pub struct ImageSignature {
     pub rgb_valid: bool,
     pub rgb_raw: Vec<f32>,
     pub luma_128: Vec<u8>,
+    pub patch_w: usize,
+    pub patch_h: usize,
     pub luma_128_mean: f32,
     pub aspect_ratio: f64,
 }
@@ -249,9 +260,22 @@ pub struct VisualSimilarity {
     pub rgb_correlation: f32,
     pub color_mae: f32,
     pub chroma_mae: f32,
+    pub max_patch_chroma_mae: f32,
     pub max_patch_mae: f32,
     pub aspect_ratio_diff: f64,
     pub low_variance_warning: bool,
+}
+
+fn select_patch_dimensions(aspect_ratio: f64) -> (usize, usize) {
+    if aspect_ratio < TALL_ASPECT_THRESHOLD {
+        // Tall portrait (e.g. 9:16 / 9:20 phone screenshots): 2x vertical text resolution, same 16 KB
+        (64, 256)
+    } else if aspect_ratio > WIDE_ASPECT_THRESHOLD {
+        // Wide landscape (e.g. 16:9 / 21:9): 2x horizontal resolution, same 16 KB
+        (256, 64)
+    } else {
+        (PATCH_LUMA_SIZE, PATCH_LUMA_SIZE)
+    }
 }
 
 pub fn decode_image_signature(bytes: &[u8]) -> Option<ImageSignature> {
@@ -299,20 +323,19 @@ pub fn decode_image_signature(bytes: &[u8]) -> Option<ImageSignature> {
     }
 
     let norm = sq_sum.sqrt();
-    let (rgb_valid, rgb_norm) = if norm < 1e-6 || !norm.is_finite() {
-        (false, vec![0.0f32; rgb_raw.len()])
-    } else {
-        let inv = (1.0 / norm) as f32;
-        (true, centered.into_iter().map(|c| c * inv).collect())
-    };
+    let std_dev = (sq_sum / (rgb_raw.len().max(1) as f64)).sqrt();
+    let (rgb_valid, rgb_norm) =
+        if norm < 1e-6 || !norm.is_finite() || !std_dev.is_finite() || std_dev < MIN_RGB_STD_DEV {
+            (false, vec![0.0f32; rgb_raw.len()])
+        } else {
+            let inv = (1.0 / norm) as f32;
+            (true, centered.into_iter().map(|c| c * inv).collect())
+        };
 
-    // 3. 128x128 grayscale buffer for localized fine-detail / text patch diffing (16 KB per image)
+    // 3. Aspect-adaptive 16 KB grayscale buffer for localized fine-detail / text patch diffing
+    let (patch_w, patch_h) = select_patch_dimensions(aspect_ratio);
     let luma_img = img
-        .resize_exact(
-            PATCH_LUMA_SIZE as u32,
-            PATCH_LUMA_SIZE as u32,
-            FilterType::Triangle,
-        )
+        .resize_exact(patch_w as u32, patch_h as u32, FilterType::Triangle)
         .to_luma8();
     let luma_128 = luma_img.into_raw();
     let luma_sum: u64 = luma_128.iter().map(|&v| v as u64).sum();
@@ -324,9 +347,149 @@ pub fn decode_image_signature(bytes: &[u8]) -> Option<ImageSignature> {
         rgb_valid,
         rgb_raw,
         luma_128,
+        patch_w,
+        patch_h,
         luma_128_mean,
         aspect_ratio,
     })
+}
+
+fn eval_luma_patch_mae_same_grid(
+    a: &[u8],
+    b: &[u8],
+    w: usize,
+    h: usize,
+    delta_mean: f32,
+    dx: i32,
+    dy: i32,
+) -> f32 {
+    let grid_x = w / PATCH_BLOCK_SIZE;
+    let grid_y = h / PATCH_BLOCK_SIZE;
+    let mut max_mae = 0.0f32;
+    let wi = w as i32;
+    let hi = h as i32;
+
+    for by in 0..grid_y {
+        for bx in 0..grid_x {
+            let mut sum_abs = 0.0f32;
+            let mut count = 0u32;
+            for py in 0..PATCH_BLOCK_SIZE {
+                let ay = (by * PATCH_BLOCK_SIZE + py) as i32;
+                let by_shifted = ay + dy;
+                if by_shifted < 0 || by_shifted >= hi {
+                    continue;
+                }
+                let row_a = (ay as usize) * w;
+                let row_b = (by_shifted as usize) * w;
+                for px in 0..PATCH_BLOCK_SIZE {
+                    let ax = (bx * PATCH_BLOCK_SIZE + px) as i32;
+                    let bx_shifted = ax + dx;
+                    if bx_shifted < 0 || bx_shifted >= wi {
+                        continue;
+                    }
+                    let va = a[row_a + (ax as usize)] as f32;
+                    let vb = b[row_b + (bx_shifted as usize)] as f32;
+                    sum_abs += ((va - vb) - delta_mean).abs();
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let mae = (sum_abs / (count as f32 * 255.0)).clamp(0.0, 1.0);
+                if mae > max_mae {
+                    max_mae = mae;
+                }
+            }
+        }
+    }
+    max_mae
+}
+
+fn box_downsample_luma(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h {
+        return src.to_vec();
+    }
+    let mut out = vec![0u8; dst_w * dst_h];
+    for y in 0..dst_h {
+        let y0 = (y * src_h) / dst_h;
+        let y1 = (((y + 1) * src_h) / dst_h).max(y0 + 1).min(src_h);
+        for x in 0..dst_w {
+            let x0 = (x * src_w) / dst_w;
+            let x1 = (((x + 1) * src_w) / dst_w).max(x0 + 1).min(src_w);
+            let mut sum = 0u32;
+            let mut count = 0u32;
+            for sy in y0..y1 {
+                let row = sy * src_w;
+                for sx in x0..x1 {
+                    sum += src[row + sx] as u32;
+                    count += 1;
+                }
+            }
+            out[y * dst_w + x] = (sum / count.max(1)) as u8;
+        }
+    }
+    out
+}
+
+fn eval_luma_patch_mae_with_shift(
+    a: &[u8],
+    b: &[u8],
+    w: usize,
+    h: usize,
+    delta_mean: f32,
+) -> f32 {
+    let mut best = eval_luma_patch_mae_same_grid(a, b, w, h, delta_mean, 0, 0);
+    // Allow +-1px global alignment tolerance only when 0-shift exceeds threshold,
+    // absorbing HEIC/JPEG resampling phase shifts without masking real text/content edits.
+    if best > SAFE_MAX_PATCH_MAE {
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let shifted = eval_luma_patch_mae_same_grid(a, b, w, h, delta_mean, dx, dy);
+                if shifted < best {
+                    best = shifted;
+                }
+            }
+        }
+    }
+    best
+}
+
+fn compute_max_patch_mae(a: &ImageSignature, b: &ImageSignature) -> f32 {
+    let len_a = a.patch_w.saturating_mul(a.patch_h);
+    let len_b = b.patch_w.saturating_mul(b.patch_h);
+    if len_a == 0
+        || len_b == 0
+        || a.luma_128.len() != len_a
+        || b.luma_128.len() != len_b
+        || a.patch_w < PATCH_BLOCK_SIZE
+        || a.patch_h < PATCH_BLOCK_SIZE
+        || b.patch_w < PATCH_BLOCK_SIZE
+        || b.patch_h < PATCH_BLOCK_SIZE
+    {
+        return 0.0;
+    }
+
+    let delta_mean = (a.luma_128_mean - b.luma_128_mean) * 255.0;
+
+    if a.patch_w == b.patch_w && a.patch_h == b.patch_h {
+        return eval_luma_patch_mae_with_shift(
+            &a.luma_128,
+            &b.luma_128,
+            a.patch_w,
+            a.patch_h,
+            delta_mean,
+        );
+    }
+
+    // Symmetric box-averaged fallback onto the shared (min_w, min_h) grid (e.g. 64x128 at 0.65 boundary)
+    // so compare_signatures(a, b) == compare_signatures(b, a) with +-1px shift tolerance preserved.
+    let common_w = a.patch_w.min(b.patch_w);
+    let common_h = a.patch_h.min(b.patch_h);
+    let down_a = box_downsample_luma(&a.luma_128, a.patch_w, a.patch_h, common_w, common_h);
+    let down_b = box_downsample_luma(&b.luma_128, b.patch_w, b.patch_h, common_w, common_h);
+    eval_luma_patch_mae_with_shift(&down_a, &down_b, common_w, common_h, delta_mean)
 }
 
 pub fn compare_signatures(a: &ImageSignature, b: &ImageSignature) -> VisualSimilarity {
@@ -368,30 +531,33 @@ pub fn compare_signatures(a: &ImageSignature, b: &ImageSignature) -> VisualSimil
     let color_mae = ((color_abs_sum / denom) as f32).clamp(0.0, 1.0);
     let chroma_mae = ((chroma_abs_sum / denom) as f32).clamp(0.0, 1.0);
 
-    let expected_luma_len = PATCH_LUMA_SIZE * PATCH_LUMA_SIZE;
-    let mut max_patch_mae = 0.0f32;
-    if a.luma_128.len() == expected_luma_len && b.luma_128.len() == expected_luma_len {
-        let delta_mean = (a.luma_128_mean - b.luma_128_mean) * 255.0;
-        let block_denom = (PATCH_BLOCK_SIZE * PATCH_BLOCK_SIZE) as f32 * 255.0;
-        for py in 0..PATCH_GRID {
-            for px in 0..PATCH_GRID {
-                let mut sum_abs = 0.0f32;
-                for dy in 0..PATCH_BLOCK_SIZE {
-                    let row_offset =
-                        (py * PATCH_BLOCK_SIZE + dy) * PATCH_LUMA_SIZE + px * PATCH_BLOCK_SIZE;
-                    for dx in 0..PATCH_BLOCK_SIZE {
-                        let va = a.luma_128[row_offset + dx] as f32;
-                        let vb = b.luma_128[row_offset + dx] as f32;
-                        sum_abs += ((va - vb) - delta_mean).abs();
+    // Localized 4x4 chroma patch diff on existing 16x16 RGB (detects localized highlighter/badge color edits)
+    let mut max_patch_chroma_mae = 0.0f32;
+    if pixel_count == 16 * 16 {
+        let block_denom = (4 * 4 * 3) as f64;
+        for by in 0..4usize {
+            for bx in 0..4usize {
+                let mut block_sum = 0.0f64;
+                for dy in 0..4usize {
+                    for dx in 0..4usize {
+                        let idx = ((by * 4 + dy) * 16 + (bx * 4 + dx)) * 3;
+                        let (ra, ga, ba) = (a.rgb_raw[idx], a.rgb_raw[idx + 1], a.rgb_raw[idx + 2]);
+                        let (rb, gb, bb) = (b.rgb_raw[idx], b.rgb_raw[idx + 1], b.rgb_raw[idx + 2]);
+                        let rg_diff = ((ra - ga) - (rb - gb)).abs();
+                        let gb_diff = ((ga - ba) - (gb - bb)).abs();
+                        let br_diff = ((ba - ra) - (bb - rb)).abs();
+                        block_sum += (rg_diff + gb_diff + br_diff) as f64;
                     }
                 }
-                let mae = (sum_abs / block_denom).clamp(0.0, 1.0);
-                if mae > max_patch_mae {
-                    max_patch_mae = mae;
+                let patch_mae = ((block_sum / block_denom) as f32).clamp(0.0, 1.0);
+                if patch_mae > max_patch_chroma_mae {
+                    max_patch_chroma_mae = patch_mae;
                 }
             }
         }
     }
+
+    let max_patch_mae = compute_max_patch_mae(a, b);
 
     let max_ar = a.aspect_ratio.max(b.aspect_ratio).max(1e-9);
     let aspect_ratio_diff = ((a.aspect_ratio - b.aspect_ratio).abs() / max_ar).clamp(0.0, 1.0);
@@ -401,6 +567,7 @@ pub fn compare_signatures(a: &ImageSignature, b: &ImageSignature) -> VisualSimil
         rgb_correlation,
         color_mae,
         chroma_mae,
+        max_patch_chroma_mae,
         max_patch_mae,
         aspect_ratio_diff,
         low_variance_warning,
@@ -408,16 +575,20 @@ pub fn compare_signatures(a: &ImageSignature, b: &ImageSignature) -> VisualSimil
 }
 
 /// Shared visual safety verifier used by both trash reverse-audit and duplicate smart-merge (#3).
-/// Returns `Ok(sim)` only when two images pass every visual, aspect-ratio, chroma, and local-patch guard.
+/// Returns `Ok(sim)` only when two images pass every visual, aspect-ratio, chroma, and local-patch guard;
+/// returns `Err((sim, reason))` so callers can report metrics without recomputing `compare_signatures`.
 pub fn verify_visual_duplicate_pair(
     a: &ImageSignature,
     b: &ImageSignature,
-) -> std::result::Result<VisualSimilarity, String> {
+) -> std::result::Result<VisualSimilarity, (VisualSimilarity, String)> {
     let sim = compare_signatures(a, b);
     if sim.low_variance_warning {
-        return Err(format!(
-            "단색 또는 저대비 이미지 (dHash {}/64)",
-            sim.dhash_distance
+        return Err((
+            sim,
+            format!(
+                "단색 또는 저대비 이미지 (dHash {}/64)",
+                sim.dhash_distance
+            ),
         ));
     }
 
@@ -437,6 +608,12 @@ pub fn verify_visual_duplicate_pair(
     if sim.chroma_mae > SAFE_MAX_CHROMA_MAE {
         reasons.push(format!("색상·채도 차이 {:.2}", sim.chroma_mae));
     }
+    if sim.max_patch_chroma_mae > SAFE_MAX_PATCH_CHROMA_MAE {
+        reasons.push(format!(
+            "국소 색상·마킹 차이 {:.2}",
+            sim.max_patch_chroma_mae
+        ));
+    }
     if sim.max_patch_mae > SAFE_MAX_PATCH_MAE {
         reasons.push(format!(
             "국소 세부·텍스트 차이 {:.1}%",
@@ -447,7 +624,72 @@ pub fn verify_visual_duplicate_pair(
     if reasons.is_empty() {
         Ok(sim)
     } else {
-        Err(reasons.join(" · "))
+        Err((sim, reasons.join(" · ")))
+    }
+}
+
+/// Fail-closed verifier for video duplicate pairs: requires valid thumbnails, known matching duration,
+/// compatible aspect ratio, and visual similarity.
+pub fn verify_visual_duplicate_video_pair(
+    winner_sig: Option<&ImageSignature>,
+    loser_sig: Option<&ImageSignature>,
+    winner_duration_secs: Option<f64>,
+    loser_duration_secs: Option<f64>,
+) -> std::result::Result<VisualSimilarity, (Option<VisualSimilarity>, String)> {
+    let (Some(w_sig), Some(l_sig)) = (winner_sig, loser_sig) else {
+        return Err((
+            None,
+            "영상 썸네일 시각 검증 불가(Fail-Closed)로 자동 병합 보류".to_string(),
+        ));
+    };
+
+    let sim = compare_signatures(w_sig, l_sig);
+    let mut reasons: Vec<String> = Vec::new();
+
+    match (winner_duration_secs, loser_duration_secs) {
+        (Some(dw), Some(dl)) => {
+            let abs_diff = (dw - dl).abs();
+            let rel_diff = abs_diff / dw.max(dl).max(1e-6);
+            if abs_diff > VIDEO_MAX_DURATION_ABS_DIFF_SECS
+                && rel_diff > VIDEO_MAX_DURATION_REL_DIFF
+            {
+                reasons.push(format!("영상 재생시간 차이 ({:.1}초 ↔ {:.1}초)", dw, dl));
+            }
+        }
+        _ => {
+            reasons.push("영상 재생시간 정보 누락(Fail-Closed)으로 자동 병합 보류".to_string());
+        }
+    }
+
+    if sim.low_variance_warning {
+        reasons.push(format!(
+            "단색 또는 저대비 영상 프레임 (dHash {}/64)",
+            sim.dhash_distance
+        ));
+    }
+    if sim.aspect_ratio_diff > SAFE_MAX_ASPECT_RATIO_DIFF {
+        reasons.push(format!(
+            "영상 종횡비 차이 {:.1}%",
+            sim.aspect_ratio_diff * 100.0
+        ));
+    }
+    if sim.dhash_distance > VIDEO_SAFE_MAX_DHASH_DISTANCE {
+        reasons.push(format!("영상 dHash {}/64", sim.dhash_distance));
+    }
+    if !sim.low_variance_warning && sim.rgb_correlation < VIDEO_SAFE_MIN_RGB_CORRELATION {
+        reasons.push(format!(
+            "영상 프레임 유사도 {:.1}%",
+            sim.rgb_correlation.clamp(0.0, 1.0) * 100.0
+        ));
+    }
+    if sim.chroma_mae > VIDEO_SAFE_MAX_CHROMA_MAE {
+        reasons.push(format!("영상 색상 차이 {:.2}", sim.chroma_mae));
+    }
+
+    if reasons.is_empty() {
+        Ok(sim)
+    } else {
+        Err((Some(sim), reasons.join(" · ")))
     }
 }
 
@@ -512,6 +754,12 @@ pub fn classify_candidate_match(
         downgrade_reasons.push(format!(
             "색상·채도 차이({:.2})로 흑백 변환 또는 색보정본 의심",
             sim.chroma_mae
+        ));
+    }
+    if sim.max_patch_chroma_mae > SAFE_MAX_PATCH_CHROMA_MAE {
+        downgrade_reasons.push(format!(
+            "국소 영역 색상·마킹 차이({:.2}) 감지",
+            sim.max_patch_chroma_mae
         ));
     }
     if sim.max_patch_mae > SAFE_MAX_PATCH_MAE {
@@ -1823,6 +2071,7 @@ mod tests {
             rgb_correlation: 0.98,
             color_mae: 0.01,
             chroma_mae: 0.01,
+            max_patch_chroma_mae: 0.01,
             max_patch_mae: 0.01,
             aspect_ratio_diff: sim.aspect_ratio_diff,
             low_variance_warning: false,
@@ -1907,6 +2156,7 @@ mod tests {
             rgb_correlation: 0.995,
             color_mae: 0.005,
             chroma_mae: 0.005,
+            max_patch_chroma_mae: 0.005,
             max_patch_mae: 0.005,
             aspect_ratio_diff: 0.0,
             low_variance_warning: false,
@@ -1916,6 +2166,7 @@ mod tests {
             rgb_correlation: 0.990,
             color_mae: 0.008,
             chroma_mae: 0.008,
+            max_patch_chroma_mae: 0.008,
             max_patch_mae: 0.008,
             aspect_ratio_diff: 0.0,
             low_variance_warning: false,
@@ -1976,6 +2227,7 @@ mod tests {
             rgb_correlation: 0.50,
             color_mae: 0.25,
             chroma_mae: 0.20,
+            max_patch_chroma_mae: 0.25,
             max_patch_mae: 0.30,
             aspect_ratio_diff: 0.0,
             low_variance_warning: false,
@@ -1985,6 +2237,7 @@ mod tests {
             rgb_correlation: 0.55,
             color_mae: 0.22,
             chroma_mae: 0.18,
+            max_patch_chroma_mae: 0.22,
             max_patch_mae: 0.28,
             aspect_ratio_diff: 0.0,
             low_variance_warning: false,
@@ -2107,5 +2360,184 @@ mod tests {
         };
         let path = cfg.trash_audit_report_path();
         assert_eq!(path, std::path::PathBuf::from("./trash_audit_report.json"));
+    }
+
+    #[test]
+    fn test_tall_portrait_screenshot_uses_64x256_grid_and_catches_single_line_text_diff() {
+        // 9:20 phone screenshot aspect ratio (180x400 -> ar = 0.45 < 0.65 -> 64x256 patch grid)
+        let make_tall_shot = |changed_line: bool| -> RgbImage {
+            let (w, h) = (180u32, 400u32);
+            let mut img = RgbImage::from_pixel(w, h, Rgb([246, 247, 250]));
+            for y in 0..36 {
+                for x in 0..w {
+                    img.put_pixel(x, y, Rgb([30, 40, 65]));
+                }
+            }
+            for row in 0..12u32 {
+                let y0 = 52 + row * 28;
+                for y in y0..(y0 + 10) {
+                    for x in 14..(w - 14) {
+                        let ink = if row == 5 && changed_line {
+                            x > 95 && ((x / 3) % 2 == 0)
+                        } else if row == 5 {
+                            x < 85 && ((x / 3) % 2 == 0)
+                        } else {
+                            (x / 4) % 3 != 0
+                        };
+                        if ink {
+                            img.put_pixel(x, y, Rgb([20, 22, 26]));
+                        }
+                    }
+                }
+            }
+            img
+        };
+
+        let sig_a =
+            decode_image_signature(&encode_rgb(&make_tall_shot(false), ImageFormat::Png)).unwrap();
+        let sig_b =
+            decode_image_signature(&encode_rgb(&make_tall_shot(true), ImageFormat::Png)).unwrap();
+        assert_eq!((sig_a.patch_w, sig_a.patch_h), (64, 256));
+        assert!(verify_visual_duplicate_pair(&sig_a, &sig_b).is_err());
+    }
+
+    #[test]
+    fn test_one_pixel_shifted_high_frequency_photo_passes_with_shift_tolerance() {
+        // Realistic photo with fine local high-contrast edge detail shifted by 1px
+        let base = make_colorful_pattern(128, 128);
+        let mut img_a = base.clone();
+        // Add crisp vertical picket-fence detail in one local block (x in 64..96, y in 64..96)
+        for y in 64..96 {
+            for x in 64..96 {
+                let picket = if (x % 3) == 0 {
+                    Rgb([245, 245, 245])
+                } else {
+                    Rgb([20, 25, 30])
+                };
+                img_a.put_pixel(x, y, picket);
+            }
+        }
+        let mut img_b = RgbImage::new(128, 128);
+        for y in 0..128 {
+            for x in 0..128 {
+                img_b.put_pixel(x, y, *img_a.get_pixel((x + 1).min(127), y));
+            }
+        }
+
+        let sig_a = decode_image_signature(&encode_rgb(&img_a, ImageFormat::Png)).unwrap();
+        let sig_b = decode_image_signature(&encode_rgb(&img_b, ImageFormat::Png)).unwrap();
+        let zero_shift_mae = eval_luma_patch_mae_same_grid(
+            &sig_a.luma_128,
+            &sig_b.luma_128,
+            sig_a.patch_w,
+            sig_a.patch_h,
+            (sig_a.luma_128_mean - sig_b.luma_128_mean) * 255.0,
+            0,
+            0,
+        );
+        assert!(
+            zero_shift_mae > SAFE_MAX_PATCH_MAE,
+            "sanity check: 0-shift MAE ({}) should exceed threshold on crisp 1px-shifted detail",
+            zero_shift_mae
+        );
+        let sim = verify_visual_duplicate_pair(&sig_a, &sig_b)
+            .expect("1px resampling shift on identical high-frequency photo must pass");
+        assert!(sim.max_patch_mae <= SAFE_MAX_PATCH_MAE);
+    }
+
+    #[test]
+    fn test_near_solid_noisy_image_triggers_low_variance_warning() {
+        let mut near_solid = RgbImage::from_pixel(64, 64, Rgb([240, 240, 240]));
+        near_solid.put_pixel(10, 10, Rgb([242, 240, 240]));
+        near_solid.put_pixel(50, 50, Rgb([238, 240, 240]));
+
+        let sig = decode_image_signature(&encode_rgb(&near_solid, ImageFormat::Png)).unwrap();
+        assert!(
+            !sig.rgb_valid,
+            "near-solid low-contrast image must trigger low_variance_warning"
+        );
+        assert!(verify_visual_duplicate_pair(&sig, &sig).is_err());
+    }
+
+    #[test]
+    fn test_localized_color_highlight_caught_by_max_patch_chroma_mae() {
+        let base = make_colorful_pattern(160, 120);
+        let mut highlighted = base.clone();
+        // Repaint one quadrant block with same-ish luma but strong magenta/cyan chroma shift
+        for y in 0..30 {
+            for x in 0..40 {
+                highlighted.put_pixel(x, y, Rgb([250, 40, 220]));
+            }
+        }
+
+        let sig_a = decode_image_signature(&encode_rgb(&base, ImageFormat::Png)).unwrap();
+        let sig_b = decode_image_signature(&encode_rgb(&highlighted, ImageFormat::Png)).unwrap();
+        let sim = compare_signatures(&sig_a, &sig_b);
+        assert!(
+            sim.max_patch_chroma_mae > SAFE_MAX_PATCH_CHROMA_MAE,
+            "expected max_patch_chroma_mae > {}, got {}",
+            SAFE_MAX_PATCH_CHROMA_MAE,
+            sim.max_patch_chroma_mae
+        );
+        let (_, err) = verify_visual_duplicate_pair(&sig_a, &sig_b).unwrap_err();
+        assert!(err.contains("국소 색상·마킹 차이"));
+    }
+
+    #[test]
+    fn test_video_verification_fail_closed_and_duration_guard() {
+        let frame = make_colorful_pattern(160, 120);
+        let sig_a = decode_image_signature(&encode_rgb(&frame, ImageFormat::Png)).unwrap();
+        let sig_b = decode_image_signature(&encode_rgb(&frame, ImageFormat::Jpeg)).unwrap();
+
+        // 1. Missing thumbnail -> Fail-Closed
+        let err_missing =
+            verify_visual_duplicate_video_pair(Some(&sig_a), None, Some(15.0), Some(15.0))
+                .unwrap_err();
+        assert!(err_missing.1.contains("Fail-Closed"));
+
+        // 2. Duration mismatch (10s vs 120s) -> Held back
+        let err_dur =
+            verify_visual_duplicate_video_pair(Some(&sig_a), Some(&sig_b), Some(120.0), Some(10.0))
+                .unwrap_err();
+        assert!(err_dur.1.contains("재생시간 차이"));
+
+        // 3. Missing duration on either side -> Fail-Closed
+        let err_no_dur =
+            verify_visual_duplicate_video_pair(Some(&sig_a), Some(&sig_b), None, Some(60.0))
+                .unwrap_err();
+        assert!(err_no_dur.1.contains("재생시간 정보 누락"));
+
+        // 4. Matching thumbnail + duration within tolerance -> Pass
+        let ok = verify_visual_duplicate_video_pair(
+            Some(&sig_a),
+            Some(&sig_b),
+            Some(60.0),
+            Some(59.5),
+        );
+        assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn test_boundary_aspect_ratio_patch_mae_is_symmetric() {
+        // Same image at 130x201 (ar = 0.6467 < 0.65 -> 64x256) vs resized 131x200 (ar = 0.655 >= 0.65 -> 128x128)
+        let img_a = make_colorful_pattern(130, 201);
+        let img_b = image::imageops::resize(&img_a, 131, 200, FilterType::Triangle);
+        let sig_a = decode_image_signature(&encode_rgb(&img_a, ImageFormat::Png)).unwrap();
+        let sig_b = decode_image_signature(&encode_rgb(&img_b, ImageFormat::Png)).unwrap();
+        assert_eq!((sig_a.patch_w, sig_a.patch_h), (64, 256));
+        assert_eq!((sig_b.patch_w, sig_b.patch_h), (128, 128));
+
+        let sim_ab = compare_signatures(&sig_a, &sig_b);
+        let sim_ba = compare_signatures(&sig_b, &sig_a);
+        assert!(
+            (sim_ab.max_patch_mae - sim_ba.max_patch_mae).abs() < 1e-5,
+            "boundary fallback max_patch_mae must be symmetric: {} vs {}",
+            sim_ab.max_patch_mae,
+            sim_ba.max_patch_mae
+        );
+        verify_visual_duplicate_pair(&sig_a, &sig_b)
+            .expect("boundary aspect ratio identical photo must pass (a -> b)");
+        verify_visual_duplicate_pair(&sig_b, &sig_a)
+            .expect("boundary aspect ratio identical photo must pass (b -> a)");
     }
 }

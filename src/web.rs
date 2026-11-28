@@ -1,4 +1,7 @@
 use crate::config::SettingsUpdateRequest;
+use crate::duplicate_merge::{
+    execute_single_duplicate_merge_action, DuplicateMergeSingleAction,
+};
 use crate::limiter::{format_error_chain, RateLimiter};
 use crate::pipeline::{
     build_source_provider, build_target_providers, run_merge_immich_duplicates_with_limit,
@@ -66,6 +69,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/jobs/repair", post(start_repair_job))
         .route("/api/trash-audit/report", get(get_trash_audit_report))
         .route("/api/trash-audit/action", post(handle_trash_audit_action))
+        .route(
+            "/api/duplicate-merge/report",
+            get(get_duplicate_merge_report),
+        )
+        .route(
+            "/api/duplicate-merge/action",
+            post(handle_duplicate_merge_action),
+        )
         .route(
             "/api/immich/thumbnail/:asset_id",
             get(proxy_immich_thumbnail),
@@ -342,6 +353,13 @@ async fn get_status(
             None => (None, None),
         }
     };
+    let (duplicate_merge_summary, duplicate_merge_generated_at) = {
+        let guard = state.duplicate_merge_report.read().await;
+        match guard.as_ref() {
+            Some(rep) => (Some(rep.summary.clone()), Some(rep.generated_at.clone())),
+            None => (None, None),
+        }
+    };
 
     (
         StatusCode::OK,
@@ -366,7 +384,9 @@ async fn get_status(
                 "gdrive_immich_count": gdrive_immich_count,
                 "default_album_name": "to-nextcloud",
                 "trash_audit_summary": trash_audit_summary,
-                "trash_audit_generated_at": trash_audit_generated_at
+                "trash_audit_generated_at": trash_audit_generated_at,
+                "duplicate_merge_summary": duplicate_merge_summary,
+                "duplicate_merge_generated_at": duplicate_merge_generated_at
             },
             "stats": stats,
             "all_stats": {
@@ -1353,6 +1373,66 @@ async fn handle_trash_audit_action(
     };
 
     match execute_single_trash_action(&state, asset_id, req.action).await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => error_response(StatusCode::BAD_GATEWAY, err),
+    }
+}
+
+async fn get_duplicate_merge_report(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let guard = state.duplicate_merge_report.read().await;
+    match guard.as_ref() {
+        Some(report) => (StatusCode::OK, Json(json!({ "report": report }))).into_response(),
+        None => (StatusCode::OK, Json(json!({ "report": serde_json::Value::Null }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DuplicateMergeActionRequest {
+    duplicate_id: String,
+    action: DuplicateMergeSingleAction,
+    #[serde(default)]
+    expected_winner_id: Option<String>,
+    #[serde(default)]
+    expected_loser_ids: Option<Vec<String>>,
+}
+
+async fn handle_duplicate_merge_action(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DuplicateMergeActionRequest>,
+) -> impl IntoResponse {
+    let duplicate_id = req.duplicate_id.trim();
+    if !is_valid_asset_id_param(duplicate_id) {
+        return error_response(StatusCode::BAD_REQUEST, "유효하지 않은 중복 그룹 ID 형식입니다.");
+    }
+
+    let _action_lock = state.trash_action_lock.lock().await;
+    let _active_guard = {
+        let js = state.job_state.write().await;
+        if *js != JobState::Idle {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "다른 작업이 실행 중입니다. 작업이 끝난 뒤 단건 처리를 실행해 주세요.",
+                    "state": *js
+                })),
+            )
+                .into_response();
+        }
+        state.trash_action_active.store(true, Ordering::SeqCst);
+        TrashActionActiveGuard {
+            state: Arc::clone(&state),
+        }
+    };
+
+    match execute_single_duplicate_merge_action(
+        &state,
+        duplicate_id,
+        req.action,
+        req.expected_winner_id.as_deref(),
+        req.expected_loser_ids.as_deref(),
+    )
+    .await
+    {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
         Err(err) => error_response(StatusCode::BAD_GATEWAY, err),
     }

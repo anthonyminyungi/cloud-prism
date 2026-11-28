@@ -295,6 +295,10 @@ pub fn replace_or_append_extension(filename: &str, new_ext: &str) -> String {
 }
 
 pub fn extract_timestamp_from_filename(filename: &str) -> Option<String> {
+    extract_timestamp_from_filename_detailed(filename).map(|(iso, _)| iso)
+}
+
+pub fn extract_timestamp_from_filename_detailed(filename: &str) -> Option<(String, bool)> {
     let bytes = filename.as_bytes();
     if bytes.len() < 8 {
         return None;
@@ -324,6 +328,7 @@ pub fn extract_timestamp_from_filename(filename: &str) -> Option<String> {
             };
 
             let (mut hour, mut min, mut sec) = (12u32, 0u32, 0u32);
+            let mut has_time = false;
             if i + 15 <= bytes.len()
                 && matches!(bytes[i + 8], b'_' | b'-' | b' ')
                 && bytes[i + 9..i + 15].iter().all(|b| b.is_ascii_digit())
@@ -343,12 +348,13 @@ pub fn extract_timestamp_from_filename(filename: &str) -> Option<String> {
                         hour = h;
                         min = m;
                         sec = s;
+                        has_time = true;
                     }
                 }
             }
 
             if let Some(naive) = date.and_hms_opt(hour, min, sec) {
-                return Some(Utc.from_utc_datetime(&naive).to_rfc3339());
+                return Some((Utc.from_utc_datetime(&naive).to_rfc3339(), has_time));
             }
         }
     }

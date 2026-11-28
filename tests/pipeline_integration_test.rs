@@ -520,7 +520,7 @@ async fn test_takeout_sync_preserves_zip_on_sample_limit_and_auto_deletes_after_
         "Sync before full archive scan completes must NOT delete local Takeout ZIP"
     );
 
-    // 3. Full auto run (limit = None): scans remaining b.jpg, uploads it, verifies BOTH on Immich, and deletes ZIP
+    // 3. Full auto run (no limit) verifies BOTH on Immich and deletes takeout-2026-001.zip
     let stats_full = full_pipeline.run_auto().await.unwrap();
     assert_eq!(stats_full.uploaded_immich_created, 2);
     assert_eq!(stats_full.pending_files, 0);
@@ -528,7 +528,7 @@ async fn test_takeout_sync_preserves_zip_on_sample_limit_and_auto_deletes_after_
     assert_eq!(stats_full.deleted_files, 2);
     assert!(
         !zip_path.exists(),
-        "Local Takeout ZIP must be automatically deleted after full sync and Immich verification"
+        "Local Takeout ZIP must be automatically deleted after full verified sync"
     );
     assert!(!state.readiness_summary().await.sync_tab_enabled);
 }
@@ -3501,4 +3501,514 @@ async fn test_merge_immich_duplicates_visual_guard_blocks_text_and_aspect_ratio_
         merged, 1,
         "only the true duplicate group should be merged; text-diff and aspect-ratio-diff must be held back"
     );
+}
+
+#[tokio::test]
+async fn test_merge_immich_duplicates_video_guards_stack_guard_and_report_api_actions() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use image::{ImageFormat, Rgb, RgbImage};
+    use mybox_immich_sync::pipeline::run_merge_immich_duplicates;
+    use mybox_immich_sync::web::build_router;
+    use std::io::Cursor;
+    use tower::ServiceExt;
+    use wiremock::matchers::body_json;
+
+    fn encode(img: &RgbImage, fmt: ImageFormat) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, fmt).unwrap();
+        buf.into_inner()
+    }
+
+    fn make_scene(w: u32, h: u32) -> RgbImage {
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w.max(1) as f32;
+                let fy = y as f32 / h.max(1) as f32;
+                let (r, g, b) = if fy < 0.4 {
+                    (40, (110.0 + fy * 140.0) as u8, 220)
+                } else if fx < 0.5 {
+                    (205, 65, 50)
+                } else {
+                    (45, 170, 75)
+                };
+                img.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        img
+    }
+
+    let scene = make_scene(160, 120);
+    let scene_png = encode(&scene, ImageFormat::Png);
+    let scene_jpg = encode(&scene, ImageFormat::Jpeg);
+
+    let mock_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/duplicates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "duplicateId": "dup-vid-ok",
+                "assets": [
+                    {
+                        "id": "vid-win-ok",
+                        "originalFileName": "CLIP_100.mp4",
+                        "type": "VIDEO",
+                        "duration": "0:01:00.000000",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 20000000 }
+                    },
+                    {
+                        "id": "vid-lose-ok",
+                        "originalFileName": "CLIP_100_copy.mp4",
+                        "type": "VIDEO",
+                        "duration": "0:00:59.500000",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 15000000 }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-vid-dur-mismatch",
+                "assets": [
+                    {
+                        "id": "vid-win-long",
+                        "originalFileName": "TRIP_FULL.mp4",
+                        "type": "VIDEO",
+                        "duration": "0:03:00.000000",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 50000000 }
+                    },
+                    {
+                        "id": "vid-lose-short",
+                        "originalFileName": "TRIP_CLIP.mp4",
+                        "type": "VIDEO",
+                        "duration": "0:00:10.000000",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 5000000 }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-vid-missing-thumb",
+                "assets": [
+                    {
+                        "id": "vid-win-nothumb",
+                        "originalFileName": "NO_THUMB_A.mp4",
+                        "type": "VIDEO",
+                        "duration": "0:00:30.000000",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 10000000 }
+                    },
+                    {
+                        "id": "vid-lose-nothumb",
+                        "originalFileName": "NO_THUMB_B.mp4",
+                        "type": "VIDEO",
+                        "duration": "0:00:30.000000",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 8000000 }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-stack-protected",
+                "assets": [
+                    {
+                        "id": "img-win-free",
+                        "originalFileName": "IMG_700.heic",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2000000 }
+                    },
+                    {
+                        "id": "img-lose-stacked",
+                        "originalFileName": "IMG_700.jpg",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "stack": { "id": "stack-99", "assetCount": 2 },
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1500000 }
+                    }
+                ]
+            }
+        ])))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/albums"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&mock_server)
+        .await;
+
+    for (aid, ct, bytes) in [
+        ("vid-win-ok", "image/png", scene_png.clone()),
+        ("vid-lose-ok", "image/jpeg", scene_jpg.clone()),
+        ("vid-win-long", "image/png", scene_png.clone()),
+        ("vid-lose-short", "image/jpeg", scene_jpg.clone()),
+        ("img-win-free", "image/png", scene_png.clone()),
+        ("img-lose-stacked", "image/jpeg", scene_jpg.clone()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(bytes, ct))
+            .mount(&mock_server)
+            .await;
+    }
+
+    // Missing thumbnail -> 404 (must Fail-Closed for video!)
+    for aid in ["vid-win-nothumb", "vid-lose-nothumb"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&mock_server)
+            .await;
+    }
+
+    // Only `vid-lose-ok` should be trashed automatically
+    Mock::given(method("DELETE"))
+        .and(path("/api/assets"))
+        .and(body_json(json!({ "ids": ["vid-lose-ok"], "force": false })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    // Dismissing held-back group via API must call DELETE /api/duplicates/{id}
+    Mock::given(method("DELETE"))
+        .and(path("/api/duplicates/dup-vid-dur-mismatch"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let db = CheckpointDB::connect(":memory:").await.unwrap();
+    let cfg = AppConfig {
+        db_path: tmp.path().join("dup_v2.db").to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "secret-key".to_string(),
+        rate_limit_rps: 200.0,
+        max_retries: 1,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    let merged = run_merge_immich_duplicates(state.clone(), cfg, false)
+        .await
+        .unwrap();
+    assert_eq!(merged, 1, "only matching video should be auto-merged");
+
+    let app = build_router(state);
+
+    // 1. Report endpoint returns all 4 groups (1 merged, 3 held back)
+    let rep_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/duplicate-merge/report")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep_resp.status(), StatusCode::OK);
+    let rep_bytes = axum::body::to_bytes(rep_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let rep_json: serde_json::Value = serde_json::from_slice(&rep_bytes).unwrap();
+    assert_eq!(rep_json["report"]["summary"]["total_groups"], 4);
+    assert_eq!(rep_json["report"]["summary"]["merged_groups"], 1);
+    assert_eq!(rep_json["report"]["summary"]["held_back_groups"], 3);
+
+    // 2. Dismiss action removes false-positive group in Immich & updates report summary
+    let dismiss_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/duplicate-merge/action")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "duplicate_id": "dup-vid-dur-mismatch",
+                        "action": "dismiss"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dismiss_resp.status(), StatusCode::OK);
+    let dismiss_bytes = axum::body::to_bytes(dismiss_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let dismiss_json: serde_json::Value = serde_json::from_slice(&dismiss_bytes).unwrap();
+    assert_eq!(dismiss_json["resolution"], "dismissed");
+    assert_eq!(dismiss_json["summary"]["dismissed_groups"], 1);
+}
+
+#[tokio::test]
+async fn test_merge_immich_duplicates_partial_hold_manual_merge_toctou_and_device_id_remap() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use image::{ImageFormat, Rgb, RgbImage};
+    use mybox_immich_sync::db::FileUpsert;
+    use mybox_immich_sync::pipeline::run_merge_immich_duplicates;
+    use mybox_immich_sync::web::build_router;
+    use std::io::Cursor;
+    use tower::ServiceExt;
+    use wiremock::matchers::body_json;
+
+    fn encode(img: &RgbImage, fmt: ImageFormat) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, fmt).unwrap();
+        buf.into_inner()
+    }
+
+    fn make_scene(w: u32, h: u32, flip_colors: bool) -> RgbImage {
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w.max(1) as f32;
+                let fy = y as f32 / h.max(1) as f32;
+                let (r, g, b) = if flip_colors {
+                    if fx < 0.5 {
+                        (20, 210, 180)
+                    } else {
+                        (230, 180, 30)
+                    }
+                } else if fy < 0.4 {
+                    (40, (110.0 + fy * 140.0) as u8, 220)
+                } else if fx < 0.5 {
+                    (205, 65, 50)
+                } else {
+                    (45, 170, 75)
+                };
+                img.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        img
+    }
+
+    let scene_a = make_scene(160, 120, false);
+    let scene_b = make_scene(160, 120, true);
+    let scene_a_png = encode(&scene_a, ImageFormat::Png);
+    let scene_a_jpg = encode(&scene_a, ImageFormat::Jpeg);
+    let scene_b_png = encode(&scene_b, ImageFormat::Png);
+
+    let mock_server = MockServer::start().await;
+
+    // 3-asset group:
+    // - `win-10mp-jpg` (10.0MP JPG, winner because `held-12mp` is video/different visual? Actually use 12MP held-back image!)
+    // Wait: if `held-12mp` is 12MP offline=false it would be winner; make `win-main` 12MP JPG, `lose-ok` 11.8MP HEIC (verified, external device_id),
+    // and `lose-held` 10MP different photo (held back!).
+    Mock::given(method("GET"))
+        .and(path("/api/duplicates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "duplicateId": "dup-partial-3",
+                "assets": [
+                    {
+                        "id": "win-main",
+                        "originalFileName": "IMG_800.heic",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 3000000 }
+                    },
+                    {
+                        "id": "lose-ok",
+                        "deviceId": "ios-mobile-app",
+                        "deviceAssetId": "mybox_unrelated_res",
+                        "originalFileName": "IMG_800.jpg",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2000000 }
+                    },
+                    {
+                        "id": "lose-held",
+                        "originalFileName": "IMG_800_other.jpg",
+                        "type": "IMAGE",
+                        "isTrashed": false,
+                        "exifInfo": { "exifImageWidth": 3000, "exifImageHeight": 2250, "fileSizeInByte": 1500000 }
+                    }
+                ]
+            }
+        ])))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/albums"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&mock_server)
+        .await;
+
+    for (aid, ct, bytes) in [
+        ("win-main", "image/png", scene_a_png),
+        ("lose-ok", "image/jpeg", scene_a_jpg),
+        ("lose-held", "image/png", scene_b_png),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(bytes, ct))
+            .mount(&mock_server)
+            .await;
+    }
+
+    // Auto-merge must ONLY trash `lose-ok` (holding `lose-held` back!)
+    Mock::given(method("DELETE"))
+        .and(path("/api/assets"))
+        .and(body_json(json!({ "ids": ["lose-ok"], "force": false })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let db = CheckpointDB::connect(":memory:").await.unwrap();
+    // Seed an unrelated local DB record whose resource_id happens to match mobile-app's deviceAssetId
+    db.upsert_files(&[FileUpsert {
+        source_type: "mybox".to_string(),
+        resource_id: "mybox_unrelated_res".to_string(),
+        name: "OTHER.jpg".to_string(),
+        parent_path: "/".to_string(),
+        size: 1000,
+        created_time: "2024-01-01T00:00:00Z".to_string(),
+        modified_time: "2024-01-01T00:00:00Z".to_string(),
+        target_type: "immich".to_string(),
+        sha1_hash: Some("unrelated_sha1".to_string()),
+    }])
+    .await
+    .unwrap();
+    db.mark_file_uploaded(
+        "mybox",
+        "mybox_unrelated_res",
+        "unrelated_sha1",
+        "asset-unrelated-999",
+        "created",
+    )
+    .await
+    .unwrap();
+
+    let cfg = AppConfig {
+        db_path: tmp.path().join("dup_partial.db").to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "secret-key".to_string(),
+        rate_limit_rps: 200.0,
+        max_retries: 1,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db.clone(), cfg.clone());
+
+    let merged = run_merge_immich_duplicates(state.clone(), cfg, false)
+        .await
+        .unwrap();
+    assert_eq!(merged, 1);
+
+    // 1. Verify external device_id (`ios-mobile-app`) did NOT clobber unrelated local DB record
+    let unrelated = db
+        .get_uploaded_files_for_delete("mybox", 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|f| f.resource_id == "mybox_unrelated_res")
+        .unwrap();
+    assert_eq!(
+        unrelated.remote_target_id.as_deref(),
+        Some("asset-unrelated-999"),
+        "external mobile deviceAssetId must not remap unrelated local DB rows"
+    );
+
+    // 2. Report marks partial hold as `partially_merged` (still actionable!) with per-loser `trashed` flags
+    let app = build_router(state.clone());
+    let rep_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/duplicate-merge/report")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let rep_json: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(rep_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let entry = &rep_json["report"]["entries"][0];
+    assert_eq!(entry["verdict"], "partial_hold");
+    assert_eq!(entry["resolution"], "partially_merged");
+    assert_eq!(entry["losers"].as_array().unwrap().len(), 2);
+
+    // 3. Manual merge TOCTOU check rejects when expected_loser_ids does not match current Immich state
+    // (mock_server still returns both lose-ok + lose-held, whereas client passes only ["lose-held"])
+    let toctou_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/duplicate-merge/action")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "duplicate_id": "dup-partial-3",
+                        "action": "merge",
+                        "expected_winner_id": "win-main",
+                        "expected_loser_ids": ["lose-held"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(toctou_resp.status(), StatusCode::BAD_GATEWAY);
+    let toctou_body =
+        String::from_utf8(axum::body::to_bytes(toctou_resp.into_body(), usize::MAX).await.unwrap().to_vec())
+            .unwrap();
+    assert!(
+        toctou_body.contains("구성 자산이 변경되어"),
+        "expected TOCTOU mismatch rejection, got: {}",
+        toctou_body
+    );
+
+    // 4. Manual merge succeeds when expected_winner_id + expected_loser_ids match live Immich group
+    Mock::given(method("DELETE"))
+        .and(path("/api/assets"))
+        .and(body_json(json!({ "ids": ["lose-ok", "lose-held"], "force": false })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let ok_merge_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/duplicate-merge/action")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "duplicate_id": "dup-partial-3",
+                        "action": "merge",
+                        "expected_winner_id": "win-main",
+                        "expected_loser_ids": ["lose-ok", "lose-held"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_merge_resp.status(), StatusCode::OK);
+    let ok_merge_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(ok_merge_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ok_merge_json["resolution"], "merged");
+    assert_eq!(ok_merge_json["summary"]["merged_groups"], 1);
 }

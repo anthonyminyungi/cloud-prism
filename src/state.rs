@@ -1,5 +1,6 @@
 use crate::config::{AppConfig, SettingsUpdateRequest};
 use crate::db::CheckpointDB;
+use crate::duplicate_merge::{load_duplicate_merge_report, DuplicateMergeReport};
 use crate::sources::takeout::list_takeout_archives;
 use crate::trash_audit::{load_report, TrashAuditReport};
 use anyhow::Result;
@@ -87,6 +88,7 @@ pub struct AppState {
     pub boot_instant: Instant,
     pub last_progress_emit_ms: AtomicU64,
     pub trash_audit_report: RwLock<Option<TrashAuditReport>>,
+    pub duplicate_merge_report: RwLock<Option<DuplicateMergeReport>>,
     pub trash_action_active: AtomicBool,
     pub trash_action_lock: Mutex<()>,
     pub http_client: reqwest::Client,
@@ -97,6 +99,8 @@ impl AppState {
         let mut initial_runtime = config.clone();
         initial_runtime.load_persisted_if_exists();
         let initial_trash_report = load_report(&initial_runtime.trash_audit_report_path());
+        let initial_dup_report =
+            load_duplicate_merge_report(&initial_runtime.duplicate_merge_report_path());
         crate::sources::cleanup_temp_dir(std::path::Path::new(&initial_runtime.tmp_dir));
         crate::sources::cleanup_temp_dir(&initial_runtime.disk_fallback_tmp_dir());
         let (event_tx, _) = broadcast::channel(256);
@@ -121,6 +125,7 @@ impl AppState {
             boot_instant: Instant::now(),
             last_progress_emit_ms: AtomicU64::new(0),
             trash_audit_report: RwLock::new(initial_trash_report),
+            duplicate_merge_report: RwLock::new(initial_dup_report),
             trash_action_active: AtomicBool::new(false),
             trash_action_lock: Mutex::new(()),
             http_client,

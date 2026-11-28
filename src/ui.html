@@ -1213,15 +1213,17 @@
                 <span>1단계로 Google Drive 폴더 출신 이미지를 앨범(기본 <span class="mono">to-nextcloud</span>)에 모은 뒤, Immich에서 남길 사진은 빼고 2단계를 실행하세요.</span>
               </div>
             </div>
-            <div class="s-metric" style="border: 1px solid var(--border); border-radius: 6px; grid-column: 1 / -1;">
-              <div class="s-metric-label">3. Immich 중복 사진 스마트 병합 (원본 화질 유지 + 촬영일·앨범·GPS·태그·라이브포토 통합)</div>
+            <div class="s-metric" style="border: 1px solid var(--border); border-radius: 6px; grid-column: 1 / -1;" id="duplicateMergeCard">
+              <div class="s-metric-label">3. Immich 중복 사진 스마트 병합 (원본 화질 유지 + 촬영일·앨범·GPS·태그·설명·라이브포토 통합)</div>
               <div style="display:flex; gap:8px; align-items:center; margin-top:6px; flex-wrap: wrap;">
                 <button id="btnMergeDupDryRun" class="btn" onclick="startRepairJob('immich_duplicates', true)">1단계: 병합 Dry-run (미리보기)</button>
                 <button id="btnMergeDupExecute" class="btn btn-primary" onclick="startRepairJob('immich_duplicates', false)">2단계: 메타데이터 병합 후 중복 휴지통 이동</button>
+                <button id="btnOpenDupMergeModal" class="btn" onclick="openDupMergeModal()" disabled>비교 리포트 열기</button>
               </div>
               <div class="s-metric-sub" style="margin-top: 6px;">
-                <span>Immich가 분류한 중복 그룹에서 해상도·포맷 등급(<span class="mono">RAW &gt; HEIC &gt; PNG &gt; JPG</span>)·용량 기준 최적 원본(Winner)을 남기고 가장 오래된 촬영일·앨범·GPS·태그를 흡수한 뒤 중복본만 Immich 휴지통으로 이동합니다. <strong>비율·색감·국소 텍스트(128×128) 시각 검증 가드</strong>를 통과한 중복본만 자동 병합하며, 텍스트나 비율이 다른 오분류 항목은 휴지통으로 보내지 않고 보류합니다.</span>
+                <span>Immich 중복 그룹에서 <strong>RAW 최우선 보호</strong> · 포맷 등급(<span class="mono">RAW &gt; HEIC &gt; PNG &gt; JPG</span>) · 해상도(5% 이내 동등) 기준으로 최적 원본(Winner)을 남기고, 타임라인 우선 정책으로 촬영일·앨범·GPS·태그·설명·라이브포토를 통합합니다. <strong>비율·색감·국소 색상·종횡비 적응형 텍스트 패치·동영상 재생시간/썸네일 Fail-Closed·스택 보호 가드</strong>를 통과한 항목만 자동 병합하며, 보류된 그룹은 <strong>[비교 리포트 열기]</strong>에서 좌우 비교 후 수동 병합하거나 Immich 중복 해제할 수 있습니다.</span>
               </div>
+              <div id="dupMergeSummaryBar" class="audit-summary-bar" style="display:none;"></div>
             </div>
             <div class="s-metric" style="border: 1px solid var(--border); border-radius: 6px; grid-column: 1 / -1;">
               <div class="s-metric-label">4. Immich 로딩 오류(ZIP 위장 라이브포토 · 깨진 파일) 자동 진단 및 복구</div>
@@ -1525,6 +1527,33 @@
       <div class="modal-actions">
         <button class="btn" onclick="closeDeleteModal()">취소</button>
         <button class="btn btn-danger" onclick="confirmDelete()">재검증 후 휴지통 이동 실행</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3단계 중복 병합 비교 리포트 모달 -->
+  <div class="modal-backdrop" id="dupMergeModal" role="dialog" aria-modal="true" aria-labelledby="dupMergeModalTitle" onmousedown="handleDupMergeBackdropMouseDown(event)" onclick="handleDupMergeBackdropClick(event)">
+    <div class="audit-modal" id="dupMergePanel">
+      <div class="audit-modal-header">
+        <div class="audit-modal-title-wrap">
+          <span id="dupMergeModalTitle" class="audit-modal-title">Immich 중복 병합 비교 리포트</span>
+          <span id="dupMergeModalTimestamp" class="audit-modal-timestamp num"></span>
+        </div>
+        <div class="action-toolbar">
+          <button id="btnReloadDupMergeReport" class="btn" onclick="reloadDupMergeReport()">새로고침</button>
+          <button id="btnCloseDupMergeModal" class="btn btn-ghost" onclick="closeDupMergeModal()" aria-label="중복 리포트 닫기">닫기 (Esc)</button>
+        </div>
+      </div>
+      <div class="audit-modal-subheader">
+        <div id="dupMergeModalSummaryBar" class="audit-summary-bar" style="display:none;"></div>
+        <div id="dupMergeModalErrorBanner" class="audit-modal-banner is-error"></div>
+        <div id="dupMergeFilterTabs" class="audit-filter-tabs"></div>
+      </div>
+      <div id="dupMergeModalBody" class="audit-modal-body">
+        <div id="dupMergeList" class="audit-list"></div>
+        <div id="dupMergePager" style="display:none; margin-top:12px; text-align:center;">
+          <button id="btnDupMergeMore" class="btn" onclick="loadMoreDupMergeEntries()">더 보기</button>
+        </div>
       </div>
     </div>
   </div>
@@ -2009,6 +2038,7 @@
       if (btnAuditTrashExecute) btnAuditTrashExecute.disabled = !isIdle;
 
       syncTrashAuditFromStatus(d.repair_info || {}, isIdle);
+      syncDupMergeFromStatus(d.repair_info || {}, isIdle);
 
       const globalBtn = document.getElementById('globalSyncBtn');
       if (!isIdle) {
@@ -2915,11 +2945,523 @@
       }
     }
 
+    const DUP_MERGE_PAGE_SIZE = 30;
+    let dupMergeReport = null;
+    let latestDupMergeSummary = null;
+    let latestDupMergeGeneratedAt = '';
+    let lastLoadedDupMergeGeneratedAt = '';
+    let dupMergeSummaryKey = '';
+    let dupMergeLoadedSummaryKey = '';
+    let dupMergeFailedSummaryKey = '';
+    let lastDupMergeCardSummaryHtml = '';
+    let dupMergeFilter = 'held_back';
+    let dupMergeFilterInitialized = false;
+    let dupMergeVisibleLimit = DUP_MERGE_PAGE_SIZE;
+    let dupMergeLoading = false;
+    let dupMergeLoadError = '';
+    let dupMergeActionError = '';
+    let dupMergeModalOpen = false;
+    let dupMergeModalPrevFocus = null;
+    let dupMergeBackdropMouseDown = false;
+
+    function buildDupMergeSummaryKey(genAt, s) {
+      if (!s) return '';
+      return `${genAt || ''}|${s.total_groups}|${s.ready_groups}|${s.partial_hold_groups}|${s.held_back_groups}|${s.merged_groups}|${s.dismissed_groups}`;
+    }
+
+    function renderDupMergeSummaryPills(s, clickable) {
+      if (!s) return '';
+      const total = Number(s.total_groups || 0).toLocaleString();
+      const held = Number((s.held_back_groups || 0) + (s.partial_hold_groups || 0)).toLocaleString();
+      const ready = Number(s.ready_groups || 0).toLocaleString();
+      const merged = Number(s.merged_groups || 0).toLocaleString();
+      const dismissed = Number(s.dismissed_groups || 0).toLocaleString();
+      const pill = (filterKey, cls, label, title) => clickable
+        ? `<button type="button" class="audit-pill audit-pill-btn ${cls}" onclick="openDupMergeModal('${filterKey}')" title="${escapeHtml(title)}">${escapeHtml(label)}</button>`
+        : `<span class="audit-pill ${cls}">${escapeHtml(label)}</span>`;
+      return `
+        ${pill('all', 'num', `분석 그룹 ${total}건`, '전체 중복 병합 리포트 열기')}
+        ${pill('held_back', 'warn num', `보류/부분보류 ${held}건`, '보류된 그룹 목록 열기')}
+        ${pill('ready_to_merge', 'ok num', `통과 ${ready}건`, '검증 통과 그룹 목록 열기')}
+        ${(s.merged_groups || 0) > 0 ? `<span class="audit-pill ok num">병합됨 ${merged}건</span>` : ''}
+        ${(s.dismissed_groups || 0) > 0 ? `<span class="audit-pill muted num">중복 해제 ${dismissed}건</span>` : ''}
+      `;
+    }
+
+    function renderDupMergeCardSummary() {
+      const s = latestDupMergeSummary;
+      const btnOpen = document.getElementById('btnOpenDupMergeModal');
+      if (btnOpen) {
+        if (s) {
+          btnOpen.disabled = false;
+          btnOpen.textContent = `비교 리포트 열기 (${Number(s.total_groups || 0).toLocaleString()}건)`;
+        } else {
+          btnOpen.disabled = true;
+          btnOpen.textContent = '비교 리포트 열기';
+        }
+      }
+      const bar = document.getElementById('dupMergeSummaryBar');
+      if (bar) {
+        if (s) {
+          bar.style.display = 'flex';
+          const nextHtml = renderDupMergeSummaryPills(s, true);
+          if (nextHtml !== lastDupMergeCardSummaryHtml) {
+            bar.innerHTML = nextHtml;
+            lastDupMergeCardSummaryHtml = nextHtml;
+          }
+        } else {
+          bar.style.display = 'none';
+          if (lastDupMergeCardSummaryHtml !== '') {
+            bar.innerHTML = '';
+            lastDupMergeCardSummaryHtml = '';
+          }
+        }
+      }
+    }
+
+    function syncDupMergeFromStatus(repairInfo, isIdle) {
+      const s = repairInfo.duplicate_merge_summary || null;
+      const genAt = repairInfo.duplicate_merge_generated_at || '';
+      latestDupMergeSummary = s;
+      latestDupMergeGeneratedAt = genAt;
+      renderDupMergeCardSummary();
+
+      if (!s) {
+        dupMergeReport = null;
+        dupMergeSummaryKey = '';
+        dupMergeLoadedSummaryKey = '';
+        dupMergeFailedSummaryKey = '';
+        dupMergeLoadError = '';
+        if (dupMergeModalOpen) renderDupMergeModal();
+        return;
+      }
+
+      const nextKey = buildDupMergeSummaryKey(genAt, s);
+      dupMergeSummaryKey = nextKey;
+
+      if (!dupMergeModalOpen) {
+        if (dupMergeReport && nextKey !== dupMergeLoadedSummaryKey) {
+          dupMergeReport = null;
+          dupMergeLoadedSummaryKey = '';
+          dupMergeFailedSummaryKey = '';
+          dupMergeLoadError = '';
+        }
+        return;
+      }
+
+      if (nextKey !== dupMergeLoadedSummaryKey && nextKey !== dupMergeFailedSummaryKey && !dupMergeLoading) {
+        loadDupMergeReport(false);
+      } else if (dupMergeReport) {
+        document.querySelectorAll('.dup-single-action-btn').forEach(btn => {
+          btn.disabled = !isIdle || btn.dataset.busy === '1';
+        });
+      }
+    }
+
+    function openDupMergeModal(initialFilter) {
+      if (!latestDupMergeSummary && !dupMergeReport) return;
+      const validFilters = ['held_back', 'ready_to_merge', 'all'];
+      if (initialFilter && validFilters.includes(initialFilter)) {
+        dupMergeFilter = initialFilter;
+        dupMergeFilterInitialized = true;
+        dupMergeVisibleLimit = DUP_MERGE_PAGE_SIZE;
+      }
+      const needsFetch = !dupMergeReport || dupMergeLoadedSummaryKey !== dupMergeSummaryKey || Boolean(dupMergeLoadError);
+      dupMergeFailedSummaryKey = '';
+      dupMergeActionError = '';
+      dupMergeModalPrevFocus = document.activeElement;
+      dupMergeModalOpen = true;
+      const modal = document.getElementById('dupMergeModal');
+      if (modal) modal.style.display = 'flex';
+      document.body.style.overflow = 'hidden';
+      const body = document.getElementById('dupMergeModalBody');
+      if (body) body.scrollTop = 0;
+      if (needsFetch && !dupMergeLoading) {
+        loadDupMergeReport(false);
+      } else {
+        renderDupMergeModal();
+      }
+    }
+
+    function closeDupMergeModal() {
+      dupMergeModalOpen = false;
+      dupMergeBackdropMouseDown = false;
+      const modal = document.getElementById('dupMergeModal');
+      if (modal) modal.style.display = 'none';
+      document.body.style.overflow = '';
+      if (dupMergeModalPrevFocus && typeof dupMergeModalPrevFocus.focus === 'function') {
+        try { dupMergeModalPrevFocus.focus(); } catch (_) { }
+      }
+      dupMergeModalPrevFocus = null;
+    }
+
+    function handleDupMergeBackdropMouseDown(event) {
+      dupMergeBackdropMouseDown = Boolean(event && event.target === event.currentTarget);
+    }
+
+    function handleDupMergeBackdropClick(event) {
+      if (dupMergeBackdropMouseDown && event && event.target === event.currentTarget) {
+        closeDupMergeModal();
+      }
+      dupMergeBackdropMouseDown = false;
+    }
+
+    function reloadDupMergeReport() {
+      dupMergeFailedSummaryKey = '';
+      dupMergeActionError = '';
+      loadDupMergeReport(true);
+    }
+
+    async function loadDupMergeReport(forceResetPage) {
+      if (dupMergeLoading) return;
+      dupMergeLoading = true;
+      dupMergeLoadError = '';
+      if (dupMergeModalOpen) renderDupMergeModal();
+      try {
+        const res = await fetch('/api/duplicate-merge/report');
+        if (!res.ok) {
+          dupMergeLoadError = `HTTP ${res.status} ${res.statusText || ''}`.trim();
+          dupMergeFailedSummaryKey = dupMergeSummaryKey || '__err__';
+          return;
+        }
+        const data = await res.json();
+        const prevGen = lastLoadedDupMergeGeneratedAt;
+        dupMergeReport = data.report || null;
+        dupMergeFailedSummaryKey = '';
+        if (dupMergeReport) {
+          const s = dupMergeReport.summary || {};
+          latestDupMergeSummary = s;
+          latestDupMergeGeneratedAt = dupMergeReport.generated_at || '';
+          const key = buildDupMergeSummaryKey(dupMergeReport.generated_at, s);
+          dupMergeSummaryKey = key;
+          dupMergeLoadedSummaryKey = key;
+          if (!dupMergeFilterInitialized || prevGen !== dupMergeReport.generated_at) {
+            dupMergeFilterInitialized = true;
+            dupMergeFilter = ((s.held_back_groups || 0) + (s.partial_hold_groups || 0)) > 0 ? 'held_back' : 'all';
+            dupMergeVisibleLimit = DUP_MERGE_PAGE_SIZE;
+          } else if (forceResetPage) {
+            dupMergeVisibleLimit = DUP_MERGE_PAGE_SIZE;
+          }
+          lastLoadedDupMergeGeneratedAt = dupMergeReport.generated_at || '';
+        }
+      } catch (err) {
+        dupMergeLoadError = String(err || '네트워크 오류');
+        dupMergeFailedSummaryKey = dupMergeSummaryKey || '__err__';
+      } finally {
+        dupMergeLoading = false;
+        renderDupMergeCardSummary();
+        if (dupMergeModalOpen) renderDupMergeModal();
+      }
+    }
+
+    function selectDupMergeFilter(filter) {
+      dupMergeFilter = filter;
+      dupMergeVisibleLimit = DUP_MERGE_PAGE_SIZE;
+      const body = document.getElementById('dupMergeModalBody');
+      if (body) body.scrollTop = 0;
+      renderDupMergeModal();
+    }
+
+    function loadMoreDupMergeEntries() {
+      dupMergeVisibleLimit += DUP_MERGE_PAGE_SIZE;
+      renderDupMergeModal();
+    }
+
+    function renderDupMergeAssetBox(title, asset, immichUrl) {
+      if (!asset) return '';
+      const dims = (asset.width && asset.height) ? `${asset.width}×${asset.height}` : '해상도 미상';
+      const sz = formatFileSizeBytes(asset.file_size);
+      const dt = asset.capture_time ? String(asset.capture_time).slice(0, 19).replace('T', ' ') : '-';
+      const dur = (asset.duration_secs !== null && asset.duration_secs !== undefined)
+        ? ` · ${Number(asset.duration_secs).toFixed(1)}초`
+        : '';
+      const link = buildImmichPhotoLink(immichUrl, asset.id);
+      const thumbUrl = `/api/immich/thumbnail/${encodeURIComponent(asset.id)}`;
+      return `
+        <div class="audit-side">
+          <img class="audit-thumb" loading="lazy" src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(asset.original_file_name)}" onerror="this.style.opacity='0.25'" />
+          <div class="audit-meta">
+            <div class="audit-side-tag">${escapeHtml(title)} (${escapeHtml(asset.media_kind || 'IMAGE')})</div>
+            <div class="audit-filename mono">${escapeHtml(asset.original_file_name || asset.id)}</div>
+            <div class="num">${escapeHtml(dims)} · ${escapeHtml(sz)}${escapeHtml(dur)}</div>
+            <div class="num">${escapeHtml(dt)}</div>
+            ${link ? `<div style="margin-top:3px;"><a href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer" class="link-btn">Immich에서 보기</a></div>` : ''}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderDupMergeModal() {
+      const tsEl = document.getElementById('dupMergeModalTimestamp');
+      const summaryBar = document.getElementById('dupMergeModalSummaryBar');
+      const errBanner = document.getElementById('dupMergeModalErrorBanner');
+      const tabsEl = document.getElementById('dupMergeFilterTabs');
+      const listEl = document.getElementById('dupMergeList');
+      const pagerEl = document.getElementById('dupMergePager');
+      if (!summaryBar || !tabsEl || !listEl || !pagerEl) return;
+
+      const genAt = latestDupMergeGeneratedAt || (dupMergeReport && dupMergeReport.generated_at);
+      if (tsEl) {
+        const modePrefix = dupMergeReport
+          ? (dupMergeReport.dry_run ? '[Dry-Run] ' : '[실행 결과] ')
+          : '';
+        tsEl.textContent = genAt ? `${modePrefix}${formatAuditTimestamp(genAt)}` : '';
+      }
+
+      const s = latestDupMergeSummary || (dupMergeReport && dupMergeReport.summary);
+      if (s) {
+        summaryBar.style.display = 'flex';
+        summaryBar.innerHTML = renderDupMergeSummaryPills(s, false);
+      } else {
+        summaryBar.style.display = 'none';
+        summaryBar.innerHTML = '';
+      }
+
+      if (errBanner) {
+        const bannerMsg = dupMergeActionError || (dupMergeLoadError && dupMergeReport ? `리포트 조회 오류: ${dupMergeLoadError}` : '');
+        if (bannerMsg) {
+          errBanner.style.display = 'flex';
+          errBanner.innerHTML = `<span>${escapeHtml(bannerMsg)}</span><button class="btn" onclick="reloadDupMergeReport()">새로고침</button>`;
+        } else {
+          errBanner.style.display = 'none';
+          errBanner.innerHTML = '';
+        }
+      }
+
+      if (dupMergeLoading && !dupMergeReport) {
+        tabsEl.innerHTML = '';
+        listEl.innerHTML = '<div class="empty-state">중복 병합 비교 리포트를 불러오는 중...</div>';
+        pagerEl.style.display = 'none';
+        return;
+      }
+
+      if (dupMergeLoadError && !dupMergeReport) {
+        tabsEl.innerHTML = '';
+        listEl.innerHTML = `
+          <div class="empty-state">
+            <div>리포트를 불러오지 못했습니다: ${escapeHtml(dupMergeLoadError)}</div>
+            <div style="margin-top:10px;"><button class="btn" onclick="reloadDupMergeReport()">다시 시도</button></div>
+          </div>
+        `;
+        pagerEl.style.display = 'none';
+        return;
+      }
+
+      if (!dupMergeReport) {
+        tabsEl.innerHTML = '';
+        listEl.innerHTML = '<div class="empty-state">표시할 중복 병합 리포트가 없습니다. 먼저 1단계 Dry-run 또는 2단계 병합을 실행하세요.</div>';
+        pagerEl.style.display = 'none';
+        return;
+      }
+
+      const entries = Array.isArray(dupMergeReport.entries) ? dupMergeReport.entries : [];
+      const immichUrl = dupMergeReport.immich_url || '';
+      const heldCount = entries.filter(e => e.verdict === 'held_back' || e.verdict === 'partial_hold').length;
+      const readyCount = entries.filter(e => e.verdict === 'ready_to_merge').length;
+
+      const tabs = [
+        { key: 'held_back', label: `보류 · 검토 필요 (${heldCount.toLocaleString()})` },
+        { key: 'ready_to_merge', label: `검증 통과 (${readyCount.toLocaleString()})` },
+        { key: 'all', label: `전체 (${entries.length.toLocaleString()})` }
+      ];
+      tabsEl.innerHTML = tabs.map(t => `
+        <button class="audit-filter-btn ${dupMergeFilter === t.key ? 'active' : ''}" onclick="selectDupMergeFilter('${t.key}')">${escapeHtml(t.label)}</button>
+      `).join('');
+
+      const filtered = dupMergeFilter === 'all'
+        ? entries
+        : (dupMergeFilter === 'held_back'
+          ? entries.filter(e => e.verdict === 'held_back' || e.verdict === 'partial_hold')
+          : entries.filter(e => e.verdict === 'ready_to_merge'));
+
+      if (filtered.length === 0) {
+        listEl.innerHTML = '<div class="empty-state">선택한 분류에 해당하는 중복 그룹이 없습니다.</div>';
+        pagerEl.style.display = 'none';
+        return;
+      }
+
+      const slice = filtered.slice(0, dupMergeVisibleLimit);
+      const isBusy = currentJobState !== 'idle';
+
+      const formatLoserMetrics = (l) => {
+        const parts = [];
+        if (l.similarity_score !== null && l.similarity_score !== undefined) {
+          parts.push(`유사도 ${(Number(l.similarity_score) * 100).toFixed(1)}%`);
+        }
+        if (l.dhash_distance !== null && l.dhash_distance !== undefined) {
+          parts.push(`dHash ${l.dhash_distance}/64`);
+        }
+        if (l.chroma_mae !== null && l.chroma_mae !== undefined) {
+          parts.push(`색상차 ${Number(l.chroma_mae).toFixed(2)}`);
+        }
+        if (l.max_patch_chroma_mae !== null && l.max_patch_chroma_mae !== undefined) {
+          parts.push(`국소색 ${Number(l.max_patch_chroma_mae).toFixed(2)}`);
+        }
+        if (l.max_patch_mae !== null && l.max_patch_mae !== undefined) {
+          parts.push(`국소차 ${(Number(l.max_patch_mae) * 100).toFixed(1)}%`);
+        }
+        if (l.aspect_ratio_diff !== null && l.aspect_ratio_diff !== undefined) {
+          parts.push(`비율차 ${(Number(l.aspect_ratio_diff) * 100).toFixed(1)}%`);
+        }
+        return parts.join(' · ') || '시각 지표 없음';
+      };
+
+      listEl.innerHTML = slice.map(entry => {
+        const allLosers = Array.isArray(entry.losers) ? entry.losers : [];
+        // Show held-back (unverified, not trashed) losers first so reviewers never miss a blocked asset
+        const sortedLosers = [...allLosers].sort((a, b) => {
+          const rank = (x) => (x.trashed ? 2 : (x.verified ? 1 : 0));
+          return rank(a) - rank(b);
+        });
+        const remainingCount = allLosers.filter(l => !l.trashed).length;
+        const verdictLabel = entry.verdict === 'ready_to_merge'
+          ? '검증 통과'
+          : (entry.verdict === 'partial_hold' ? '일부 보류' : '보호 가드 보류');
+        const verdictClass = entry.verdict === 'ready_to_merge' ? 'ok' : 'warn';
+
+        const dupIdAttr = escapeHtml(entry.duplicate_id || '');
+        const verdictAttr = escapeHtml(entry.verdict || '');
+        let actionHtml = '';
+        if (entry.resolution === 'merged') {
+          actionHtml = '<span class="audit-pill ok">병합 완료 (중복본 휴지통 이동됨)</span>';
+        } else if (entry.resolution === 'dismissed') {
+          actionHtml = '<span class="audit-pill muted">Immich 중복 해제됨</span>';
+        } else {
+          const dis = isBusy ? 'disabled' : '';
+          const partialBadge = entry.resolution === 'partially_merged'
+            ? '<span class="audit-pill warn" style="margin-right:auto;">통과 항목만 병합됨 · 잔여 보류 항목 처리 필요</span>'
+            : '';
+          const mergeLabel = entry.resolution === 'partially_merged'
+            ? `잔여 ${remainingCount}건 수동 강제 병합`
+            : (entry.verdict === 'ready_to_merge'
+              ? `이 그룹 병합 실행 (${remainingCount}건)`
+              : `수동 강제 병합 (${remainingCount}건)`);
+          actionHtml = `
+            ${partialBadge}
+            <button class="btn dup-single-action-btn" data-dup-id="${dupIdAttr}" data-verdict="${verdictAttr}" onclick="executeDupMergeSingleAction(this.dataset.dupId, 'dismiss', this.dataset.verdict)" ${dis}>중복 아님 (Immich 해제)</button>
+            <button class="btn btn-primary dup-single-action-btn" data-dup-id="${dupIdAttr}" data-verdict="${verdictAttr}" onclick="executeDupMergeSingleAction(this.dataset.dupId, 'merge', this.dataset.verdict)" ${dis}>${escapeHtml(mergeLabel)}</button>
+          `;
+        }
+
+        const losersStackHtml = sortedLosers.map((loser, idx) => {
+          const statusTag = loser.trashed
+            ? '휴지통 이동됨'
+            : (loser.verified ? '검증 통과' : '보류됨');
+          const statusCls = loser.trashed ? 'muted' : (loser.verified ? 'ok' : 'warn');
+          return `
+            <div style="${idx > 0 ? 'margin-top:8px; padding-top:8px; border-top:1px dashed var(--border);' : ''}">
+              ${renderDupMergeAssetBox(`중복본 #${idx + 1} (${statusTag})`, loser.asset, immichUrl)}
+              <div class="audit-metrics num" style="margin-top:4px;">
+                <span class="audit-pill ${statusCls}" style="margin-right:6px;">${escapeHtml(statusTag)}</span>
+                ${escapeHtml(formatLoserMetrics(loser))}
+              </div>
+              <div class="audit-reason" style="margin-top:2px;">${escapeHtml(loser.reason || '')}</div>
+            </div>
+          `;
+        }).join('');
+
+        return `
+          <div class="audit-card">
+            <div class="audit-grid">
+              ${renderDupMergeAssetBox('유지 원본 (Winner)', entry.winner, immichUrl)}
+              <div class="audit-center">
+                <div><span class="audit-pill ${verdictClass}">${escapeHtml(verdictLabel)}</span></div>
+                <div class="audit-metrics num">중복본 총 ${allLosers.length}건 (잔여 ${remainingCount}건)</div>
+                <div class="audit-metrics">${escapeHtml(entry.absorbed_summary || '')}</div>
+                <div class="audit-reason">${escapeHtml(entry.reason || '')}</div>
+              </div>
+              <div>
+                ${losersStackHtml}
+              </div>
+            </div>
+            <div class="audit-actions">
+              ${actionHtml}
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      if (filtered.length > slice.length) {
+        pagerEl.style.display = 'block';
+        const btnMore = document.getElementById('btnDupMergeMore');
+        if (btnMore) btnMore.textContent = `더 보기 (${slice.length.toLocaleString()} / ${filtered.length.toLocaleString()}건)`;
+      } else {
+        pagerEl.style.display = 'none';
+      }
+    }
+
+    async function executeDupMergeSingleAction(duplicateId, action, verdict) {
+      if (!duplicateId) return;
+      const entry = dupMergeReport && Array.isArray(dupMergeReport.entries)
+        ? dupMergeReport.entries.find(e => e.duplicate_id === duplicateId)
+        : null;
+      const pendingLosers = entry && Array.isArray(entry.losers)
+        ? entry.losers.filter(l => !l.trashed)
+        : [];
+      if (action === 'merge' && verdict !== 'ready_to_merge') {
+        const names = pendingLosers.map(l => l.asset && l.asset.original_file_name).filter(Boolean).join(', ');
+        const ok = window.confirm(`보호 가드에서 보류된 그룹입니다.\n유지(Winner): ${(entry && entry.winner && entry.winner.original_file_name) || '-'}\n휴지통 이동 대상(${pendingLosers.length}건): ${names || '-'}\n\n우측의 모든 중복본을 직접 확인하셨고 메타데이터 병합 후 휴지통으로 이동하시겠습니까?`);
+        if (!ok) return;
+      }
+      dupMergeActionError = '';
+      document.querySelectorAll('.dup-single-action-btn').forEach(btn => {
+        if (btn.dataset.dupId === duplicateId) {
+          btn.dataset.busy = '1';
+          btn.disabled = true;
+        }
+      });
+      try {
+        const payload = { duplicate_id: duplicateId, action };
+        if (action === 'merge' && entry && entry.winner && entry.winner.id) {
+          payload.expected_winner_id = entry.winner.id;
+          payload.expected_loser_ids = pendingLosers.map(l => l.asset && l.asset.id).filter(Boolean);
+        }
+        const res = await fetch('/api/duplicate-merge/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = `중복 단건 처리 실패: ${data.error || res.statusText}`;
+          dupMergeActionError = msg;
+          appendLog(new Date().toLocaleTimeString(), msg);
+          renderDupMergeModal();
+          return;
+        }
+        if (dupMergeReport) {
+          if (data.entry && Array.isArray(dupMergeReport.entries)) {
+            const idx = dupMergeReport.entries.findIndex(e => e.duplicate_id === duplicateId);
+            if (idx >= 0) dupMergeReport.entries[idx] = data.entry;
+          }
+          if (data.summary) {
+            dupMergeReport.summary = data.summary;
+            latestDupMergeSummary = data.summary;
+            const nextKey = buildDupMergeSummaryKey(dupMergeReport.generated_at, data.summary);
+            dupMergeSummaryKey = nextKey;
+            dupMergeLoadedSummaryKey = nextKey;
+          }
+          renderDupMergeCardSummary();
+          if (dupMergeModalOpen) renderDupMergeModal();
+        }
+        fetchStatus();
+      } catch (err) {
+        const msg = `중복 단건 처리 오류: ${err}`;
+        dupMergeActionError = msg;
+        appendLog(new Date().toLocaleTimeString(), msg);
+        renderDupMergeModal();
+      }
+    }
+
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
       const delModal = document.getElementById('deleteModal');
       if (delModal && delModal.style.display === 'flex') {
         closeDeleteModal();
+        return;
+      }
+      if (dupMergeModalOpen) {
+        closeDupMergeModal();
         return;
       }
       if (trashAuditModalOpen) {

@@ -2,8 +2,8 @@ use crate::config::normalize_base_url;
 use crate::db::FileRecord;
 use crate::limiter::RateLimiter;
 use crate::router::{
-    extract_timestamp_from_filename, inspect_file_path, replace_or_append_extension,
-    DetectedFileKind, SyncResultKind, TargetRouter, TargetType,
+    extract_timestamp_from_filename, extract_timestamp_from_filename_detailed, inspect_file_path,
+    replace_or_append_extension, DetectedFileKind, SyncResultKind, TargetRouter, TargetType,
 };
 use crate::sources::{
     build_target_http_client, stream_response_to_temp, DownloadedSourceFile, ExtractedLivePhoto,
@@ -33,7 +33,8 @@ const ENDPOINT_TRASH_RESTORE_ASSETS: &str = "/api/trash/restore/assets";
 const ENDPOINT_TIMELINE_BUCKETS: &str = "/api/timeline/buckets";
 const ENDPOINT_TIMELINE_BUCKET: &str = "/api/timeline/bucket";
 const HEADER_API_KEY: &str = "x-api-key";
-const DEVICE_ID: &str = "mybox-immich-sync";
+pub const IMMICH_SYNC_DEVICE_ID: &str = "mybox-immich-sync";
+const DEVICE_ID: &str = IMMICH_SYNC_DEVICE_ID;
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
@@ -166,11 +167,24 @@ pub struct ImmichExifInfoDto {
     pub rating: Option<i32>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImmichAssetStackDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub asset_count: usize,
+    #[serde(default)]
+    pub primary_asset_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImmichDuplicateAssetDto {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
+    #[serde(default)]
+    pub device_id: Option<String>,
     #[serde(default)]
     pub device_asset_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -205,6 +219,10 @@ pub struct ImmichDuplicateAssetDto {
     pub asset_type: Option<String>,
     #[serde(default)]
     pub original_mime_type: Option<String>,
+    #[serde(default)]
+    pub duration: Option<String>,
+    #[serde(default)]
+    pub stack: Option<ImmichAssetStackDto>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tags: Vec<ImmichTagDto>,
     #[serde(default)]
@@ -392,11 +410,78 @@ fn has_camera_exif(asset: &ImmichDuplicateAssetDto) -> bool {
             .unwrap_or(false)
 }
 
+pub fn asset_pixel_count(asset: &ImmichDuplicateAssetDto) -> u128 {
+    let Some(exif) = asset.exif_info.as_ref() else {
+        return 0;
+    };
+    match (exif.exif_image_width, exif.exif_image_height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (w as u128).saturating_mul(h as u128),
+        _ => 0,
+    }
+}
+
+pub fn parse_immich_duration_secs(raw: Option<&str>) -> Option<f64> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    let secs = match parts.len() {
+        1 => parts[0].parse::<f64>().ok()?,
+        2 => {
+            let m = parts[0].parse::<f64>().ok()?;
+            let sec = parts[1].parse::<f64>().ok()?;
+            m * 60.0 + sec
+        }
+        3 => {
+            let h = parts[0].parse::<f64>().ok()?;
+            let m = parts[1].parse::<f64>().ok()?;
+            let sec = parts[2].parse::<f64>().ok()?;
+            h * 3600.0 + m * 60.0 + sec
+        }
+        _ => return None,
+    };
+    if secs.is_finite() && secs > 0.0 {
+        Some(secs)
+    } else {
+        None
+    }
+}
+
+pub fn is_locked_asset(asset: &ImmichDuplicateAssetDto) -> bool {
+    asset
+        .visibility
+        .as_deref()
+        .map(|v| v.trim().eq_ignore_ascii_case("locked"))
+        .unwrap_or(false)
+}
+
+pub fn asset_stack_id(asset: &ImmichDuplicateAssetDto) -> Option<&str> {
+    asset
+        .stack
+        .as_ref()
+        .map(|s| s.id.trim())
+        .filter(|s| !s.is_empty())
+}
+
+fn has_non_empty_thumbhash(asset: &ImmichDuplicateAssetDto) -> bool {
+    asset
+        .thumbhash
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
 pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGroupEvaluation {
     let active_assets: Vec<ImmichDuplicateAssetDto> = group
         .assets
         .iter()
-        .filter(|a| !a.is_trashed && !a.id.trim().is_empty())
+        .filter(|a| {
+            !a.is_trashed
+                && !a.id.trim().is_empty()
+                && !is_hidden_asset(a)
+                && !is_locked_asset(a)
+        })
         .cloned()
         .collect();
 
@@ -404,66 +489,118 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
         return DuplicateGroupEvaluation::SkippedInsufficientAssets;
     }
 
+    let group_max_px: u128 = active_assets
+        .iter()
+        .filter(|a| !a.is_offline)
+        .map(asset_pixel_count)
+        .max()
+        .unwrap_or(0);
+    let effective_max_px = if group_max_px > 0 {
+        group_max_px
+    } else {
+        active_assets
+            .iter()
+            .map(asset_pixel_count)
+            .max()
+            .unwrap_or(0)
+    };
+
+    let winner_sort_key = |a: &ImmichDuplicateAssetDto| {
+        let online = !a.is_offline;
+        let has_thumb = has_non_empty_thumbhash(a);
+        let px = asset_pixel_count(a);
+        let tier = format_quality_tier(&a.original_file_name);
+        let is_raw = tier == 4;
+        // Protect RAW originals when EXIF dimensions are missing (0) or within 15% of group max pixels
+        let raw_priority = is_raw
+            && (px == 0
+                || effective_max_px == 0
+                || px.saturating_mul(100) >= effective_max_px.saturating_mul(85));
+        // Treat pixel counts within 5% of group max as equivalent so format quality tier breaks ties
+        let near_max_res = px > 0
+            && (effective_max_px == 0
+                || px.saturating_mul(100) >= effective_max_px.saturating_mul(95));
+        let tier_if_near = if near_max_res { tier } else { 0 };
+        let duration_ds = (parse_immich_duration_secs(a.duration.as_deref()).unwrap_or(0.0) * 10.0)
+            .round() as u64;
+        let cam = has_camera_exif(a);
+        let size = a
+            .exif_info
+            .as_ref()
+            .and_then(|e| e.file_size_in_byte)
+            .unwrap_or(0)
+            .max(0);
+        let live = a
+            .live_photo_video_id
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        // Keep `has_thumb` as a late tiebreaker so temporary `thumbhash: null` on healthy RAW/hi-res
+        // originals never demotes them below low-res copies.
+        (
+            online,
+            raw_priority,
+            near_max_res,
+            tier_if_near,
+            px,
+            duration_ds,
+            tier,
+            cam,
+            size,
+            has_thumb,
+            live,
+            a.is_favorite,
+        )
+    };
+
     let mut sorted = active_assets;
     sorted.sort_by(|a, b| {
-        let res_a = a
-            .exif_info
-            .as_ref()
-            .map(|e| e.exif_image_width.unwrap_or(0) * e.exif_image_height.unwrap_or(0))
-            .unwrap_or(0);
-        let res_b = b
-            .exif_info
-            .as_ref()
-            .map(|e| e.exif_image_width.unwrap_or(0) * e.exif_image_height.unwrap_or(0))
-            .unwrap_or(0);
-
-        let tier_a = format_quality_tier(&a.original_file_name);
-        let tier_b = format_quality_tier(&b.original_file_name);
-
-        let cam_a = has_camera_exif(a);
-        let cam_b = has_camera_exif(b);
-
-        let size_a = a
-            .exif_info
-            .as_ref()
-            .and_then(|e| e.file_size_in_byte)
-            .unwrap_or(0);
-        let size_b = b
-            .exif_info
-            .as_ref()
-            .and_then(|e| e.file_size_in_byte)
-            .unwrap_or(0);
-
-        let live_a = a
-            .live_photo_video_id
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        let live_b = b
-            .live_photo_video_id
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-
-        res_b
-            .cmp(&res_a)
-            .then_with(|| tier_b.cmp(&tier_a))
-            .then_with(|| cam_b.cmp(&cam_a))
-            .then_with(|| size_b.cmp(&size_a))
-            .then_with(|| live_b.cmp(&live_a))
-            .then_with(|| b.is_favorite.cmp(&a.is_favorite))
+        winner_sort_key(b)
+            .cmp(&winner_sort_key(a))
             .then_with(|| a.id.cmp(&b.id))
     });
 
     let winner = sorted.remove(0);
     let losers = sorted;
+    build_duplicate_merge_plan_with_winner(group.duplicate_id.clone(), winner, losers)
+}
+
+/// Builds a merge plan for a pre-selected `winner` and filtered `losers` without re-ranking the winner.
+/// Used for partial-hold groups so dropping held-back losers can never flip the winner.
+pub fn build_duplicate_merge_plan_with_winner(
+    duplicate_id: String,
+    winner: ImmichDuplicateAssetDto,
+    losers: Vec<ImmichDuplicateAssetDto>,
+) -> DuplicateGroupEvaluation {
+    if winner.is_trashed
+        || winner.id.trim().is_empty()
+        || is_hidden_asset(&winner)
+        || is_locked_asset(&winner)
+    {
+        return DuplicateGroupEvaluation::SkippedInsufficientAssets;
+    }
+
+    let losers: Vec<ImmichDuplicateAssetDto> = losers
+        .into_iter()
+        .filter(|a| {
+            !a.is_trashed
+                && !a.id.trim().is_empty()
+                && a.id != winner.id
+                && !is_hidden_asset(a)
+                && !is_locked_asset(a)
+        })
+        .collect();
+
+    if losers.is_empty() {
+        return DuplicateGroupEvaluation::SkippedInsufficientAssets;
+    }
 
     // 1. Collect candidate timestamps across 3 tiers:
-    // Tier 1: EXIF dateTimeOriginal (paired with asset's non-UTC timeZone)
-    // Tier 2: Filename embedded timestamp (always tz = None since filename parser outputs UTC Z)
+    // Tier 1: EXIF dateTimeOriginal (paired with asset's non-UTC timeZone and camera-EXIF flag)
+    // Tier 2: Filename embedded timestamp (always tz = None since filename parser outputs UTC Z, plus has_time flag)
     // Tier 3: fileCreatedAt / fileModifiedAt
-    let mut tier1_exif: Vec<(String, DateTime<FixedOffset>, Option<String>)> = Vec::new();
-    let mut tier2_filename: Vec<(String, DateTime<FixedOffset>, Option<String>)> = Vec::new();
+    let mut tier1_exif: Vec<(String, DateTime<FixedOffset>, Option<String>, bool)> = Vec::new();
+    let mut tier2_filename: Vec<(String, DateTime<FixedOffset>, bool)> = Vec::new();
     let mut tier3_file: Vec<(String, DateTime<FixedOffset>, Option<String>)> = Vec::new();
 
     for asset in std::iter::once(&winner).chain(losers.iter()) {
@@ -474,15 +611,18 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
             .map(str::trim)
             .filter(|s| !is_utc_or_empty_tz(Some(s)))
             .map(str::to_string);
+        let asset_has_cam = has_camera_exif(asset);
 
         if let Some(exif) = asset.exif_info.as_ref() {
             if let Some((iso, dt)) = parse_plausible_dt(exif.date_time_original.as_deref()) {
-                tier1_exif.push((iso, dt, non_utc_tz.clone()));
+                tier1_exif.push((iso, dt, non_utc_tz.clone(), asset_has_cam));
             }
         }
-        if let Some(fn_iso) = extract_timestamp_from_filename(&asset.original_file_name) {
+        if let Some((fn_iso, has_time)) =
+            extract_timestamp_from_filename_detailed(&asset.original_file_name)
+        {
             if let Some((iso, dt)) = parse_plausible_dt(Some(&fn_iso)) {
-                tier2_filename.push((iso, dt, None));
+                tier2_filename.push((iso, dt, has_time));
             }
         }
         if let Some((iso, dt)) = parse_plausible_dt(asset.file_created_at.as_deref()) {
@@ -493,24 +633,64 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
         }
     }
 
-    let min_t1 = tier1_exif.iter().min_by_key(|(_, dt, _)| dt.timestamp()).cloned();
-    let min_t2 = tier2_filename
+    let min_t1 = tier1_exif
+        .iter()
+        .min_by_key(|(_, dt, _, _)| dt.timestamp())
+        .cloned();
+    let min_t2_with_time = tier2_filename
+        .iter()
+        .filter(|(_, _, has_time)| *has_time)
+        .min_by_key(|(_, dt, _)| dt.timestamp())
+        .cloned();
+    let min_t2_any = tier2_filename
         .iter()
         .min_by_key(|(_, dt, _)| dt.timestamp())
         .cloned();
-    let min_t3 = tier3_file.iter().min_by_key(|(_, dt, _)| dt.timestamp()).cloned();
+    let min_t3 = tier3_file
+        .iter()
+        .min_by_key(|(_, dt, _)| dt.timestamp())
+        .cloned();
 
-    // Prefer Tier 1 EXIF timestamp unless Tier 2/Tier 3 is > 24 hours older (rescuing a backup-date-corrupted EXIF)
-    let mut best_date_candidate = min_t1.clone().or_else(|| min_t2.clone()).or_else(|| min_t3.clone());
-    for fallback in [min_t2, min_t3].into_iter().flatten() {
+    // Prefer Tier 1 EXIF timestamp unless Tier 2/Tier 3 is > 24 hours older (rescuing a backup-date-corrupted EXIF).
+    // Guard: do not allow a date-only 8-digit filename token (no HHMMSS) to override a real camera EXIF timestamp,
+    // while still allowing a full YYYYMMDD_HHMMSS filename token to rescue a corrupted camera EXIF.
+    let best_from_camera_exif = min_t1.as_ref().map(|(_, _, _, cam)| *cam).unwrap_or(false);
+    let mut best_date_candidate: Option<(String, DateTime<FixedOffset>, Option<String>)> = min_t1
+        .map(|(iso, dt, tz, _)| (iso, dt, tz))
+        .or_else(|| {
+            min_t2_with_time
+                .as_ref()
+                .or(min_t2_any.as_ref())
+                .map(|(iso, dt, _)| (iso.clone(), *dt, None))
+        })
+        .or_else(|| min_t3.clone());
+
+    let t2_override_candidate = if best_from_camera_exif {
+        min_t2_with_time
+    } else {
+        min_t2_any
+    };
+    if let Some((t2_iso, t2_dt, _)) = t2_override_candidate {
         if let Some((_, ref current_best_dt, _)) = best_date_candidate {
-            if current_best_dt.timestamp() - fallback.1.timestamp() > 86_400 {
-                best_date_candidate = Some(fallback);
+            if current_best_dt.timestamp() - t2_dt.timestamp() > 86_400 {
+                best_date_candidate = Some((t2_iso, t2_dt, None));
+            }
+        }
+    }
+    if let Some((t3_iso, t3_dt, t3_tz)) = min_t3 {
+        if let Some((_, ref current_best_dt, _)) = best_date_candidate {
+            if current_best_dt.timestamp() - t3_dt.timestamp() > 86_400 {
+                best_date_candidate = Some((t3_iso, t3_dt, t3_tz));
             }
         }
     }
 
     let winner_current_dt = asset_primary_capture_dt(&winner);
+    let winner_has_exif_dt = winner
+        .exif_info
+        .as_ref()
+        .and_then(|e| parse_plausible_dt(e.date_time_original.as_deref()))
+        .is_some();
     let winner_tz = winner
         .exif_info
         .as_ref()
@@ -529,9 +709,12 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
                 let diff_secs = (w_dt.timestamp() - best_dt.timestamp()).abs();
                 let is_older = w_dt.timestamp() - best_dt.timestamp() > 1;
                 // 9-hour (or 1..=14h exact hour) UTC timezone shift guard
-                let best_tz_missing_or_utc = is_utc_or_empty_tz(best_tz.as_deref());
-                let is_tz_offset_artifact = has_camera_exif(&winner)
-                    && winner_tz.is_some()
+                let best_tz_missing_or_utc = is_utc_or_empty_tz(best_tz.as_deref())
+                    && best_dt.offset().local_minus_utc() == 0;
+                let winner_has_non_utc_tz =
+                    winner_tz.is_some() || w_dt.offset().local_minus_utc() != 0;
+                let is_tz_offset_artifact = (winner_has_non_utc_tz
+                    || (has_camera_exif(&winner) && winner_has_exif_dt))
                     && best_tz_missing_or_utc
                     && is_exact_hour_tz_offset(diff_secs);
 
@@ -564,29 +747,19 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
         None
     };
 
-    let winner_is_archived = winner.is_archived
-        || winner
-            .visibility
-            .as_deref()
-            .map(|v| v.eq_ignore_ascii_case("archive"))
-            .unwrap_or(false);
-    let loser_is_archived = losers.iter().any(|l| {
-        l.is_archived
-            || l.visibility
-                .as_deref()
-                .map(|v| v.eq_ignore_ascii_case("archive"))
-                .unwrap_or(false)
-    });
-    let merged_visibility = if !winner_is_archived && loser_is_archived {
-        Some("archive".to_string())
-    } else {
-        None
-    };
+    // Timeline-first policy: never push an active timeline Winner into archive because a Loser was archived.
+    let merged_visibility: Option<String> = None;
 
     let has_valid_gps = |asset: &ImmichDuplicateAssetDto| -> Option<(f64, f64)> {
         let exif = asset.exif_info.as_ref()?;
         let lat = exif.latitude?;
         let lon = exif.longitude?;
+        if !lat.is_finite() || !lon.is_finite() {
+            return None;
+        }
+        if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+            return None;
+        }
         if lat.abs() < 1e-6 && lon.abs() < 1e-6 {
             return None;
         }
@@ -609,17 +782,28 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
         .and_then(|e| e.description.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let merged_description = if winner_desc.is_none() {
-        losers.iter().find_map(|l| {
-            l.exif_info
-                .as_ref()
-                .and_then(|e| e.description.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-    } else {
+    let mut extra_descs: Vec<String> = Vec::new();
+    for loser in &losers {
+        if let Some(ld) = loser
+            .exif_info
+            .as_ref()
+            .and_then(|e| e.description.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let already_in_winner = winner_desc.map(|wd| wd.contains(ld)).unwrap_or(false);
+            let already_added = extra_descs.iter().any(|d| d == ld || d.contains(ld));
+            if !already_in_winner && !already_added {
+                extra_descs.push(ld.to_string());
+            }
+        }
+    }
+    let merged_description = if extra_descs.is_empty() {
         None
+    } else if let Some(wd) = winner_desc {
+        Some(format!("{}\n\n{}", wd, extra_descs.join("\n\n")))
+    } else {
+        Some(extra_descs.join("\n\n"))
     };
 
     let winner_rating = winner
@@ -678,7 +862,7 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if Some(l_vid) == merged_live_photo_video_id.as_deref() {
+            if Some(l_vid) == protected_live_video_id {
                 loser_ids_to_unlink_live_video.push(loser.id.clone());
             } else if seen_trash_ids.insert(l_vid.to_string()) {
                 loser_ids.push(l_vid.to_string());
@@ -716,7 +900,7 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
     };
 
     DuplicateGroupEvaluation::Merge(Box::new(DuplicateMergePlan {
-        duplicate_id: group.duplicate_id.clone(),
+        duplicate_id,
         winner,
         losers,
         loser_ids,
@@ -1895,10 +2079,25 @@ impl ImmichTarget {
     }
 
     pub async fn fetch_thumbnail_bytes(&self, asset_id: &str) -> Result<Option<(Vec<u8>, String)>> {
+        self.fetch_thumbnail_bytes_with_size(asset_id, "thumbnail")
+            .await
+    }
+
+    pub async fn fetch_preview_bytes(&self, asset_id: &str) -> Result<Option<(Vec<u8>, String)>> {
+        self.fetch_thumbnail_bytes_with_size(asset_id, "preview")
+            .await
+    }
+
+    async fn fetch_thumbnail_bytes_with_size(
+        &self,
+        asset_id: &str,
+        size: &str,
+    ) -> Result<Option<(Vec<u8>, String)>> {
         let url = format!(
-            "{}/{}/thumbnail?size=thumbnail",
+            "{}/{}/thumbnail?size={}",
             self.endpoint(ENDPOINT_ASSETS),
-            asset_id
+            asset_id,
+            size
         );
         let resp = self
             .limiter
@@ -2058,6 +2257,37 @@ impl ImmichTarget {
         Ok(groups)
     }
 
+    pub async fn dismiss_duplicate_group(&self, duplicate_id: &str) -> Result<()> {
+        let clean_id = duplicate_id.trim();
+        if clean_id.is_empty() {
+            return Err(anyhow!("해제할 중복 그룹 ID가 비어 있습니다."));
+        }
+        let url = format!("{}/{}", self.endpoint(ENDPOINT_DUPLICATES), clean_id);
+        let resp = self
+            .limiter
+            .send_with_retry(|| {
+                self.client
+                    .delete(&url)
+                    .header(HEADER_API_KEY, &self.api_key)
+            })
+            .await?;
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "Immich 중복 그룹 해제 실패 ({} / HTTP {}): {}",
+                clean_id,
+                status,
+                text
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn get_albums_for_asset(&self, asset_id: &str) -> Result<Vec<ImmichAlbumSummaryDto>> {
         let url = format!("{}?assetId={}", self.endpoint(ENDPOINT_ALBUMS), asset_id);
         let resp = self
@@ -2077,6 +2307,41 @@ impl ImmichTarget {
         }
 
         let albums: Vec<ImmichAlbumSummaryDto> = resp.json().await?;
+        Ok(albums)
+    }
+
+    pub async fn get_albums_for_asset_with_shared(
+        &self,
+        asset_id: &str,
+    ) -> Result<Vec<ImmichAlbumSummaryDto>> {
+        let mut albums = self.get_albums_for_asset(asset_id).await?;
+        let mut seen_ids: HashSet<String> = albums.iter().map(|a| a.id.clone()).collect();
+
+        let shared_url = format!(
+            "{}?assetId={}&shared=true",
+            self.endpoint(ENDPOINT_ALBUMS),
+            asset_id
+        );
+        if let Ok(shared_resp) = self
+            .limiter
+            .send_with_retry(|| {
+                self.client
+                    .get(&shared_url)
+                    .header(HEADER_API_KEY, &self.api_key)
+            })
+            .await
+        {
+            if shared_resp.status().is_success() {
+                if let Ok(shared_list) = shared_resp.json::<Vec<ImmichAlbumSummaryDto>>().await {
+                    for sa in shared_list {
+                        if seen_ids.insert(sa.id.clone()) {
+                            albums.push(sa);
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(albums)
     }
 
@@ -2663,10 +2928,8 @@ mod tests {
             Some("Asia/Tokyo")
         );
         assert_eq!(plan.metadata_update.is_favorite, Some(true));
-        assert_eq!(
-            plan.metadata_update.visibility.as_deref(),
-            Some("archive")
-        );
+        // Timeline-first policy: archived loser does NOT hide timeline winner in archive
+        assert_eq!(plan.metadata_update.visibility, None);
         assert_eq!(plan.metadata_update.latitude, Some(35.6895));
         assert_eq!(plan.metadata_update.longitude, Some(139.6917));
         assert_eq!(
@@ -2985,5 +3248,322 @@ mod tests {
             ..base
         };
         assert!(!is_restorable_trashed_livephoto_mov(&empty_id));
+    }
+
+    #[test]
+    fn test_evaluate_duplicate_group_protects_raw_over_jpg_missing_dims_and_near_res() {
+        // Case A: RAW missing EXIF dims vs full-res JPG -> RAW must still win
+        let group_missing_dims = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-raw-nodims".to_string(),
+            assets: vec![
+                ImmichDuplicateAssetDto {
+                    id: "jpg-full".to_string(),
+                    original_file_name: "IMG_100.jpg".to_string(),
+                    exif_info: Some(ImmichExifInfoDto {
+                        exif_image_width: Some(4032),
+                        exif_image_height: Some(3024),
+                        file_size_in_byte: Some(3_000_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ImmichDuplicateAssetDto {
+                    id: "raw-nodims".to_string(),
+                    original_file_name: "IMG_100.dng".to_string(),
+                    exif_info: Some(ImmichExifInfoDto {
+                        exif_image_width: None,
+                        exif_image_height: None,
+                        file_size_in_byte: Some(25_000_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+        };
+        let DuplicateGroupEvaluation::Merge(plan_a) = evaluate_duplicate_group(&group_missing_dims)
+        else {
+            panic!("Expected Merge plan");
+        };
+        assert_eq!(plan_a.winner.id, "raw-nodims");
+
+        // Case B: RAW 4000x3000 vs JPG 4032x3024 (within 5% pixel diff) -> RAW must win
+        let group_near_res = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-raw-near".to_string(),
+            assets: vec![
+                ImmichDuplicateAssetDto {
+                    id: "jpg-slightly-larger".to_string(),
+                    original_file_name: "IMG_101.jpg".to_string(),
+                    exif_info: Some(ImmichExifInfoDto {
+                        exif_image_width: Some(4032),
+                        exif_image_height: Some(3024),
+                        file_size_in_byte: Some(3_000_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ImmichDuplicateAssetDto {
+                    id: "raw-arw".to_string(),
+                    original_file_name: "IMG_101.ARW".to_string(),
+                    exif_info: Some(ImmichExifInfoDto {
+                        exif_image_width: Some(4000),
+                        exif_image_height: Some(3000),
+                        file_size_in_byte: Some(24_000_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+        };
+        let DuplicateGroupEvaluation::Merge(plan_b) = evaluate_duplicate_group(&group_near_res)
+        else {
+            panic!("Expected Merge plan");
+        };
+        assert_eq!(plan_b.winner.id, "raw-arw");
+    }
+
+    #[test]
+    fn test_evaluate_duplicate_group_excludes_hidden_locked_and_deprioritizes_offline_broken() {
+        let group = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-health".to_string(),
+            assets: vec![
+                ImmichDuplicateAssetDto {
+                    id: "offline-huge".to_string(),
+                    original_file_name: "IMG_200.dng".to_string(),
+                    is_offline: true,
+                    thumbhash: Some("hash".to_string()),
+                    exif_info: Some(ImmichExifInfoDto {
+                        exif_image_width: Some(6000),
+                        exif_image_height: Some(4000),
+                        file_size_in_byte: Some(40_000_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ImmichDuplicateAssetDto {
+                    id: "locked-asset".to_string(),
+                    original_file_name: "IMG_200_locked.heic".to_string(),
+                    visibility: Some("locked".to_string()),
+                    thumbhash: Some("hash".to_string()),
+                    ..Default::default()
+                },
+                ImmichDuplicateAssetDto {
+                    id: "hidden-asset".to_string(),
+                    original_file_name: "IMG_200_hidden.heic".to_string(),
+                    visibility: Some("hidden".to_string()),
+                    thumbhash: Some("hash".to_string()),
+                    ..Default::default()
+                },
+                ImmichDuplicateAssetDto {
+                    id: "healthy-heic".to_string(),
+                    original_file_name: "IMG_200.heic".to_string(),
+                    is_offline: false,
+                    thumbhash: Some("hash".to_string()),
+                    exif_info: Some(ImmichExifInfoDto {
+                        exif_image_width: Some(4032),
+                        exif_image_height: Some(3024),
+                        file_size_in_byte: Some(2_000_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let DuplicateGroupEvaluation::Merge(plan) = evaluate_duplicate_group(&group) else {
+            panic!("Expected Merge plan");
+        };
+        assert_eq!(plan.winner.id, "healthy-heic");
+        assert_eq!(plan.loser_ids, vec!["offline-huge".to_string()]);
+    }
+
+    #[test]
+    fn test_evaluate_duplicate_group_unlinks_shared_live_photo_video_id() {
+        let group = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-shared-live".to_string(),
+            assets: vec![
+                ImmichDuplicateAssetDto {
+                    id: "win-heic".to_string(),
+                    original_file_name: "IMG_300.heic".to_string(),
+                    live_photo_video_id: Some("shared-mov-1".to_string()),
+                    exif_info: Some(ImmichExifInfoDto {
+                        exif_image_width: Some(4032),
+                        exif_image_height: Some(3024),
+                        file_size_in_byte: Some(2_000_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ImmichDuplicateAssetDto {
+                    id: "lose-jpg".to_string(),
+                    original_file_name: "IMG_300.jpg".to_string(),
+                    live_photo_video_id: Some("shared-mov-1".to_string()),
+                    exif_info: Some(ImmichExifInfoDto {
+                        exif_image_width: Some(4032),
+                        exif_image_height: Some(3024),
+                        file_size_in_byte: Some(1_500_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let DuplicateGroupEvaluation::Merge(plan) = evaluate_duplicate_group(&group) else {
+            panic!("Expected Merge plan");
+        };
+        assert_eq!(plan.winner.id, "win-heic");
+        assert_eq!(plan.merged_live_photo_video_id, None);
+        assert_eq!(plan.loser_ids, vec!["lose-jpg".to_string()]);
+        assert_eq!(
+            plan.loser_ids_to_unlink_live_video,
+            vec!["lose-jpg".to_string()],
+            "loser sharing the winner's livePhotoVideoId MUST be unlinked before trashing"
+        );
+    }
+
+    #[test]
+    fn test_evaluate_duplicate_group_guards_date_only_filename_and_merges_descriptions_and_gps() {
+        let group = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-meta-guards".to_string(),
+            assets: vec![
+                ImmichDuplicateAssetDto {
+                    id: "win-cam".to_string(),
+                    original_file_name: "IMG_5500.heic".to_string(),
+                    exif_info: Some(ImmichExifInfoDto {
+                        exif_image_width: Some(4032),
+                        exif_image_height: Some(3024),
+                        file_size_in_byte: Some(2_000_000),
+                        make: Some("Apple".to_string()),
+                        model: Some("iPhone 15 Pro".to_string()),
+                        date_time_original: Some("2024-08-15T14:00:00+09:00".to_string()),
+                        description: Some("원본 메모".to_string()),
+                        latitude: Some(f64::NAN),
+                        longitude: Some(127.0),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ImmichDuplicateAssetDto {
+                    id: "lose-poster-name".to_string(),
+                    original_file_name: "20190301_event_poster.jpg".to_string(),
+                    exif_info: Some(ImmichExifInfoDto {
+                        exif_image_width: Some(4032),
+                        exif_image_height: Some(3024),
+                        file_size_in_byte: Some(1_500_000),
+                        description: Some("추가 설명".to_string()),
+                        latitude: Some(37.5665),
+                        longitude: Some(126.9780),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let DuplicateGroupEvaluation::Merge(plan) = evaluate_duplicate_group(&group) else {
+            panic!("Expected Merge plan");
+        };
+        assert_eq!(plan.winner.id, "win-cam");
+        assert_eq!(
+            plan.metadata_update.date_time_original, None,
+            "date-only 8-digit filename token must not override valid camera EXIF"
+        );
+        assert_eq!(
+            plan.metadata_update.description.as_deref(),
+            Some("원본 메모\n\n추가 설명")
+        );
+        assert_eq!(plan.metadata_update.latitude, Some(37.5665));
+        assert_eq!(plan.metadata_update.longitude, Some(126.9780));
+    }
+
+    #[test]
+    fn test_parse_immich_duration_secs() {
+        assert_eq!(parse_immich_duration_secs(Some("0:00:00.00000")), None);
+        assert_eq!(parse_immich_duration_secs(Some("")), None);
+        let d1 = parse_immich_duration_secs(Some("0:01:23.500000")).unwrap();
+        assert!((d1 - 83.5).abs() < 1e-6);
+        let d2 = parse_immich_duration_secs(Some("02:10.25")).unwrap();
+        assert!((d2 - 130.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_raw_with_null_thumbhash_still_beats_lowres_jpg() {
+        let group = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-raw-nothumb".to_string(),
+            assets: vec![
+                ImmichDuplicateAssetDto {
+                    id: "lowres-jpg".to_string(),
+                    original_file_name: "IMG_900.jpg".to_string(),
+                    thumbhash: Some("valid-thumbhash".to_string()),
+                    exif_info: Some(ImmichExifInfoDto {
+                        exif_image_width: Some(640),
+                        exif_image_height: Some(480),
+                        file_size_in_byte: Some(120_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ImmichDuplicateAssetDto {
+                    id: "raw-null-thumb".to_string(),
+                    original_file_name: "IMG_900.dng".to_string(),
+                    thumbhash: None,
+                    exif_info: Some(ImmichExifInfoDto {
+                        exif_image_width: Some(6000),
+                        exif_image_height: Some(4000),
+                        file_size_in_byte: Some(35_000_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+        };
+        let DuplicateGroupEvaluation::Merge(plan) = evaluate_duplicate_group(&group) else {
+            panic!("Expected Merge plan");
+        };
+        assert_eq!(
+            plan.winner.id, "raw-null-thumb",
+            "temporary thumbhash: null on healthy RAW must never demote it below a low-res JPG"
+        );
+    }
+
+    #[test]
+    fn test_build_duplicate_merge_plan_with_winner_keeps_winner_locked_on_partial_hold() {
+        // Initial group has 3 assets: 12MP held-back video/image, 10MP JPG (winner), 9.8MP HEIC (loser).
+        // When dropping the 12MP asset, build_duplicate_merge_plan_with_winner MUST keep the 10MP JPG
+        // as winner instead of flipping to 9.8MP HEIC due to effective_max_px change.
+        let winner = ImmichDuplicateAssetDto {
+            id: "win-10mp-jpg".to_string(),
+            original_file_name: "IMG_10.jpg".to_string(),
+            exif_info: Some(ImmichExifInfoDto {
+                exif_image_width: Some(4000),
+                exif_image_height: Some(2500), // 10.0MP
+                file_size_in_byte: Some(3_000_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let verified_loser = ImmichDuplicateAssetDto {
+            id: "lose-98mp-heic".to_string(),
+            original_file_name: "IMG_10.heic".to_string(),
+            is_favorite: true,
+            exif_info: Some(ImmichExifInfoDto {
+                exif_image_width: Some(3920),
+                exif_image_height: Some(2500), // 9.8MP (98% of 10MP)
+                file_size_in_byte: Some(2_000_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let DuplicateGroupEvaluation::Merge(plan) = build_duplicate_merge_plan_with_winner(
+            "dup-partial".to_string(),
+            winner,
+            vec![verified_loser],
+        ) else {
+            panic!("Expected Merge plan");
+        };
+        assert_eq!(plan.winner.id, "win-10mp-jpg");
+        assert_eq!(plan.loser_ids, vec!["lose-98mp-heic".to_string()]);
+        assert_eq!(plan.metadata_update.is_favorite, Some(true));
     }
 }
