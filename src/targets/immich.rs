@@ -597,6 +597,36 @@ pub fn format_quality_tier(filename: &str) -> u8 {
     }
 }
 
+/// Returns true if `filename` matches Apple's canonical iPhone camera naming format:
+/// `IMG_<4..=5 digits>.<ext>` (case-insensitive, e.g. `IMG_9112.HEIC`, `img_0480.mov`).
+/// Excludes cloud-suffixed duplicates (`IMG_9112+1.heic`, `IMG_9112 (1).heic`), edited copies
+/// (`IMG_E9112.heic`), and date/timestamp tokens (`IMG_20231025.jpg`, `20231025_141230.heic`).
+pub fn is_iphone_original_filename(filename: &str) -> bool {
+    let name = filename
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let Some((stem, ext)) = name.split_once('.') else {
+        return false;
+    };
+    if ext.is_empty()
+        || ext.eq_ignore_ascii_case("null")
+        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    let Some(prefix) = stem.get(..4) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("IMG_") {
+        return false;
+    }
+    let digits = &stem[4..];
+    (4..=5).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_exact_hour_tz_offset(diff_secs: i64) -> bool {
     (3540..=14 * 3600 + 60).contains(&diff_secs) && ((diff_secs + 60) % 3600) <= 120
 }
@@ -762,9 +792,16 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
             .unwrap_or(0)
     };
 
-    let winner_sort_key = |a: &ImmichDuplicateAssetDto| {
+    let asset_file_size = |a: &ImmichDuplicateAssetDto| -> i64 {
+        a.exif_info
+            .as_ref()
+            .and_then(|e| e.file_size_in_byte)
+            .unwrap_or(0)
+            .max(0)
+    };
+
+    let quality_key = |a: &ImmichDuplicateAssetDto| {
         let online = !a.is_offline;
-        let has_thumb = has_non_empty_thumbhash(a);
         let px = asset_pixel_count(a);
         let tier = format_quality_tier(&a.original_file_name);
         let is_raw = tier == 4;
@@ -781,19 +818,6 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
         let duration_ds = (parse_immich_duration_secs(a.duration.as_deref()).unwrap_or(0.0) * 10.0)
             .round() as u64;
         let cam = has_camera_exif(a);
-        let size = a
-            .exif_info
-            .as_ref()
-            .and_then(|e| e.file_size_in_byte)
-            .unwrap_or(0)
-            .max(0);
-        let live = a
-            .live_photo_video_id
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        // Keep `has_thumb` as a late tiebreaker so temporary `thumbhash: null` on healthy RAW/hi-res
-        // originals never demotes them below low-res copies.
         (
             online,
             raw_priority,
@@ -803,20 +827,61 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
             duration_ds,
             tier,
             cam,
-            size,
-            has_thumb,
-            live,
-            a.is_favorite,
         )
     };
 
-    let mut sorted = active_assets;
-    sorted.sort_by(|a, b| {
-        winner_sort_key(b)
-            .cmp(&winner_sort_key(a))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    let quality_keys: Vec<_> = active_assets.iter().map(&quality_key).collect();
+    // Aggregate `(peer_max_size, peer_has_thumb)` per quality bucket in O(n) so lower-tier
+    // larger files (e.g. bloated JPGs) never skew HEIC peer thresholds, and a `thumbhash: None`
+    // candidate cannot beat a healthy thumbnailed peer via filename priority.
+    let mut peer_stats: HashMap<_, (i64, bool)> = HashMap::with_capacity(active_assets.len());
+    for (asset, qk) in active_assets.iter().zip(quality_keys.iter()) {
+        let size = asset_file_size(asset);
+        let has_thumb = has_non_empty_thumbhash(asset);
+        let entry = peer_stats.entry(*qk).or_insert((0, false));
+        if size > entry.0 {
+            entry.0 = size;
+        }
+        entry.1 |= has_thumb;
+    }
 
+    let keys: Vec<_> = active_assets
+        .iter()
+        .zip(quality_keys.into_iter())
+        .map(|(a, qk)| {
+            let size = asset_file_size(a);
+            let has_thumb = has_non_empty_thumbhash(a);
+            let (peer_max_size, peer_has_thumb) = peer_stats.get(&qk).copied().unwrap_or((0, false));
+            // Among peer assets tied on quality/format/EXIF, treat file sizes within 5% of the peer
+            // maximum as equivalent so canonical iPhone filenames (`IMG_1234.HEIC`) win over renamed
+            // copies with minor metadata-only size drift, without letting heavily recompressed or
+            // broken (`thumbhash: None`) files override healthy originals.
+            let near_max_size = peer_max_size == 0
+                || (size as u128).saturating_mul(100) >= (peer_max_size as u128).saturating_mul(95);
+            let thumb_ok = !peer_has_thumb || has_thumb;
+            let iphone_if_near_size =
+                thumb_ok && near_max_size && is_iphone_original_filename(&a.original_file_name);
+            let live = a
+                .live_photo_video_id
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            // Keep `has_thumb` as a late tiebreaker so temporary `thumbhash: null` on healthy RAW/hi-res
+            // originals never demotes them below low-res copies.
+            (
+                qk,
+                iphone_if_near_size,
+                size,
+                has_thumb,
+                live,
+                a.is_favorite,
+            )
+        })
+        .collect();
+    let mut keyed: Vec<_> = keys.into_iter().zip(active_assets).collect();
+    keyed.sort_by(|(ka, a), (kb, b)| kb.cmp(ka).then_with(|| a.id.cmp(&b.id)));
+
+    let mut sorted: Vec<ImmichDuplicateAssetDto> = keyed.into_iter().map(|(_, a)| a).collect();
     let winner = sorted.remove(0);
     let losers = sorted;
     build_duplicate_merge_plan_with_winner(group.duplicate_id.clone(), winner, losers)
@@ -3377,12 +3442,215 @@ mod tests {
         let DuplicateGroupEvaluation::Merge(plan) = evaluate_duplicate_group(&group) else {
             panic!("Expected Merge plan for Immich-classified duplicate group");
         };
-        assert_eq!(plan.winner.id, "asset-2");
-        assert_eq!(plan.loser_ids, vec!["asset-1".to_string()]);
+        // Within 5% file size drift (1.90MB vs 1.92MB), canonical iPhone filename (`IMG_9112.HEIC`) wins
+        // and already holds the older original timestamp (`2023-10-25T05:12:30.000Z`).
+        assert_eq!(plan.winner.id, "asset-1");
+        assert_eq!(plan.loser_ids, vec!["asset-2".to_string()]);
+        assert_eq!(plan.metadata_update.date_time_original, None);
+    }
+
+    #[test]
+    fn test_is_iphone_original_filename() {
+        assert!(is_iphone_original_filename("IMG_9112.HEIC"));
+        assert!(is_iphone_original_filename("img_0480.mov"));
+        assert!(is_iphone_original_filename("IMG_0001.JPG"));
+        assert!(is_iphone_original_filename("IMG_12345.DNG"));
+        assert!(is_iphone_original_filename("2023/10/IMG_0999.png"));
+        assert!(is_iphone_original_filename(r"C:\Photos\IMG_9112.HEIC"));
+
+        assert!(!is_iphone_original_filename("IMG_9112+1.HEIC"));
+        assert!(!is_iphone_original_filename("IMG_9112 (1).HEIC"));
+        assert!(!is_iphone_original_filename("IMG_E9112.HEIC"));
+        assert!(!is_iphone_original_filename("IMG_123.HEIC"));
+        assert!(!is_iphone_original_filename("IMG_123456.HEIC"));
+        assert!(!is_iphone_original_filename("IMG_20231025.JPG"));
+        assert!(!is_iphone_original_filename("IMG_0480.null"));
+        assert!(!is_iphone_original_filename("IMG_0480.NULL"));
+        assert!(!is_iphone_original_filename("사진_1234.heic"));
+        assert!(!is_iphone_original_filename("20231025_141230_02.HEIC"));
+        assert!(!is_iphone_original_filename(
+            "P20200618_235925010_B78EA2DB.heic"
+        ));
+        assert!(!is_iphone_original_filename("FullSizeRender.jpg"));
+        assert!(!is_iphone_original_filename("IMG_9112"));
+        assert!(!is_iphone_original_filename("IMG_9112.heic.bak"));
+    }
+
+    #[test]
+    fn test_evaluate_duplicate_group_prefers_iphone_filename_when_identical_or_near_size() {
+        let make_heic = |id: &str, name: &str, size: Option<i64>, thumb: Option<&str>, cam: bool| {
+            ImmichDuplicateAssetDto {
+                id: id.to_string(),
+                original_file_name: name.to_string(),
+                thumbhash: thumb.map(str::to_string),
+                exif_info: Some(ImmichExifInfoDto {
+                    exif_image_width: Some(4032),
+                    exif_image_height: Some(3024),
+                    file_size_in_byte: size,
+                    make: cam.then(|| "Apple".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+
+        // 1. Identical size & quality: iPhone filename wins and absorbs favorite + older timestamp
+        let exact_same = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-iphone-exact".to_string(),
+            assets: vec![
+                ImmichDuplicateAssetDto {
+                    id: "aaa-renamed".to_string(),
+                    original_file_name: "20231025_141230.HEIC".to_string(),
+                    is_favorite: true,
+                    exif_info: Some(ImmichExifInfoDto {
+                        exif_image_width: Some(4032),
+                        exif_image_height: Some(3024),
+                        file_size_in_byte: Some(2_000_000),
+                        date_time_original: Some("2023-10-25T05:12:30.000Z".to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ImmichDuplicateAssetDto {
+                    id: "zzz-iphone".to_string(),
+                    original_file_name: "IMG_9112.HEIC".to_string(),
+                    is_favorite: false,
+                    exif_info: Some(ImmichExifInfoDto {
+                        exif_image_width: Some(4032),
+                        exif_image_height: Some(3024),
+                        file_size_in_byte: Some(2_000_000),
+                        date_time_original: Some("2026-07-02T09:00:00.000Z".to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+        };
+        let DuplicateGroupEvaluation::Merge(plan_exact) = evaluate_duplicate_group(&exact_same)
+        else {
+            panic!("Expected Merge plan");
+        };
+        assert_eq!(plan_exact.winner.id, "zzz-iphone");
+        assert_eq!(plan_exact.loser_ids, vec!["aaa-renamed".to_string()]);
+        assert_eq!(plan_exact.metadata_update.is_favorite, Some(true));
         assert_eq!(
-            plan.metadata_update.date_time_original.as_deref(),
+            plan_exact.metadata_update.date_time_original.as_deref(),
             Some("2023-10-25T05:12:30.000Z")
         );
+
+        // 2. Near-equal size (within 5%) with a 3rd bloated JPG in the same group:
+        // peer_max_size is scoped to the matching HEIC quality tier, so IMG_9112.HEIC still wins
+        let with_bloated_jpg = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-iphone-with-jpg".to_string(),
+            assets: vec![
+                ImmichDuplicateAssetDto {
+                    id: "bloated-jpg".to_string(),
+                    original_file_name: "20231025_141230.jpg".to_string(),
+                    exif_info: Some(ImmichExifInfoDto {
+                        exif_image_width: Some(4032),
+                        exif_image_height: Some(3024),
+                        file_size_in_byte: Some(5_000_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                make_heic("renamed-heic", "IMG_9112+1.HEIC", Some(2_000_000), None, false),
+                make_heic("clean-iphone-heic", "IMG_9112.HEIC", Some(1_920_000), None, false),
+            ],
+        };
+        let DuplicateGroupEvaluation::Merge(plan_jpg) =
+            evaluate_duplicate_group(&with_bloated_jpg)
+        else {
+            panic!("Expected Merge plan");
+        };
+        assert_eq!(plan_jpg.winner.id, "clean-iphone-heic");
+
+        // 3. Exact 95% threshold boundary: 1_900_000 / 2_000_000 = 95.0% -> iPhone wins;
+        //    1_899_999 / 2_000_000 < 95.0% -> full-size renamed copy wins
+        let exact_95 = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-iphone-95pct".to_string(),
+            assets: vec![
+                make_heic("renamed-2m", "20231025_141230.HEIC", Some(2_000_000), Some("t1"), false),
+                make_heic("iphone-1900k", "IMG_9112.HEIC", Some(1_900_000), Some("t2"), false),
+            ],
+        };
+        let DuplicateGroupEvaluation::Merge(plan_95) = evaluate_duplicate_group(&exact_95) else {
+            panic!("Expected Merge plan");
+        };
+        assert_eq!(plan_95.winner.id, "iphone-1900k");
+
+        let just_below_95 = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-iphone-below-95pct".to_string(),
+            assets: vec![
+                make_heic("renamed-2m", "20231025_141230.HEIC", Some(2_000_000), Some("t1"), false),
+                make_heic("iphone-below", "IMG_9112.HEIC", Some(1_899_999), Some("t2"), false),
+            ],
+        };
+        let DuplicateGroupEvaluation::Merge(plan_below) = evaluate_duplicate_group(&just_below_95)
+        else {
+            panic!("Expected Merge plan");
+        };
+        assert_eq!(plan_below.winner.id, "renamed-2m");
+
+        // 4. Missing/zero file_size_in_byte:
+        //    both missing -> iPhone wins; only iPhone missing vs 2MB renamed -> renamed wins
+        let both_missing_size = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-iphone-zero-both".to_string(),
+            assets: vec![
+                make_heic("aaa-renamed", "20231025_141230.HEIC", None, Some("t1"), false),
+                make_heic("zzz-iphone", "IMG_9112.HEIC", Some(0), Some("t2"), false),
+            ],
+        };
+        let DuplicateGroupEvaluation::Merge(plan_zero_both) =
+            evaluate_duplicate_group(&both_missing_size)
+        else {
+            panic!("Expected Merge plan");
+        };
+        assert_eq!(plan_zero_both.winner.id, "zzz-iphone");
+
+        let only_iphone_missing_size = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-iphone-zero-one".to_string(),
+            assets: vec![
+                make_heic("renamed-2m", "20231025_141230.HEIC", Some(2_000_000), Some("t1"), false),
+                make_heic("iphone-missing", "IMG_9112.HEIC", None, Some("t2"), false),
+            ],
+        };
+        let DuplicateGroupEvaluation::Merge(plan_zero_one) =
+            evaluate_duplicate_group(&only_iphone_missing_size)
+        else {
+            panic!("Expected Merge plan");
+        };
+        assert_eq!(plan_zero_one.winner.id, "renamed-2m");
+
+        // 5. Broken/un-thumbnailed (`thumbhash: None`) iPhone asset must NOT beat a healthy thumbnailed peer
+        let broken_thumb_iphone = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-iphone-broken-thumb".to_string(),
+            assets: vec![
+                make_heic("healthy-renamed", "20231025_141230.HEIC", Some(2_000_000), Some("valid"), false),
+                make_heic("broken-iphone", "IMG_9112.HEIC", Some(2_000_000), None, false),
+            ],
+        };
+        let DuplicateGroupEvaluation::Merge(plan_thumb) =
+            evaluate_duplicate_group(&broken_thumb_iphone)
+        else {
+            panic!("Expected Merge plan");
+        };
+        assert_eq!(plan_thumb.winner.id, "healthy-renamed");
+
+        // 6. Camera EXIF precedence: iPhone filename without camera EXIF must NOT beat renamed asset with EXIF
+        let cam_exif_precedence = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-iphone-cam-exif".to_string(),
+            assets: vec![
+                make_heic("renamed-with-cam", "20231025_141230.HEIC", Some(2_000_000), Some("t1"), true),
+                make_heic("iphone-no-cam", "IMG_9112.HEIC", Some(2_000_000), Some("t2"), false),
+            ],
+        };
+        let DuplicateGroupEvaluation::Merge(plan_cam) =
+            evaluate_duplicate_group(&cam_exif_precedence)
+        else {
+            panic!("Expected Merge plan");
+        };
+        assert_eq!(plan_cam.winner.id, "renamed-with-cam");
     }
 
     #[test]

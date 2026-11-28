@@ -48,7 +48,7 @@ TrueNAS SCALE 환경에 최적화된 **멀티 클라우드(네이버 MYBOX · Go
 2. **Immich 특정 앨범 → Nextcloud 원래 폴더 핀포인트 이동 (`stage_gdrive_to_album` → `album_to_nextcloud`)**
    - 1단계로 Google Drive 폴더 출신 이미지를 Immich 지정 앨범(기본 `to-nextcloud`)에 자동 수집하고, 사용자가 Immich에서 남길 사진만 앨범에서 제외한 뒤 2단계로 나머지 항목을 Nextcloud 원래 폴더 경로로 이동합니다.
 3. **Immich 중복 사진 스마트 병합 (`immich_duplicates`) + 비교 리포트 모달**
-   - 포맷 등급(`RAW > HEIC > PNG > JPG`)과 해상도(5% 이내 동등) 기준으로 최적 원본(Winner)을 보호하고, 촬영일·앨범·GPS·태그·설명·라이브포토 메타데이터를 통합한 뒤 패자(Loser)를 휴지통으로 이동합니다.
+   - 포맷 등급(`RAW > HEIC > PNG > JPG`)과 해상도(5% 이내 동등) 기준으로 최적 원본(Winner)을 보호하고, 품질·EXIF가 동등하고 용량 차이가 5% 이내인 경우 아이폰 원본 파일명(`IMG_1234.*`)을 우선 유지합니다. 촬영일·앨범·GPS·태그·설명·라이브포토 메타데이터를 통합한 뒤 패자(Loser)를 휴지통으로 이동합니다.
    - **다중 시각·안전 가드**: 연사 메타데이터 가드(촬영시각·연번 파일명), 0-시프트 8×8 국소 패치(`128×128`), 상위 2% 미세 변화(`p98_luma_diff`), 2차 고해상도 프리뷰 정밀 비교, 동영상 재생시간/썸네일 Fail-Closed, 스택 보호 가드를 통과한 항목만 자동 병합합니다.
    - 보류된 그룹은 **비교 리포트 모달**(`/data/duplicate_merge_report.json`)에서 썸네일을 좌우 비교한 뒤 단건 수동 병합하거나 Immich 중복 해제할 수 있습니다.
 4. **Immich 로딩 오류 자산 진단·복구 (`immich_broken_assets`) & 휴지통 `.MOV` 선별 복원 (`restore_trashed_movs`)**
