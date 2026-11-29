@@ -37,6 +37,10 @@ pub enum VerifyStatus {
         expected: i64,
         actual: i64,
     },
+    ChecksumMismatch {
+        expected: String,
+        actual: String,
+    },
     TargetError(String),
 }
 

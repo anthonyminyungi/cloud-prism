@@ -6426,3 +6426,443 @@ async fn test_merge_immich_duplicates_batch_circuit_breaker_row_mismatch_and_rep
         );
     }
 }
+
+#[tokio::test]
+async fn test_takeout_reconcile_ignore_merged_winners_and_nextcloud_sha1_checksum() {
+    use mybox_immich_sync::db::{FileRecord, FileUpsert};
+    use mybox_immich_sync::limiter::RateLimiter;
+    use mybox_immich_sync::takeout_reconcile::{
+        run_takeout_reconcile_with_options, TakeoutReconcileResolution, TakeoutReconcileVerdict,
+    };
+    use mybox_immich_sync::targets::nextcloud::NextcloudTarget;
+    use mybox_immich_sync::targets::{TargetProvider, VerifyStatus};
+    use sha1::{Digest, Sha1};
+    use std::fs::File;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use wiremock::matchers::{body_string_contains, header};
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    let mock_server = MockServer::start().await;
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("reconcile_strict.db");
+    let tmp_dir = temp_dir.path().join("tmp");
+    let takeout_dir = temp_dir.path().join("takeout");
+    std::fs::create_dir_all(&takeout_dir).unwrap();
+
+    let active_bytes = b"strict_active_photo_bytes_111";
+    let loser_bytes = b"strict_loser_photo_bytes_222";
+    let doc_same_bytes = b"SAME_CONTENT_16B";
+    let doc_diff_bytes = b"DIFF_CONTENT_16B";
+    let doc_nochecksum_bytes = b"NO_CHECKSUM_16BB";
+    assert_eq!(doc_same_bytes.len(), doc_diff_bytes.len());
+    assert_eq!(doc_same_bytes.len(), doc_nochecksum_bytes.len());
+
+    let sha_active = hex::encode(Sha1::digest(active_bytes));
+    let sha_doc_same = hex::encode(Sha1::digest(doc_same_bytes));
+    let sha_doc_remote_other = hex::encode(Sha1::digest(b"OTHER_REMOTE_16B"));
+
+    let zip_path = takeout_dir.join("takeout-strict-001.zip");
+    {
+        let f = File::create(&zip_path).unwrap();
+        let mut zip = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default();
+
+        zip.start_file("Takeout/Google 포토/Photos from 2024/active.jpg", opts)
+            .unwrap();
+        zip.write_all(active_bytes).unwrap();
+
+        zip.start_file(
+            "Takeout/Google 포토/Photos from 2024/previously_merged_loser.jpg",
+            opts,
+        )
+        .unwrap();
+        zip.write_all(loser_bytes).unwrap();
+
+        zip.start_file("Takeout/드라이브/Docs/doc_same.txt", opts)
+            .unwrap();
+        zip.write_all(doc_same_bytes).unwrap();
+
+        zip.start_file("Takeout/드라이브/Docs/doc_diff.txt", opts)
+            .unwrap();
+        zip.write_all(doc_diff_bytes).unwrap();
+
+        zip.start_file("Takeout/드라이브/Docs/doc_nochecksum.txt", opts)
+            .unwrap();
+        zip.write_all(doc_nochecksum_bytes).unwrap();
+
+        zip.finish().unwrap();
+    }
+
+    let db = CheckpointDB::connect(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    let loser_rid = "Takeout/Google 포토/Photos from 2024/previously_merged_loser.jpg";
+    db.upsert_files(&[FileUpsert {
+        source_type: "takeout".to_string(),
+        resource_id: loser_rid.to_string(),
+        name: "previously_merged_loser.jpg".to_string(),
+        parent_path: "/Photos from 2024".to_string(),
+        size: loser_bytes.len() as i64,
+        created_time: "2024-05-01T00:00:00Z".to_string(),
+        modified_time: "2024-05-01T00:00:00Z".to_string(),
+        target_type: "immich".to_string(),
+        sha1_hash: None,
+    }])
+    .await
+    .unwrap();
+    let winner_id = "11111111-1111-4111-8111-111111111111";
+    db.mark_file_uploaded(
+        "takeout",
+        loser_rid,
+        "old_winner_sha1",
+        winner_id,
+        "duplicate",
+    )
+    .await
+    .unwrap();
+    db.mark_file_deleted("takeout", loser_rid).await.unwrap();
+
+    // Empty Immich trash
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // Immich bulk-upload-check: only `active.jpg` SHA-1 exists in Immich
+    let sha_active_clone = sha_active.clone();
+    Mock::given(method("POST"))
+        .and(path("/api/assets/bulk-upload-check"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let mut results = Vec::new();
+            for item in body["assets"].as_array().unwrap() {
+                let id = item["id"].as_str().unwrap();
+                let checksum = item["checksum"].as_str().unwrap();
+                if checksum == sha_active_clone {
+                    results.push(json!({
+                        "id": id,
+                        "action": "reject",
+                        "assetId": "22222222-2222-4222-8222-222222222222",
+                        "reason": "duplicate"
+                    }));
+                } else {
+                    results.push(json!({ "id": id, "action": "accept" }));
+                }
+            }
+            ResponseTemplate::new(200).set_body_json(json!({ "results": results }))
+        })
+        .mount(&mock_server)
+        .await;
+
+    // Winner asset is ALIVE in Immich
+    Mock::given(method("GET"))
+        .and(path(format!("/api/assets/{}", winner_id)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": winner_id,
+            "isTrashed": false
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // Immich asset upload endpoint
+    let immich_uploads = Arc::new(AtomicUsize::new(0));
+    let immich_uploads_c = immich_uploads.clone();
+    Mock::given(method("POST"))
+        .and(path("/api/assets"))
+        .respond_with(move |_req: &wiremock::Request| {
+            immich_uploads_c.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(201).set_body_json(json!({
+                "id": "33333333-3333-4333-8333-333333333333",
+                "status": "created"
+            }))
+        })
+        .mount(&mock_server)
+        .await;
+
+    // Nextcloud PROPFIND must explicitly request `<oc:checksums/>` with XML Content-Type.
+    // Returns 3 identical-size docs:
+    //  - `doc_same.txt`: matching SHA-1 -> Present
+    //  - `doc_diff.txt`: different SHA-1 -> ChecksumMismatch (MissingNextcloud)
+    //  - `doc_nochecksum.txt`: omitted `<oc:checksums/>` -> size fallback -> Present
+    let propfind_xml = format!(
+        r#"<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+  <d:response>
+    <d:href>/remote.php/dav/files/ncuser/Backup/GoogleDrive/Docs/doc_same.txt</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getcontentlength>{len}</d:getcontentlength>
+        <oc:checksums><oc:checksum>SHA1:{same}</oc:checksum></oc:checksums>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/ncuser/Backup/GoogleDrive/Docs/doc_diff.txt</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getcontentlength>{len}</d:getcontentlength>
+        <oc:checksums><oc:checksum>SHA1:{diff}</oc:checksum></oc:checksums>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/ncuser/Backup/GoogleDrive/Docs/doc_nochecksum.txt</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getcontentlength>{len}</d:getcontentlength>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#,
+        len = doc_same_bytes.len(),
+        same = sha_doc_same,
+        diff = sha_doc_remote_other
+    );
+    let propfind_calls = Arc::new(AtomicUsize::new(0));
+    let propfind_calls_c = propfind_calls.clone();
+    Mock::given(method("PROPFIND"))
+        .and(path("/remote.php/dav/files/ncuser/Backup/GoogleDrive/Docs/"))
+        .and(header("content-type", "application/xml; charset=utf-8"))
+        .and(body_string_contains("<oc:checksums/>"))
+        .respond_with(move |_req: &wiremock::Request| {
+            propfind_calls_c.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(207).set_body_string(propfind_xml.clone())
+        })
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("MKCOL"))
+        .respond_with(ResponseTemplate::new(201))
+        .mount(&mock_server)
+        .await;
+
+    let nc_uploads = Arc::new(AtomicUsize::new(0));
+    let nc_uploads_c = nc_uploads.clone();
+    Mock::given(method("PUT"))
+        .and(path(
+            "/remote.php/dav/files/ncuser/Backup/GoogleDrive/Docs/doc_diff.txt",
+        ))
+        .respond_with(move |_req: &wiremock::Request| {
+            nc_uploads_c.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(201)
+        })
+        .mount(&mock_server)
+        .await;
+
+    // 0. Direct NextcloudTarget::inspect_exists_batch check:
+    //    - matching sha1_hash must NOT emit redundant `healed_sha1`
+    //    - missing sha1_hash emits `healed_sha1 = Some(remote_sha1)`
+    //    - mismatched sha1_hash emits `VerifyStatus::ChecksumMismatch`
+    let nc_target = NextcloudTarget::new(
+        mock_server.uri(),
+        "ncuser".to_string(),
+        "ncpass".to_string(),
+        "/Backup".to_string(),
+        RateLimiter::new(200.0, 0),
+    );
+    let probe_records = vec![
+        FileRecord {
+            source_type: "takeout".to_string(),
+            resource_id: "nc_same_matched".to_string(),
+            name: "doc_same.txt".to_string(),
+            parent_path: "/Docs".to_string(),
+            size: doc_same_bytes.len() as i64,
+            created_time: String::new(),
+            modified_time: String::new(),
+            target_type: "nextcloud".to_string(),
+            sha1_hash: Some(sha_doc_same.clone()),
+            remote_target_id: Some("/Backup/GoogleDrive/Docs/doc_same.txt".to_string()),
+            sync_result: None,
+            status: "UPLOADED".to_string(),
+            retry_count: 0,
+            error_msg: None,
+            updated_at: String::new(),
+        },
+        FileRecord {
+            source_type: "takeout".to_string(),
+            resource_id: "nc_same_missing_hash".to_string(),
+            name: "doc_same.txt".to_string(),
+            parent_path: "/Docs".to_string(),
+            size: doc_same_bytes.len() as i64,
+            created_time: String::new(),
+            modified_time: String::new(),
+            target_type: "nextcloud".to_string(),
+            sha1_hash: None,
+            remote_target_id: Some("/Backup/GoogleDrive/Docs/doc_same.txt".to_string()),
+            sync_result: None,
+            status: "UPLOADED".to_string(),
+            retry_count: 0,
+            error_msg: None,
+            updated_at: String::new(),
+        },
+        FileRecord {
+            source_type: "takeout".to_string(),
+            resource_id: "nc_diff_hash".to_string(),
+            name: "doc_diff.txt".to_string(),
+            parent_path: "/Docs".to_string(),
+            size: doc_diff_bytes.len() as i64,
+            created_time: String::new(),
+            modified_time: String::new(),
+            target_type: "nextcloud".to_string(),
+            sha1_hash: Some(hex::encode(Sha1::digest(doc_diff_bytes))),
+            remote_target_id: Some("/Backup/GoogleDrive/Docs/doc_diff.txt".to_string()),
+            sync_result: None,
+            status: "UPLOADED".to_string(),
+            retry_count: 0,
+            error_msg: None,
+            updated_at: String::new(),
+        },
+    ];
+    let probe_map = nc_target.inspect_exists_batch(&probe_records).await;
+    assert_eq!(
+        probe_map.get("nc_same_matched"),
+        Some(&VerifyStatus::Present {
+            healed_target_id: None,
+            healed_sha1: None,
+        }),
+        "unchanged Nextcloud SHA-1 must not trigger redundant DB heal writes"
+    );
+    assert_eq!(
+        probe_map.get("nc_same_missing_hash"),
+        Some(&VerifyStatus::Present {
+            healed_target_id: None,
+            healed_sha1: Some(sha_doc_same.clone()),
+        })
+    );
+    assert!(matches!(
+        probe_map.get("nc_diff_hash"),
+        Some(VerifyStatus::ChecksumMismatch { .. })
+    ));
+
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        tmp_dir: tmp_dir.to_str().unwrap().to_string(),
+        takeout_dir: takeout_dir.to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "test-key".to_string(),
+        nextcloud_url: mock_server.uri(),
+        nextcloud_user: "ncuser".to_string(),
+        nextcloud_app_password: "ncpass".to_string(),
+        nextcloud_base_dir: "/Backup".to_string(),
+        enable_nextcloud: true,
+        rate_limit_rps: 200.0,
+        max_retries: 0,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    // Reset PROPFIND scan counter after Step 0 direct probe
+    propfind_calls.store(0, Ordering::SeqCst);
+
+    // 1. Standard mode Dry-Run (`ignore_merged_winners = false`):
+    //    - `previously_merged_loser.jpg` is skipped via `covered_by_merged_winner`
+    //    - `doc_same.txt` (matching SHA-1) and `doc_nochecksum.txt` (size fallback) are present
+    //    - `doc_diff.txt` is caught by Nextcloud SHA-1 mismatch even though byte size matches
+    let missing_std =
+        run_takeout_reconcile_with_options(state.clone(), cfg.clone(), true, None, false)
+            .await
+            .unwrap();
+    assert_eq!(missing_std, 1, "only doc_diff.txt missing in standard mode");
+    assert_eq!(propfind_calls.load(Ordering::SeqCst), 1);
+
+    let std_rep = state
+        .takeout_reconcile_report
+        .read()
+        .await
+        .clone()
+        .unwrap();
+    assert!(!std_rep.ignore_merged_winners);
+    assert_eq!(std_rep.summary.already_in_immich, 1);
+    assert_eq!(std_rep.summary.covered_by_merged_winner, 1);
+    assert_eq!(std_rep.summary.missing_immich, 0);
+    assert_eq!(std_rep.summary.already_in_nextcloud, 2);
+    assert_eq!(std_rep.summary.missing_nextcloud, 1);
+    let nc_entry = std_rep
+        .entries
+        .iter()
+        .find(|e| e.name == "doc_diff.txt")
+        .unwrap();
+    assert_eq!(nc_entry.verdict, TakeoutReconcileVerdict::MissingNextcloud);
+    assert!(nc_entry.reason.contains("SHA-1"));
+
+    // 2. Strict exact-match mode Dry-Run (`ignore_merged_winners = true`):
+    //    - Must NOT skip `previously_merged_loser.jpg` via old winner mapping
+    let missing_strict =
+        run_takeout_reconcile_with_options(state.clone(), cfg.clone(), true, None, true)
+            .await
+            .unwrap();
+    assert_eq!(missing_strict, 2);
+    assert_eq!(propfind_calls.load(Ordering::SeqCst), 2);
+
+    let strict_dry_rep = state
+        .takeout_reconcile_report
+        .read()
+        .await
+        .clone()
+        .unwrap();
+    assert!(strict_dry_rep.ignore_merged_winners);
+    assert_eq!(strict_dry_rep.summary.already_in_immich, 1);
+    assert_eq!(strict_dry_rep.summary.covered_by_merged_winner, 0);
+    assert_eq!(strict_dry_rep.summary.missing_immich, 1);
+    assert_eq!(strict_dry_rep.summary.already_in_nextcloud, 2);
+    assert_eq!(strict_dry_rep.summary.missing_nextcloud, 1);
+
+    // 3. Strict exact-match mode Execute (`ignore_merged_winners = true`, `dry_run = false`):
+    //    - Must reuse the matching strict-mode Dry-Run report (0 extra scan PROPFIND calls!)
+    //    - Must upload BOTH `previously_merged_loser.jpg` (Immich) AND `doc_diff.txt` (Nextcloud)
+    let uploaded_strict =
+        run_takeout_reconcile_with_options(state.clone(), cfg.clone(), false, None, true)
+            .await
+            .unwrap();
+    assert_eq!(uploaded_strict, 2);
+    assert_eq!(
+        propfind_calls.load(Ordering::SeqCst),
+        2,
+        "Step 2 in strict mode must reuse the matching strict Dry-Run report without re-scanning"
+    );
+    assert_eq!(immich_uploads.load(Ordering::SeqCst), 1);
+    assert_eq!(nc_uploads.load(Ordering::SeqCst), 1);
+
+    let strict_rep = state
+        .takeout_reconcile_report
+        .read()
+        .await
+        .clone()
+        .unwrap();
+    assert!(strict_rep.ignore_merged_winners);
+    assert_eq!(strict_rep.summary.already_in_immich, 1);
+    assert_eq!(strict_rep.summary.covered_by_merged_winner, 0);
+    assert_eq!(strict_rep.summary.uploaded_immich, 1);
+    assert_eq!(strict_rep.summary.already_in_nextcloud, 2);
+    assert_eq!(strict_rep.summary.uploaded_nextcloud, 1);
+    assert_eq!(strict_rep.summary.missing_immich, 0);
+    assert_eq!(strict_rep.summary.missing_nextcloud, 0);
+    assert!(strict_rep.entries.iter().any(|e| {
+        e.name == "previously_merged_loser.jpg"
+            && e.verdict == TakeoutReconcileVerdict::MissingImmich
+            && e.resolution == TakeoutReconcileResolution::Uploaded
+    }));
+
+    // 4. Verify mode mismatch cache isolation: running Step 2 in standard mode (`ignore_merged_winners = false`)
+    //    must NOT reuse the strict-mode cached report (triggers a fresh scan -> `propfind_calls` becomes 3).
+    let _ = run_takeout_reconcile_with_options(state.clone(), cfg, false, None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        propfind_calls.load(Ordering::SeqCst),
+        3,
+        "mode mismatch between cached strict report and standard execute must force a fresh scan"
+    );
+}

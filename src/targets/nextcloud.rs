@@ -23,6 +23,12 @@ const WEBDAV_PREFIX: &str = "/remote.php/dav/files";
 const HEADER_MTIME: &str = "X-OC-MTime";
 const HEADER_DEPTH: &str = "Depth";
 const MAX_ERR_BODY_CHARS: usize = 200;
+const PROPFIND_BODY_WITH_CHECKSUMS: &str = concat!(
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+    "<d:propfind xmlns:d=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">",
+    "<d:prop><d:resourcetype/><d:getcontentlength/><oc:checksums/></d:prop>",
+    "</d:propfind>"
+);
 
 fn truncate_dav_err(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -204,7 +210,32 @@ fn has_xml_tag(xml: &str, local_name: &str) -> bool {
     find_open_tag(&lower, 0, local_name).is_some()
 }
 
-pub fn parse_webdav_propfind_entries(xml: &str) -> HashMap<String, (bool, Option<i64>)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebdavPropfindEntry {
+    pub is_collection: bool,
+    pub content_length: Option<i64>,
+    pub sha1_checksum: Option<String>,
+}
+
+fn extract_sha1_from_checksums_xml(propstat_xml: &str) -> Option<String> {
+    for checksum_block in extract_xml_blocks(propstat_xml, "checksum") {
+        let text = unescape_xml(checksum_block);
+        for token in text.split_whitespace() {
+            if let Some((alg, hex_val)) = token.split_once(':') {
+                let clean_hex = hex_val.trim();
+                if alg.trim().eq_ignore_ascii_case("sha1")
+                    && clean_hex.len() == 40
+                    && clean_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Some(clean_hex.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_webdav_propfind_entries_detailed(xml: &str) -> HashMap<String, WebdavPropfindEntry> {
     let mut entries = HashMap::new();
     for resp_block in extract_xml_blocks(xml, "response") {
         let Some(raw_href) = extract_first_tag_text(resp_block, "href") else {
@@ -220,6 +251,7 @@ pub fn parse_webdav_propfind_entries(xml: &str) -> HashMap<String, (bool, Option
 
         let mut is_collection = false;
         let mut content_length: Option<i64> = None;
+        let mut sha1_checksum: Option<String> = None;
         let mut had_ok_propstat = false;
 
         for ps in slices {
@@ -237,13 +269,30 @@ pub fn parse_webdav_propfind_entries(xml: &str) -> HashMap<String, (bool, Option
                     content_length = Some(parsed);
                 }
             }
+            if sha1_checksum.is_none() {
+                sha1_checksum = extract_sha1_from_checksums_xml(ps);
+            }
         }
 
         if had_ok_propstat {
-            entries.insert(norm_href, (is_collection, content_length));
+            entries.insert(
+                norm_href,
+                WebdavPropfindEntry {
+                    is_collection,
+                    content_length,
+                    sha1_checksum,
+                },
+            );
         }
     }
     entries
+}
+
+pub fn parse_webdav_propfind_entries(xml: &str) -> HashMap<String, (bool, Option<i64>)> {
+    parse_webdav_propfind_entries_detailed(xml)
+        .into_iter()
+        .map(|(k, v)| (k, (v.is_collection, v.content_length)))
+        .collect()
 }
 
 pub struct NextcloudTarget {
@@ -589,6 +638,7 @@ impl NextcloudTarget {
             VerifyStatus::Present { .. } => Ok(true),
             VerifyStatus::MissingOnTarget
             | VerifyStatus::SizeMismatch { .. }
+            | VerifyStatus::ChecksumMismatch { .. }
             | VerifyStatus::TrashedOnTarget => Ok(false),
             VerifyStatus::TargetError(msg) => Err(anyhow!(msg)),
         }
@@ -785,6 +835,11 @@ impl TargetProvider for NextcloudTarget {
                         .send_with_retry(|| {
                             self.authed_request(propfind.clone(), &dir_url, cookie.as_deref())
                                 .header(HEADER_DEPTH, "1")
+                                .header(
+                                    reqwest::header::CONTENT_TYPE,
+                                    "application/xml; charset=utf-8",
+                                )
+                                .body(PROPFIND_BODY_WITH_CHECKSUMS)
                         })
                         .await
                     {
@@ -802,13 +857,13 @@ impl TargetProvider for NextcloudTarget {
 
                     if status.as_u16() == 207 {
                         let xml = resp.text().await.unwrap_or_default();
-                        let entries = parse_webdav_propfind_entries(&xml);
+                        let entries = parse_webdav_propfind_entries_detailed(&xml);
                         if !entries.is_empty() {
-                            let mut by_rel_path: HashMap<&str, (bool, Option<i64>)> =
+                            let mut by_rel_path: HashMap<&str, &WebdavPropfindEntry> =
                                 HashMap::with_capacity(entries.len());
                             for (href, meta) in &entries {
                                 if let Some(rel) = strip_dav_user_prefix(href) {
-                                    by_rel_path.insert(rel, *meta);
+                                    by_rel_path.insert(rel, meta);
                                 }
                             }
                             return group
@@ -816,29 +871,55 @@ impl TargetProvider for NextcloudTarget {
                                 .map(|f| {
                                     let rp = f.remote_target_id.as_deref().unwrap_or("").trim();
                                     let expected_href = normalize_href_path(&self.dav_url(rp));
-                                    let matched = entries.get(&expected_href).copied().or_else(|| {
+                                    let matched = entries.get(&expected_href).or_else(|| {
                                         let rel_rp = rp.trim_start_matches('/');
                                         by_rel_path.get(rel_rp).copied()
                                     });
+                                    let expected_sha1 = f
+                                        .sha1_hash
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| {
+                                            s.len() == 40
+                                                && s.bytes().all(|b| b.is_ascii_hexdigit())
+                                        })
+                                        .map(str::to_ascii_lowercase);
                                     let st = match matched {
-                                        Some((false, Some(actual_len))) => {
-                                            if f.size > 0 && actual_len != f.size {
-                                                VerifyStatus::SizeMismatch {
-                                                    expected: f.size,
-                                                    actual: actual_len,
-                                                }
-                                            } else {
-                                                VerifyStatus::Present {
-                                                    healed_target_id: None,
-                                                    healed_sha1: None,
+                                        Some(meta) if !meta.is_collection => {
+                                            if let Some(actual_len) = meta.content_length {
+                                                if f.size > 0 && actual_len != f.size {
+                                                    return (
+                                                        f.resource_id,
+                                                        VerifyStatus::SizeMismatch {
+                                                            expected: f.size,
+                                                            actual: actual_len,
+                                                        },
+                                                    );
                                                 }
                                             }
+                                            if let (Some(exp_sha1), Some(remote_sha1)) =
+                                                (expected_sha1.as_deref(), meta.sha1_checksum.as_deref())
+                                            {
+                                                if remote_sha1 != exp_sha1 {
+                                                    return (
+                                                        f.resource_id,
+                                                        VerifyStatus::ChecksumMismatch {
+                                                            expected: exp_sha1.to_string(),
+                                                            actual: remote_sha1.to_string(),
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                            let healed_sha1 = meta
+                                                .sha1_checksum
+                                                .clone()
+                                                .filter(|sh| expected_sha1.as_deref() != Some(sh.as_str()));
+                                            VerifyStatus::Present {
+                                                healed_target_id: None,
+                                                healed_sha1,
+                                            }
                                         }
-                                        Some((false, None)) => VerifyStatus::Present {
-                                            healed_target_id: None,
-                                            healed_sha1: None,
-                                        },
-                                        Some((true, _)) | None => VerifyStatus::MissingOnTarget,
+                                        _ => VerifyStatus::MissingOnTarget,
                                     };
                                     (f.resource_id, st)
                                 })
@@ -955,6 +1036,76 @@ mod tests {
         assert_eq!(
             parsed.get("/remote.php/dav/files/ncuser/MyBox/2023 여행/broken.txt"),
             None
+        );
+    }
+
+    #[test]
+    fn test_parse_webdav_propfind_entries_detailed_extracts_sha1_checksums() {
+        let xml = r#"<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+  <d:response>
+    <d:href>/remote.php/dav/files/ncuser/GoogleDrive/doc_ok.txt</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getcontentlength>12</d:getcontentlength>
+        <oc:checksums>
+          <oc:checksum>MD5:00112233445566778899aabbccddeeff SHA1:A94A8FE5CCB19BA61C4C0873D391E987982FBBD3</oc:checksum>
+        </oc:checksums>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/ncuser/GoogleDrive/doc_nochecksum.txt</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getcontentlength>34</d:getcontentlength>
+        <oc:checksums/>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/remote.php/dav/files/ncuser/GoogleDrive/doc_badhex.txt</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:resourcetype/>
+        <d:getcontentlength>56</d:getcontentlength>
+        <oc:checksums>
+          <oc:checksum>SHA1:not_a_valid_sha1</oc:checksum>
+        </oc:checksums>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+
+        let parsed = parse_webdav_propfind_entries_detailed(xml);
+        assert_eq!(
+            parsed.get("/remote.php/dav/files/ncuser/GoogleDrive/doc_ok.txt"),
+            Some(&WebdavPropfindEntry {
+                is_collection: false,
+                content_length: Some(12),
+                sha1_checksum: Some("a94a8fe5ccb19ba61c4c0873d391e987982fbbd3".to_string()),
+            })
+        );
+        assert_eq!(
+            parsed.get("/remote.php/dav/files/ncuser/GoogleDrive/doc_nochecksum.txt"),
+            Some(&WebdavPropfindEntry {
+                is_collection: false,
+                content_length: Some(34),
+                sha1_checksum: None,
+            })
+        );
+        assert_eq!(
+            parsed.get("/remote.php/dav/files/ncuser/GoogleDrive/doc_badhex.txt"),
+            Some(&WebdavPropfindEntry {
+                is_collection: false,
+                content_length: Some(56),
+                sha1_checksum: None,
+            })
         );
     }
 }

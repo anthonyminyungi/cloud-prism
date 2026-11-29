@@ -93,6 +93,8 @@ pub struct TakeoutReconcileReport {
     pub is_complete: bool,
     #[serde(default)]
     pub enable_nextcloud: bool,
+    #[serde(default)]
+    pub ignore_merged_winners: bool,
     pub zip_signatures: Vec<ZipSignatureDto>,
     pub summary: TakeoutReconcileSummary,
     pub entries: Vec<TakeoutReconcileEntry>,
@@ -187,7 +189,7 @@ pub async fn run_takeout_reconcile(
     config: AppConfig,
     dry_run: bool,
 ) -> Result<u64> {
-    run_takeout_reconcile_with_limit(state, config, dry_run, None).await
+    run_takeout_reconcile_with_options(state, config, dry_run, None, false).await
 }
 
 pub async fn run_takeout_reconcile_with_limit(
@@ -195,6 +197,16 @@ pub async fn run_takeout_reconcile_with_limit(
     config: AppConfig,
     dry_run: bool,
     limit: Option<u64>,
+) -> Result<u64> {
+    run_takeout_reconcile_with_options(state, config, dry_run, limit, false).await
+}
+
+pub async fn run_takeout_reconcile_with_options(
+    state: Arc<AppState>,
+    config: AppConfig,
+    dry_run: bool,
+    limit: Option<u64>,
+    ignore_merged_winners: bool,
 ) -> Result<u64> {
     if config.immich_url.trim().is_empty() || config.immich_api_key.trim().is_empty() {
         return Err(anyhow!(
@@ -212,10 +224,11 @@ pub async fn run_takeout_reconcile_with_limit(
     }
 
     let current_sigs = compute_zip_signatures(&takeout_dir)?;
-    let mode_tag = if dry_run {
-        "Takeout 누락 점검 Dry-Run"
-    } else {
-        "Takeout 누락 안전 보충"
+    let mode_tag = match (dry_run, ignore_merged_winners) {
+        (true, true) => "Takeout 순수 실물 대조 Dry-Run",
+        (false, true) => "Takeout 순수 실물 누락 보충",
+        (true, false) => "Takeout 누락 점검 Dry-Run",
+        (false, false) => "Takeout 누락 안전 보충",
     };
 
     let target_limiter =
@@ -234,8 +247,8 @@ pub async fn run_takeout_reconcile_with_limit(
         target_limiter,
     );
 
-    // Step 2 fast-path: if a saved complete Dry-Run report matches current ZIP signatures and target config,
-    // reuse its pending/failed missing entries without re-hashing 250GB of ZIPs!
+    // Step 2 fast-path: if a saved complete Dry-Run report matches current ZIP signatures, target config,
+    // and strictness mode, reuse its pending/failed missing entries without re-hashing 250GB of ZIPs!
     let normalized_immich_url = config.immich_url.trim_end_matches('/');
     let cached_report = if !dry_run && limit.is_none() {
         let guard = state.takeout_reconcile_report.read().await;
@@ -246,6 +259,7 @@ pub async fn run_takeout_reconcile_with_limit(
                     && rep.zip_signatures == current_sigs
                     && rep.immich_url == normalized_immich_url
                     && rep.enable_nextcloud == config.enable_nextcloud
+                    && rep.ignore_merged_winners == ignore_merged_winners
             })
             .cloned()
     } else {
@@ -293,6 +307,7 @@ pub async fn run_takeout_reconcile_with_limit(
             current_sigs,
             mode_tag,
             limit,
+            ignore_merged_winners,
         )
         .await?
     };
@@ -526,6 +541,7 @@ async fn scan_takeout_for_reconcile(
     zip_signatures: Vec<ZipSignatureDto>,
     mode_tag: &str,
     limit: Option<u64>,
+    ignore_merged_winners: bool,
 ) -> Result<TakeoutReconcileReport> {
     let provider = GoogleTakeoutProvider::new(takeout_dir);
     let archive_index = tokio::task::spawn_blocking(move || provider.get_or_build_index())
@@ -617,7 +633,7 @@ async fn scan_takeout_for_reconcile(
                             }
                         }
 
-                        let (entry_name, filename, parent_path, raw_size, ts) = {
+                        let (entry_name, filename, parent_path, ts) = {
                             let Ok(zf) = archive.by_index_raw(i) else {
                                 continue;
                             };
@@ -647,7 +663,7 @@ async fn scan_takeout_for_reconcile(
                                 .map(normalize_takeout_parent_path)
                                 .unwrap_or_else(|| "/".to_string());
                             let ts = zip_datetime_to_rfc3339(zf.last_modified());
-                            (entry_name, filename, parent, zf.size() as i64, ts)
+                            (entry_name, filename, parent, ts)
                         };
 
                         let target_type = if db_nc_ref.contains(&entry_name) {
@@ -663,7 +679,7 @@ async fn scan_takeout_for_reconcile(
                             }
                         };
 
-                        let (sha1_hash, final_size) = if target_type == TargetType::Immich {
+                        let (sha1_hash, final_size) = {
                             let mut zf = archive.by_index(i)?;
                             let mut hasher = Sha1::new();
                             let mut total = 0i64;
@@ -676,8 +692,6 @@ async fn scan_takeout_for_reconcile(
                                 total += n as i64;
                             }
                             (hex::encode(hasher.finalize()), total)
-                        } else {
-                            (String::new(), raw_size)
                         };
 
                         let has_sidecar = target_type == TargetType::Immich
@@ -790,7 +804,7 @@ async fn scan_takeout_for_reconcile(
                     created_time: c.created_time.clone(),
                     modified_time: c.modified_time.clone(),
                     target_type: TargetType::Nextcloud.as_str().to_string(),
-                    sha1_hash: None,
+                    sha1_hash: (!c.sha1_hash.is_empty()).then_some(c.sha1_hash.clone()),
                     remote_target_id: Some(remote_path),
                     sync_result: None,
                     status: "UPLOADED".to_string(),
@@ -825,8 +839,23 @@ async fn scan_takeout_for_reconcile(
                         reason: format!("Nextcloud 조회 오류: {}", err),
                     });
                 }
-                _ => {
+                other => {
                     summary.missing_nextcloud += 1;
+                    let reason = match other {
+                        Some(VerifyStatus::SizeMismatch { expected, actual }) => format!(
+                            "Nextcloud 대상 경로의 파일 크기가 다름 ({}B ≠ {}B) — 보충 업로드 대상",
+                            expected, actual
+                        ),
+                        Some(VerifyStatus::ChecksumMismatch { expected, actual }) => {
+                            let exp_short: String = expected.chars().take(8).collect();
+                            let act_short: String = actual.chars().take(8).collect();
+                            format!(
+                                "Nextcloud 대상 경로의 파일 SHA-1 해시가 다름 ({} ≠ {}) — 보충 업로드 대상",
+                                exp_short, act_short
+                            )
+                        }
+                        _ => "Nextcloud 대상 경로에 파일이 존재하지 않음".to_string(),
+                    };
                     entries.push(TakeoutReconcileEntry {
                         resource_id: c.resource_id,
                         zip_name: c.zip_name,
@@ -840,7 +869,7 @@ async fn scan_takeout_for_reconcile(
                         verdict: TakeoutReconcileVerdict::MissingNextcloud,
                         resolution: TakeoutReconcileResolution::Pending,
                         immich_asset_id: None,
-                        reason: "Nextcloud 대상 경로에 파일이 존재하지 않음".to_string(),
+                        reason,
                     });
                 }
             }
@@ -934,18 +963,23 @@ async fn scan_takeout_for_reconcile(
                         }
                     }
                     None => {
-                        // Not in Immich by SHA-1; collect ALL unique DB remapped winner / prior asset IDs across group copies
+                        // Not in Immich by SHA-1; in strict exact-match mode (`ignore_merged_winners`),
+                        // never trust prior DB winner remappings so every byte-exact missing photo is recovered.
                         let mut candidate_winner_ids = Vec::new();
-                        for rid in &group.all_resource_ids {
-                            if let Some(wid) = db_by_resource.get(rid).and_then(|r| {
-                                is_valid_immich_asset_id_candidate(r.remote_target_id.as_deref())
-                            }) {
-                                let wid_str = wid.to_string();
-                                if !candidate_winner_ids.contains(&wid_str) {
-                                    candidate_winner_ids.push(wid_str.clone());
-                                }
-                                if seen_winner_ids.insert(wid_str.clone()) {
-                                    unique_winner_ids.push(wid_str);
+                        if !ignore_merged_winners {
+                            for rid in &group.all_resource_ids {
+                                if let Some(wid) = db_by_resource.get(rid).and_then(|r| {
+                                    is_valid_immich_asset_id_candidate(
+                                        r.remote_target_id.as_deref(),
+                                    )
+                                }) {
+                                    let wid_str = wid.to_string();
+                                    if !candidate_winner_ids.contains(&wid_str) {
+                                        candidate_winner_ids.push(wid_str.clone());
+                                    }
+                                    if seen_winner_ids.insert(wid_str.clone()) {
+                                        unique_winner_ids.push(wid_str);
+                                    }
                                 }
                             }
                         }
@@ -1032,7 +1066,10 @@ async fn scan_takeout_for_reconcile(
                 }
 
                 summary.missing_immich += 1;
-                let reason = if !candidate_winner_ids.is_empty() {
+                let reason = if ignore_merged_winners {
+                    "Immich 활성 사진첩에 동일 SHA-1 실물 원본 미존재 (이전 중복 승자 매핑 무시) — 보충 업로드 대상"
+                        .to_string()
+                } else if !candidate_winner_ids.is_empty() {
                     "Immich 활성 사진첩에 원본 및 이전 병합 승자 모두 미존재 — 보충 업로드 대상"
                         .to_string()
                 } else {
@@ -1062,6 +1099,7 @@ async fn scan_takeout_for_reconcile(
         immich_url: config.immich_url.trim_end_matches('/').to_string(),
         is_complete: limit.is_none() && !state.is_stopping(),
         enable_nextcloud: config.enable_nextcloud,
+        ignore_merged_winners,
         zip_signatures,
         summary,
         entries,

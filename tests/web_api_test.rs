@@ -119,6 +119,8 @@ async fn test_web_dashboard_connection_and_job_lifecycle() {
     assert!(html.contains("id=\"btnCleanupTakeoutZips\""));
     assert!(html.contains("id=\"takeoutWarningsBox\""));
     assert!(html.contains("id=\"takeoutReconcileModal\""));
+    assert!(html.contains("id=\"chkTakeoutIgnoreMergedWinners\""));
+    assert!(html.contains("executeTakeoutReconcileFromModal"));
     assert!(html.contains("openTakeoutReconcileModal"));
     assert!(html.contains("restoreTakeoutTrashAsset"));
     assert!(html.contains("data-filename=\"${escapeHtml(a.name)}\""));
@@ -1259,4 +1261,145 @@ async fn test_immich_db_connection_verify_disabled_and_repair_sync_preflight() {
     );
 
     listener_task.abort();
+}
+
+#[tokio::test]
+async fn test_takeout_reconcile_api_passes_ignore_merged_winners_and_reports_status() {
+    use std::fs::File;
+    use std::io::Write;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    let mock_server = MockServer::start().await;
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("web_reconcile_strict.db");
+    let takeout_dir = temp.path().join("takeout");
+    let tmp_dir = temp.path().join("tmp");
+    std::fs::create_dir_all(&takeout_dir).unwrap();
+
+    // Create a minimal Takeout ZIP with 1 photo
+    let zip_path = takeout_dir.join("takeout-web-001.zip");
+    {
+        let f = File::create(&zip_path).unwrap();
+        let mut zip = ZipWriter::new(f);
+        zip.start_file(
+            "Takeout/Google 포토/Photos from 2024/sample.jpg",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"web_api_strict_photo_bytes").unwrap();
+        zip.finish().unwrap();
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/assets/bulk-upload-check"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{
+                "id": "Takeout/Google 포토/Photos from 2024/sample.jpg",
+                "action": "accept"
+            }]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let db = CheckpointDB::connect(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        tmp_dir: tmp_dir.to_str().unwrap().to_string(),
+        takeout_dir: takeout_dir.to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "test-key".to_string(),
+        enable_nextcloud: false,
+        rate_limit_rps: 200.0,
+        max_retries: 0,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg);
+    let app = build_router(state.clone());
+
+    let start_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/jobs/repair")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "mode": "takeout_reconcile",
+                        "dry_run": true,
+                        "ignore_merged_winners": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::ACCEPTED);
+
+    // Wait for background repair job to return to Idle
+    for _ in 0..100 {
+        if *state.job_state.read().await == JobState::Idle {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(*state.job_state.read().await, JobState::Idle);
+
+    // GET /api/status must expose `takeout_info.reconcile_ignore_merged_winners == true`
+    let status_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_json: Value = serde_json::from_slice(
+        &to_bytes(status_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        status_json["takeout_info"]["reconcile_ignore_merged_winners"],
+        true
+    );
+    assert_eq!(
+        status_json["takeout_info"]["reconcile_summary"]["missing_immich"],
+        1
+    );
+
+    // GET /api/takeout/reconcile-report must also carry `ignore_merged_winners == true`
+    let rep_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/takeout/reconcile-report")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep_resp.status(), StatusCode::OK);
+    let rep_json: Value = serde_json::from_slice(
+        &to_bytes(rep_resp.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rep_json["report"]["ignore_merged_winners"], true);
 }

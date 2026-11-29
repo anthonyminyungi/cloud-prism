@@ -8,7 +8,7 @@ use mybox_immich_sync::pipeline::{
     run_repair_nextcloud_anomalies_with_limit, spawn_auto_sync_scheduler, SyncPipeline,
 };
 use mybox_immich_sync::state::AppState;
-use mybox_immich_sync::takeout_reconcile::run_takeout_reconcile_with_limit;
+use mybox_immich_sync::takeout_reconcile::run_takeout_reconcile_with_options;
 use mybox_immich_sync::trash_audit::run_audit_immich_trash_with_limit;
 use mybox_immich_sync::web::{build_router, verify_all_configured};
 use std::net::SocketAddr;
@@ -75,6 +75,8 @@ enum Commands {
         audit_trash: bool,
         #[arg(long, default_value_t = false)]
         reconcile_takeout: bool,
+        #[arg(long, default_value_t = false, requires = "reconcile_takeout")]
+        ignore_merged_winners: bool,
         #[arg(long, default_value_t = false)]
         dry_run: bool,
         #[arg(long)]
@@ -217,6 +219,7 @@ async fn main() -> Result<()> {
             merge_duplicates,
             audit_trash,
             reconcile_takeout,
+            ignore_merged_winners,
             dry_run,
             limit,
         } => {
@@ -234,17 +237,23 @@ async fn main() -> Result<()> {
                 .await;
 
             let res: Result<(u64, String)> = if reconcile_takeout {
-                run_takeout_reconcile_with_limit(state.clone(), cfg, dry_run, limit)
-                    .await
-                    .map(|count| {
-                        (
-                            count,
-                            format!(
-                                "Takeout reconcile (dry_run={}) completed: count={}",
-                                dry_run, count
-                            ),
-                        )
-                    })
+                run_takeout_reconcile_with_options(
+                    state.clone(),
+                    cfg,
+                    dry_run,
+                    limit,
+                    ignore_merged_winners,
+                )
+                .await
+                .map(|count| {
+                    (
+                        count,
+                        format!(
+                            "Takeout reconcile (dry_run={}, ignore_merged_winners={}) completed: count={}",
+                            dry_run, ignore_merged_winners, count
+                        ),
+                    )
+                })
             } else if audit_trash {
                 run_audit_immich_trash_with_limit(state.clone(), cfg, dry_run, limit)
                     .await

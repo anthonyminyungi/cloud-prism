@@ -1784,7 +1784,7 @@
           <span id="takeoutReconcileModalTimestamp" class="audit-modal-timestamp num"></span>
         </div>
         <div class="action-toolbar">
-          <button id="btnModalTakeoutReconcileExec" class="btn btn-primary" onclick="startRepairJob('takeout_reconcile', false)">2단계: 누락분만 안전 보충</button>
+          <button id="btnModalTakeoutReconcileExec" class="btn btn-primary" onclick="executeTakeoutReconcileFromModal()">2단계: 누락분만 안전 보충</button>
           <button id="btnReloadTakeoutReconcile" class="btn" onclick="reloadTakeoutReconcileReport()">새로고침</button>
           <button id="btnCloseTakeoutReconcileModal" class="btn btn-ghost" onclick="closeTakeoutReconcileModal()" aria-label="리포트 팝업 닫기">닫기 (Esc)</button>
         </div>
@@ -2743,10 +2743,18 @@
           : `폴더 ${s.scanned_folders || 0}개 · ${formatBytes(s.pending_bytes)}`;
 
         const recSummary = src === 'takeout' ? takeoutInfo.reconcile_summary : null;
+        const recIgnoreWinners = src === 'takeout' ? Boolean(takeoutInfo.reconcile_ignore_merged_winners) : false;
         const hasTakeoutHistory = src === 'takeout' && ((s.total_files || 0) > 0 || (s.deleted_files || 0) > 0);
         const takeoutReconcileFooter = src === 'takeout' ? `
           <div style="padding:12px 16px;border-top:1px solid var(--border);background:var(--surface-subtle);">
-            ${hasTakeoutHistory ? `<div style="font-size:12px;color:var(--warn);margin-bottom:8px;">이전 Takeout 이력이 있습니다. 재업로드·재처리 시 중복 부활을 막으려면 아래 <strong>[1단계: 누락 점검] → [2단계: 누락분만 안전 보충]</strong>을 권장합니다.</div>` : ''}
+            ${hasTakeoutHistory ? `<div style="font-size:12px;color:var(--warn);margin-bottom:8px;">이전 Takeout 이력이 있습니다. 재업로드·재처리 시 아래 <strong>[1단계: 누락 점검] → [2단계: 누락분만 안전 보충]</strong>을 권장합니다. 과거 느슨한 중복 병합으로 사라진 사진까지 순수 SHA-1 기준으로 복구하려면 아래 <strong>순수 실물 대조</strong> 옵션을 체크하세요.</div>` : ''}
+            <label style="display:flex;align-items:flex-start;gap:8px;font-size:12px;color:var(--text);margin-bottom:10px;cursor:pointer;">
+              <input id="chkTakeoutIgnoreMergedWinners" type="checkbox" ${takeoutReconcileIgnoreWinners ? 'checked' : ''} ${disAttr} onchange="setTakeoutReconcileIgnoreWinners(this.checked)" style="margin-top:2px;">
+              <span>
+                <strong>이전 중복 승자 매핑 무시 (순수 실물 SHA-1 대조)</strong>
+                <span style="display:block;font-size:11.5px;color:var(--muted);margin-top:2px;">과거 DB의 중복 승자 기록을 신뢰하지 않고, Immich 활성 사진첩에 동일 SHA-1 실물이 없을 때만 누락으로 판정·재업로드합니다 (Nextcloud는 경로·크기 및 서버 제공 시 SHA-1 대조).</span>
+              </span>
+            </label>
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
                 <button id="btnTakeoutReconcileDryRun" class="btn" ${disAttr} onclick="startRepairJob('takeout_reconcile', true)">1단계: 누락 점검 (Dry-Run)</button>
@@ -2755,9 +2763,9 @@
               </div>
               ${recSummary ? `
                 <div class="num" style="font-size:11.5px;color:var(--muted);">
-                  활성 ${recSummary.already_in_immich || 0} · 승자생존 ${recSummary.covered_by_merged_winner || 0} · 휴지통 주의 ${recSummary.in_immich_trash || 0} · 누락 ${(recSummary.missing_immich || 0) + (recSummary.missing_nextcloud || 0)} · 보충 ${(recSummary.uploaded_immich || 0) + (recSummary.uploaded_nextcloud || 0)}${(recSummary.failed || 0) > 0 ? ` · 실패 ${recSummary.failed}` : ''}
+                  ${recIgnoreWinners ? '[순수 실물 대조] ' : ''}활성 ${recSummary.already_in_immich || 0} · 승자생존 ${recSummary.covered_by_merged_winner || 0} · 휴지통 주의 ${recSummary.in_immich_trash || 0} · 누락 ${(recSummary.missing_immich || 0) + (recSummary.missing_nextcloud || 0)} · 보충 ${(recSummary.uploaded_immich || 0) + (recSummary.uploaded_nextcloud || 0)}${(recSummary.failed || 0) > 0 ? ` · 실패 ${recSummary.failed}` : ''}
                 </div>
-              ` : '<div style="font-size:11.5px;color:var(--subtle);">ZIP SHA-1과 Immich 활성/휴지통·중복승자·Nextcloud를 직접 대조합니다.</div>'}
+              ` : '<div style="font-size:11.5px;color:var(--subtle);">ZIP SHA-1과 Immich 활성/휴지통·Nextcloud(크기/SHA-1)를 직접 대조합니다.</div>'}
             </div>
           </div>
         ` : '';
@@ -3123,14 +3131,20 @@
       fetchStatus();
     }
 
-    async function startRepairJob(mode, dryRun = false, overrideLimit = undefined) {
+    async function startRepairJob(mode, dryRun = false, overrideLimit = undefined, extraOptions = {}) {
       const albumInput = document.getElementById('repairAlbumInput');
       const album_name = (albumInput && albumInput.value ? albumInput.value.trim() : 'to-nextcloud') || 'to-nextcloud';
       const limit = overrideLimit !== undefined ? overrideLimit : getSelectedSampleLimit();
+      const payload = { mode, album_name, dry_run: Boolean(dryRun), limit };
+      if (mode === 'takeout_reconcile') {
+        payload.ignore_merged_winners = (extraOptions && typeof extraOptions.ignore_merged_winners === 'boolean')
+          ? extraOptions.ignore_merged_winners
+          : Boolean(takeoutReconcileIgnoreWinners);
+      }
       const res = await fetch('/api/jobs/repair', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode, album_name, dry_run: Boolean(dryRun), limit })
+        body: JSON.stringify(payload)
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -4370,15 +4384,41 @@
     let takeoutReconcileSummaryKey = '';
     let takeoutReconcileLoadedKey = '';
     let takeoutReconcileActionError = '';
+    let takeoutReconcileIgnoreWinners = false;
+    let takeoutReconcileIgnoreWinnersTouched = false;
+    let takeoutReconcileReloading = false;
+
+    function updateModalTakeoutExecButton(isIdle) {
+      const execBtn = document.getElementById('btnModalTakeoutReconcileExec');
+      if (execBtn) execBtn.disabled = !isIdle || takeoutReconcileReloading;
+    }
+
+    function setTakeoutReconcileIgnoreWinners(checked) {
+      takeoutReconcileIgnoreWinners = Boolean(checked);
+      takeoutReconcileIgnoreWinnersTouched = true;
+    }
+
+    function executeTakeoutReconcileFromModal() {
+      if (takeoutReconcileReloading) return;
+      const useIgnoreWinners = takeoutReconcileReport
+        ? Boolean(takeoutReconcileReport.ignore_merged_winners)
+        : Boolean(takeoutReconcileIgnoreWinners);
+      startRepairJob('takeout_reconcile', false, undefined, { ignore_merged_winners: useIgnoreWinners });
+    }
 
     function syncTakeoutReconcileFromStatus(takeoutInfo, isIdle) {
       const s = takeoutInfo.reconcile_summary;
       const genAt = takeoutInfo.reconcile_generated_at || '';
-      const key = s ? `${genAt}|${s.missing_immich}|${s.missing_nextcloud}|${s.in_immich_trash}|${s.uploaded_immich}|${s.uploaded_nextcloud}|${s.restored_from_trash}|${s.failed}` : '';
+      const ignoreWinners = Boolean(takeoutInfo.reconcile_ignore_merged_winners);
+      if (!takeoutReconcileIgnoreWinnersTouched && s) {
+        takeoutReconcileIgnoreWinners = ignoreWinners;
+        const chk = document.getElementById('chkTakeoutIgnoreMergedWinners');
+        if (chk) chk.checked = takeoutReconcileIgnoreWinners;
+      }
+      const key = s ? `${genAt}|${ignoreWinners ? 1 : 0}|${s.missing_immich}|${s.missing_nextcloud}|${s.in_immich_trash}|${s.uploaded_immich}|${s.uploaded_nextcloud}|${s.restored_from_trash}|${s.failed}` : '';
       const changed = key && key !== takeoutReconcileSummaryKey;
       takeoutReconcileSummaryKey = key;
-      const execBtn = document.getElementById('btnModalTakeoutReconcileExec');
-      if (execBtn) execBtn.disabled = !isIdle;
+      updateModalTakeoutExecButton(isIdle);
       if (takeoutReconcileModalOpen && changed && key !== takeoutReconcileLoadedKey) {
         reloadTakeoutReconcileReport(true);
       }
@@ -4417,6 +4457,8 @@
     }
 
     async function reloadTakeoutReconcileReport(preserveFilter = false) {
+      takeoutReconcileReloading = true;
+      updateModalTakeoutExecButton(currentJobState === 'idle');
       try {
         const res = await fetch('/api/takeout/reconcile-report');
         if (!res.ok) return;
@@ -4438,6 +4480,9 @@
       } catch (err) {
         takeoutReconcileActionError = `리포트 조회 오류: ${err}`;
         renderTakeoutReconcileModal();
+      } finally {
+        takeoutReconcileReloading = false;
+        updateModalTakeoutExecButton(currentJobState === 'idle');
       }
     }
 
@@ -4502,6 +4547,7 @@
       if (sumBar) {
         sumBar.style.display = 'flex';
         sumBar.innerHTML = `
+          <span class="verified-chip">${rep.ignore_merged_winners ? '순수 실물 대조 (승자 매핑 무시)' : '일반 누락 점검 (중복 승자 유지)'}</span>
           <span class="verified-chip num">스캔 ${s.total_scanned || 0}건 (앨범복사 통합 ${s.deduped_album_copies || 0} · 휴지통폴더 제외 ${s.skipped_trash_folder || 0})</span>
           <span class="verified-chip num"><span class="dot ok"></span>Immich 활성 ${s.already_in_immich || 0}</span>
           <span class="verified-chip num"><span class="dot ok"></span>중복 승자 생존 ${s.covered_by_merged_winner || 0}</span>

@@ -633,6 +633,11 @@ impl SyncPipeline {
                     Some(VerifyStatus::SizeMismatch { expected, actual }) => {
                         format!("크기 불일치 ({} != {})", expected, actual)
                     }
+                    Some(VerifyStatus::ChecksumMismatch { expected, actual }) => {
+                        let exp_short: String = expected.chars().take(8).collect();
+                        let act_short: String = actual.chars().take(8).collect();
+                        format!("해시 불일치 ({} != {})", exp_short, act_short)
+                    }
                     Some(VerifyStatus::TargetError(err)) => format!("통신 오류: {}", err),
                     Some(VerifyStatus::Present { .. }) => unreachable!(),
                 };
@@ -1242,6 +1247,25 @@ impl SyncPipeline {
                                 format!(
                                     "⚠️ 삭제 보류 (크기 불일치 {} != {}): {} ({})",
                                     expected, actual, file.name, file.target_type
+                                ),
+                            )
+                            .await;
+                    }
+                }
+                VerifyStatus::ChecksumMismatch { expected, actual } => {
+                    cnt_held_mismatch += 1;
+                    if held_sample_logs < MAX_HELD_SAMPLE_LOGS {
+                        held_sample_logs += 1;
+                        let exp_short: String = expected.chars().take(8).collect();
+                        let act_short: String = actual.chars().take(8).collect();
+                        self.state
+                            .emit_warn(
+                                src,
+                                JobState::Deleting,
+                                Some(file.name.clone()),
+                                format!(
+                                    "⚠️ 삭제 보류 (해시 불일치 {} != {}): {} ({})",
+                                    exp_short, act_short, file.name, file.target_type
                                 ),
                             )
                             .await;

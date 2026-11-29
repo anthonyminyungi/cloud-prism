@@ -17,7 +17,7 @@ use crate::sources::takeout::{
 };
 use crate::state::{AppState, JobState, LogLevel, ServiceConnectionStatus};
 use crate::takeout_reconcile::{
-    execute_single_takeout_trash_restore, run_takeout_reconcile_with_limit,
+    execute_single_takeout_trash_restore, run_takeout_reconcile_with_options,
 };
 use crate::targets::immich::ImmichTarget;
 use crate::trash_audit::{
@@ -409,11 +409,19 @@ async fn get_status(
     let takeout_archives = list_takeout_archives(&cfg.takeout_dir);
     let takeout_warnings = inspect_takeout_archive_warnings(&takeout_archives);
     let takeout_dir_exists = Path::new(&cfg.takeout_dir).exists();
-    let (takeout_reconcile_summary, takeout_reconcile_generated_at) = {
+    let (
+        takeout_reconcile_summary,
+        takeout_reconcile_generated_at,
+        takeout_reconcile_ignore_merged_winners,
+    ) = {
         let guard = state.takeout_reconcile_report.read().await;
         match guard.as_ref() {
-            Some(rep) => (Some(rep.summary.clone()), Some(rep.generated_at.clone())),
-            None => (None, None),
+            Some(rep) => (
+                Some(rep.summary.clone()),
+                Some(rep.generated_at.clone()),
+                rep.ignore_merged_winners,
+            ),
+            None => (None, None, false),
         }
     };
     let connections = state.connection_status.read().await.clone();
@@ -463,7 +471,8 @@ async fn get_status(
                 "warnings": takeout_warnings,
                 "auto_delete_zips": cfg.takeout_auto_delete_zips,
                 "reconcile_summary": takeout_reconcile_summary,
-                "reconcile_generated_at": takeout_reconcile_generated_at
+                "reconcile_generated_at": takeout_reconcile_generated_at,
+                "reconcile_ignore_merged_winners": takeout_reconcile_ignore_merged_winners
             },
             "repair_info": {
                 "nextcloud_anomaly_count": nextcloud_anomaly_count,
@@ -1514,6 +1523,8 @@ struct StartRepairRequest {
     dry_run: bool,
     #[serde(default)]
     limit: Option<u64>,
+    #[serde(default)]
+    ignore_merged_winners: bool,
 }
 
 async fn start_repair_job(
@@ -1530,6 +1541,7 @@ async fn start_repair_job(
         .to_string();
     let dry_run = req.dry_run;
     let limit = req.limit.filter(|&n| n > 0);
+    let ignore_merged_winners = req.ignore_merged_winners;
 
     if matches!(req.mode, RepairMode::AlbumToNextcloud | RepairMode::All) && !cfg.enable_nextcloud {
         return error_response(
@@ -1653,7 +1665,14 @@ async fn start_repair_job(
                 run_audit_immich_trash_with_limit(state_clone.clone(), cfg, dry_run, limit).await
             }
             RepairMode::TakeoutReconcile => {
-                run_takeout_reconcile_with_limit(state_clone.clone(), cfg, dry_run, limit).await
+                run_takeout_reconcile_with_options(
+                    state_clone.clone(),
+                    cfg,
+                    dry_run,
+                    limit,
+                    ignore_merged_winners,
+                )
+                .await
             }
             RepairMode::All => {
                 state_clone.batch_active.store(true, Ordering::SeqCst);
