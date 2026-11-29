@@ -1403,3 +1403,94 @@ async fn test_takeout_reconcile_api_passes_ignore_merged_winners_and_reports_sta
     .unwrap();
     assert_eq!(rep_json["report"]["ignore_merged_winners"], true);
 }
+
+#[tokio::test]
+async fn test_ui_html_workspace_reorganization_structure() {
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("ui_workspace_test.db");
+
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        ..AppConfig::default()
+    };
+    let db = CheckpointDB::connect(&cfg.db_path).await.unwrap();
+    let state = AppState::new(db, cfg);
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let html = String::from_utf8_lossy(&html_bytes);
+
+    // 1. Existing 3-tab console + forbidden token constraints still hold
+    assert_ui_3_tab_console_and_constraints(&html);
+
+    // 2. App shell, 5-menu sidebar, global progress strip, console dock, settings subtabs
+    for required_id in [
+        "id=\"appShell\"",
+        "id=\"sidebarJobControls\"",
+        "id=\"sidebarStopBtn\"",
+        "id=\"globalProgressStrip\"",
+        "id=\"navTabSync\"",
+        "id=\"navTabRepair\"",
+        "id=\"navTabCleanup\"",
+        "id=\"navTabActivity\"",
+        "id=\"navTabSettings\"",
+        "id=\"syncView\"",
+        "id=\"repairView\"",
+        "id=\"cleanupView\"",
+        "id=\"activityView\"",
+        "id=\"settingsView\"",
+        "id=\"consoleDock\"",
+        "id=\"consoleDrawerBar\"",
+        "id=\"consoleDrawerToggleBtn\"",
+        "id=\"consoleLatestPreview\"",
+        "id=\"settingsSubtabTargets\"",
+        "id=\"settingsSubtabSources\"",
+        "id=\"settingsSubtabAdvanced\"",
+        "id=\"settingsPanelTargets\"",
+        "id=\"settingsPanelSources\"",
+        "id=\"settingsPanelAdvanced\"",
+        "id=\"cleanupTakeoutSummary\"",
+    ] {
+        assert!(
+            html.contains(required_id),
+            "expected UI HTML to contain {required_id}"
+        );
+    }
+
+    // 3. Structural placement checks (section boundaries)
+    let sidebar_controls_pos = html.find("id=\"sidebarJobControls\"").unwrap();
+    let sample_limit_pos = html.find("id=\"sampleLimitSelect\"").unwrap();
+    let sync_view_pos = html.find("id=\"syncView\"").unwrap();
+    let repair_view_pos = html.find("id=\"repairView\"").unwrap();
+    let dup_merge_pos = html.find("id=\"duplicateMergeCard\"").unwrap();
+    let cleanup_view_pos = html.find("id=\"cleanupView\"").unwrap();
+    let trash_audit_pos = html.find("id=\"trashAuditCard\"").unwrap();
+    let activity_view_pos = html.find("id=\"activityView\"").unwrap();
+    let settings_view_pos = html.find("id=\"settingsView\"").unwrap();
+    let advanced_panel_pos = html.find("id=\"settingsPanelAdvanced\"").unwrap();
+    let db_rename_pos = html.find("id=\"cfgEnableImmichDbRename\"").unwrap();
+    let console_dock_pos = html.find("id=\"consoleDock\"").unwrap();
+
+    // Global sampleLimitSelect lives in sidebar before syncView
+    assert!(sidebar_controls_pos < sample_limit_pos && sample_limit_pos < sync_view_pos);
+    // Duplicate merge lives inside repairView (between repairView and cleanupView)
+    assert!(repair_view_pos < dup_merge_pos && dup_merge_pos < cleanup_view_pos);
+    // Trash audit permanent delete lives inside cleanupView (between cleanupView and activityView)
+    assert!(cleanup_view_pos < trash_audit_pos && trash_audit_pos < activity_view_pos);
+    // Unofficial Immich DB rename lives inside settingsPanelAdvanced (after settingsView, before consoleDock)
+    assert!(
+        settings_view_pos < advanced_panel_pos
+            && advanced_panel_pos < db_rename_pos
+            && db_rename_pos < console_dock_pos
+    );
+
+    // 4. Key new JS handlers present
+    assert!(html.contains("function selectSettingsSubtab("));
+    assert!(html.contains("function openSettingsSubtab("));
+    assert!(html.contains("function toggleConsoleDrawer("));
+}
