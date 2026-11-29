@@ -18,18 +18,19 @@ use crate::sources::takeout::{list_takeout_archives, GoogleTakeoutProvider};
 use crate::sources::{try_extract_livephoto_zip, SourceProvider};
 use crate::state::{AppState, JobState};
 use crate::targets::immich::{
-    asset_capture_epoch_secs, asset_capture_iso, asset_stack_id,
+    asset_capture_epoch_secs, asset_exif_capture_iso, asset_stack_id,
     build_duplicate_merge_plan_with_winner, decode_immich_checksum_to_hex,
-    evaluate_duplicate_group, find_healthy_duplicate, is_broken_asset_candidate, is_hidden_asset,
-    is_restorable_trashed_livephoto_mov, is_valid_immich_asset_id_candidate,
+    evaluate_duplicate_group, find_healthy_duplicate, has_camera_exif, is_broken_asset_candidate,
+    is_hidden_asset, is_restorable_trashed_livephoto_mov, is_valid_immich_asset_id_candidate,
     normalize_filename_stem, normalized_asset_media_kind, parse_immich_duration_secs,
     AssetMetadataUpdateRequest, DuplicateGroupEvaluation, DuplicateMergePlan, HealthyAssetRef,
     ImmichDuplicateAssetDto, ImmichTarget, ThumbnailHealth, IMMICH_SYNC_DEVICE_ID,
 };
 use crate::trash_audit::{
     compare_signatures, decode_high_res_image_signature, decode_image_signature,
-    detect_burst_metadata_mismatch, verify_pair_high_res_preview, verify_visual_duplicate_pair,
-    verify_visual_duplicate_video_pair, HighResPreviewOutcome, ImageSignature, VisualSimilarity,
+    detect_burst_metadata_mismatch_with_exif, verify_pair_high_res_preview,
+    verify_visual_duplicate_pair, verify_visual_duplicate_video_pair, HighResPreviewOutcome,
+    ImageSignature, VisualSimilarity,
 };
 use crate::targets::nextcloud::NextcloudTarget;
 use crate::targets::{TargetProvider, UploadContext, UploadOutcome, VerifyStatus};
@@ -2998,7 +2999,8 @@ async fn run_merge_immich_duplicates_core(
             let winner_kind = normalized_asset_media_kind(&initial_plan.winner);
             let winner_stack = asset_stack_id(&initial_plan.winner);
             let winner_duration = parse_immich_duration_secs(initial_plan.winner.duration.as_deref());
-            let winner_capture_iso = asset_capture_iso(&initial_plan.winner);
+            let winner_exif_capture_iso = asset_exif_capture_iso(&initial_plan.winner);
+            let winner_has_camera_exif = has_camera_exif(&initial_plan.winner);
             let (winner_sig, winner_used_hires, winner_preview_unavail) = chunk_sigs
                 .get(&initial_plan.winner.id)
                 .map(|(s, hi, unavail)| (s.as_ref(), *hi, *unavail))
@@ -3130,12 +3132,15 @@ async fn run_merge_immich_duplicates_core(
                         .map(|(s, hi, unavail)| (s.as_ref(), *hi, *unavail))
                         .unwrap_or((None, false, false));
 
-                    let loser_capture_iso = asset_capture_iso(loser);
-                    if let Some(burst_reason) = detect_burst_metadata_mismatch(
+                    let loser_exif_capture_iso = asset_exif_capture_iso(loser);
+                    let loser_has_camera_exif = has_camera_exif(loser);
+                    if let Some(burst_reason) = detect_burst_metadata_mismatch_with_exif(
                         &initial_plan.winner.original_file_name,
-                        winner_capture_iso.as_deref(),
+                        winner_exif_capture_iso.as_deref(),
+                        winner_has_camera_exif,
                         &loser.original_file_name,
-                        loser_capture_iso.as_deref(),
+                        loser_exif_capture_iso.as_deref(),
+                        loser_has_camera_exif,
                     ) {
                         skipped_visual_losers += 1;
                         let sim_opt = loser_sig.map(|l_sig| compare_signatures(w_sig, l_sig));

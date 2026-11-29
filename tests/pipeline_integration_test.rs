@@ -6866,3 +6866,408 @@ async fn test_takeout_reconcile_ignore_merged_winners_and_nextcloud_sha1_checksu
         "mode mismatch between cached strict report and standard execute must force a fresh scan"
     );
 }
+
+#[tokio::test]
+async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_delta_when_visually_identical() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use mybox_immich_sync::duplicate_merge::DuplicateMergeVerdict;
+    use mybox_immich_sync::pipeline::run_merge_immich_duplicates;
+    use std::io::Cursor;
+
+    let mock_server = MockServer::start().await;
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("merge_same_stem.db");
+
+    // Generate a high-detail colorful test image so both 1st-pass thumbnail & 2nd-pass preview pass strictly
+    let mut img = RgbImage::new(256, 256);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let r = ((x * 5 + y * 3) % 256) as u8;
+        let g = ((x * 2 + y * 7 + 40) % 256) as u8;
+        let b = (((x ^ y) * 3 + 90) % 256) as u8;
+        *px = Rgb([r, g, b]);
+    }
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+        .unwrap();
+
+    // 3 real-world false-hold groups that must now be ReadyToMerge (visual verification passes):
+    // 1. Same unique Samsung filename `20190131_122747.jpg` with 15s capture delta (2.2 MiB vs 259.8 KiB)
+    // 2. Takeout `(1)` suffix without space `Notes_180822_050441_069_1.jpg` vs `...(1).jpg` with 20s delta
+    // 3. Asymmetric camera EXIF (original with Make/Model vs EXIF-stripped copy with synthesized time)
+    // Plus 1 genuine sequential burst group `IMG_5001.jpg` vs `IMG_5002.jpg` that MUST remain HeldBack!
+    Mock::given(method("GET"))
+        .and(path("/api/duplicates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "duplicateId": "dup-same-unique-stem",
+                "assets": [
+                    {
+                        "id": "u-win",
+                        "originalFileName": "20190131_122747.jpg",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 3024,
+                            "exifImageHeight": 4032,
+                            "fileSizeInByte": 2306867,
+                            "make": "samsung",
+                            "model": "SM-G960N",
+                            "dateTimeOriginal": "2019-01-31T12:27:32+10:00"
+                        }
+                    },
+                    {
+                        "id": "u-lose",
+                        "originalFileName": "20190131_122747.jpg",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 3024,
+                            "exifImageHeight": 4032,
+                            "fileSizeInByte": 266035,
+                            "make": "samsung",
+                            "model": "SM-G960N",
+                            "dateTimeOriginal": "2019-01-31T12:27:47+10:00"
+                        }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-takeout-paren1",
+                "assets": [
+                    {
+                        "id": "n-win",
+                        "originalFileName": "Notes_180822_050441_069_1.jpg",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 1440,
+                            "exifImageHeight": 2560,
+                            "fileSizeInByte": 900000,
+                            "dateTimeOriginal": "2018-08-22T05:04:41+09:00"
+                        }
+                    },
+                    {
+                        "id": "n-lose",
+                        "originalFileName": "Notes_180822_050441_069_1(1).jpg",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 1440,
+                            "exifImageHeight": 2560,
+                            "fileSizeInByte": 450000,
+                            "dateTimeOriginal": "2018-08-22T05:05:01+09:00"
+                        }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-asymmetric-exif",
+                "assets": [
+                    {
+                        "id": "e-win",
+                        "originalFileName": "orig_camera.jpg",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 3000000,
+                            "make": "Apple",
+                            "model": "iPhone 13 Pro",
+                            "dateTimeOriginal": "2023-05-01T10:00:00Z"
+                        }
+                    },
+                    {
+                        "id": "e-lose",
+                        "originalFileName": "kakao_saved.jpg",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 350000,
+                            "dateTimeOriginal": "2023-05-01T10:00:25Z"
+                        }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-real-seq-burst",
+                "assets": [
+                    {
+                        "id": "b-win",
+                        "originalFileName": "IMG_5001.jpg",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 2500000,
+                            "make": "Apple",
+                            "dateTimeOriginal": "2023-05-01T10:00:00Z"
+                        }
+                    },
+                    {
+                        "id": "b-lose",
+                        "originalFileName": "IMG_5002.jpg",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 2400000,
+                            "make": "Apple",
+                            "dateTimeOriginal": "2023-05-01T10:00:03Z"
+                        }
+                    }
+                ]
+            }
+        ])))
+        .mount(&mock_server)
+        .await;
+
+    for aid in [
+        "u-win", "u-lose", "n-win", "n-lose", "e-win", "e-lose", "b-win", "b-lose",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(png_bytes.clone(), "image/png"),
+            )
+            .mount(&mock_server)
+            .await;
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/api/albums"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&mock_server)
+        .await;
+
+    let db = CheckpointDB::connect(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "test-key".to_string(),
+        rate_limit_rps: 200.0,
+        max_retries: 0,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    let ready_count = run_merge_immich_duplicates(state.clone(), cfg.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        ready_count, 3,
+        "all 3 false-burst duplicate groups must pass visual verification while real sequential burst stays held"
+    );
+
+    let report = state
+        .duplicate_merge_report
+        .read()
+        .await
+        .clone()
+        .unwrap();
+    assert_eq!(report.summary.ready_groups, 3);
+    assert_eq!(report.summary.held_back_groups, 1);
+
+    for ready_id in [
+        "dup-same-unique-stem",
+        "dup-takeout-paren1",
+        "dup-asymmetric-exif",
+    ] {
+        let entry = report
+            .entries
+            .iter()
+            .find(|e| e.duplicate_id == ready_id)
+            .unwrap();
+        assert_eq!(entry.verdict, DuplicateMergeVerdict::ReadyToMerge);
+    }
+    let burst_entry = report
+        .entries
+        .iter()
+        .find(|e| e.duplicate_id == "dup-real-seq-burst")
+        .unwrap();
+    assert_eq!(burst_entry.verdict, DuplicateMergeVerdict::HeldBack);
+    assert!(burst_entry.reason.contains("연번 파일명"));
+
+    // 2. Verify Trash Reverse-Audit applies the exact same rules end-to-end:
+    //    - `t-notes` (`Notes_180822_050441_069_1(1).jpg`, 20s delta) matches `a-notes` via normalized stem -> SafeDuplicate
+    //    - `t-noexif` (EXIF `dateTimeOriginal: null`, `fileCreatedAt` 20s later) matches `a-orig` via duplicateId -> SafeDuplicate
+    //    - `t-seq` (`IMG_5002.jpg`) vs `a-seq` (`IMG_5001.jpg`) -> NeedsReview
+    use mybox_immich_sync::trash_audit::{run_audit_immich_trash_with_limit, TrashAuditVerdict};
+    use wiremock::matchers::body_partial_json;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "withDeleted": true,
+            "visibility": "archive"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "withDeleted": true
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "t-notes",
+                        "originalFileName": "Notes_180822_050441_069_1(1).jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 1440,
+                            "exifImageHeight": 2560,
+                            "fileSizeInByte": 450000,
+                            "dateTimeOriginal": "2018-08-22T05:05:01+09:00"
+                        }
+                    },
+                    {
+                        "id": "t-noexif",
+                        "originalFileName": "kakao_stripped.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-ta-noexif",
+                        "fileCreatedAt": "2023-05-01T10:00:20Z",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 350000,
+                            "dateTimeOriginal": null
+                        }
+                    },
+                    {
+                        "id": "t-seq",
+                        "originalFileName": "IMG_5002.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-ta-seq",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 2400000,
+                            "make": "Apple",
+                            "dateTimeOriginal": "2023-05-01T10:00:03Z"
+                        }
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "isTrashed": false,
+            "visibility": "archive"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "isTrashed": false
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "a-notes",
+                        "originalFileName": "Notes_180822_050441_069_1.jpg",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 1440,
+                            "exifImageHeight": 2560,
+                            "fileSizeInByte": 900000,
+                            "dateTimeOriginal": "2018-08-22T05:04:41+09:00"
+                        }
+                    },
+                    {
+                        "id": "a-orig",
+                        "originalFileName": "orig_camera.jpg",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-ta-noexif",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 3000000,
+                            "make": "Apple",
+                            "dateTimeOriginal": "2023-05-01T10:00:00Z"
+                        }
+                    },
+                    {
+                        "id": "a-seq",
+                        "originalFileName": "IMG_5001.jpg",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-ta-seq",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 2500000,
+                            "make": "Apple",
+                            "dateTimeOriginal": "2023-05-01T10:00:00Z"
+                        }
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    for aid in ["t-notes", "a-notes", "t-noexif", "a-orig", "t-seq", "a-seq"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(png_bytes.clone(), "image/png"),
+            )
+            .mount(&mock_server)
+            .await;
+    }
+
+    let safe_found = run_audit_immich_trash_with_limit(state.clone(), cfg, true, None)
+        .await
+        .unwrap();
+    assert_eq!(safe_found, 2);
+
+    let audit_report = state.trash_audit_report.read().await.clone().unwrap();
+    assert_eq!(audit_report.summary.safe_duplicate, 2);
+    assert_eq!(audit_report.summary.needs_review, 1);
+    assert_eq!(
+        audit_report
+            .entries
+            .iter()
+            .find(|e| e.trashed.id == "t-notes")
+            .unwrap()
+            .verdict,
+        TrashAuditVerdict::SafeDuplicate
+    );
+    assert_eq!(
+        audit_report
+            .entries
+            .iter()
+            .find(|e| e.trashed.id == "t-noexif")
+            .unwrap()
+            .verdict,
+        TrashAuditVerdict::SafeDuplicate
+    );
+    let seq_audit = audit_report
+        .entries
+        .iter()
+        .find(|e| e.trashed.id == "t-seq")
+        .unwrap();
+    assert_eq!(seq_audit.verdict, TrashAuditVerdict::NeedsReview);
+    assert!(seq_audit.reason.contains("연번 파일명"));
+}

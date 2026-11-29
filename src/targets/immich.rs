@@ -824,7 +824,7 @@ fn asset_primary_capture_dt(
     parse_plausible_dt(asset.file_modified_at.as_deref())
 }
 
-fn has_camera_exif(asset: &ImmichDuplicateAssetDto) -> bool {
+pub fn has_camera_exif(asset: &ImmichDuplicateAssetDto) -> bool {
     let Some(exif) = asset.exif_info.as_ref() else {
         return false;
     };
@@ -1580,10 +1580,16 @@ pub fn normalize_filename_stem(filename: &str) -> String {
             }
         }
         if stem.ends_with(')') {
-            if let Some(pos) = stem.rfind(" (") {
-                let digits = &stem[pos + 2..stem.len() - 1];
-                if pos > 0 && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-                    stem.truncate(pos);
+            if let Some(pos) = stem.rfind('(') {
+                let digits = &stem[pos + 1..stem.len() - 1];
+                let prefix_trimmed = stem[..pos].trim_end();
+                if !prefix_trimmed.is_empty()
+                    && (1..=3).contains(&digits.len())
+                    && !digits.starts_with('0')
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    let new_len = prefix_trimmed.len();
+                    stem.truncate(new_len);
                     continue;
                 }
             }
@@ -1599,6 +1605,16 @@ pub fn asset_capture_epoch_secs(asset: &ImmichDuplicateAssetDto) -> Option<i64> 
 
 pub fn asset_capture_iso(asset: &ImmichDuplicateAssetDto) -> Option<String> {
     asset_primary_capture_dt(asset).map(|(iso, _)| iso)
+}
+
+/// Returns strictly the EXIF `dateTimeOriginal` timestamp without falling back to filename or
+/// `fileCreatedAt`/`fileModifiedAt` (which reflect cloud upload or save timestamps on EXIF-stripped copies).
+pub fn asset_exif_capture_iso(asset: &ImmichDuplicateAssetDto) -> Option<String> {
+    asset
+        .exif_info
+        .as_ref()
+        .and_then(|e| parse_plausible_dt(e.date_time_original.as_deref()))
+        .map(|(iso, _)| iso)
 }
 
 #[derive(Debug, Clone)]
@@ -3980,6 +3996,40 @@ mod tests {
             normalize_filename_stem("IMG_9112 (2).HEIC"),
             "img_9112".to_string()
         );
+        assert_eq!(
+            normalize_filename_stem("Notes_180822_050441_069_1(1).jpg"),
+            "notes_180822_050441_069_1".to_string()
+        );
+        assert_eq!(
+            normalize_filename_stem("20190131_122747(1).jpg"),
+            "20190131_122747".to_string()
+        );
+        assert_eq!(
+            normalize_filename_stem("trip (2024).jpg"),
+            "trip (2024)".to_string()
+        );
+        assert_eq!(
+            normalize_filename_stem("20190131_122747(0).jpg"),
+            "20190131_122747(0)".to_string()
+        );
+        assert_eq!(normalize_filename_stem("(1).jpg"), "(1)".to_string());
+
+        let no_exif_dto = ImmichDuplicateAssetDto {
+            id: "no-exif-1".to_string(),
+            original_file_name: "20190131_122747.jpg".to_string(),
+            file_created_at: Some("2019-01-31T12:27:47Z".to_string()),
+            file_modified_at: Some("2019-01-31T12:27:47Z".to_string()),
+            exif_info: Some(ImmichExifInfoDto {
+                exif_image_width: Some(3024),
+                exif_image_height: Some(4032),
+                date_time_original: None,
+                ..Default::default()
+            }),
+            ..healthy.clone()
+        };
+        assert!(asset_capture_iso(&no_exif_dto).is_some());
+        assert_eq!(asset_exif_capture_iso(&no_exif_dto), None);
+        assert!(!has_camera_exif(&no_exif_dto));
         assert_eq!(
             normalize_filename_stem("20200618_235925.heic"),
             "20200618_235925".to_string()

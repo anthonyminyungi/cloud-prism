@@ -2,8 +2,9 @@ use crate::config::AppConfig;
 use crate::limiter::RateLimiter;
 use crate::state::{AppState, JobState, LogLevel};
 use crate::targets::immich::{
-    asset_capture_epoch_secs, asset_capture_iso, format_quality_tier, normalize_filename_stem,
-    normalized_asset_media_kind, ImmichDuplicateAssetDto, ImmichTarget, SmartSearchOutcome,
+    asset_capture_epoch_secs, asset_capture_iso, asset_exif_capture_iso, format_quality_tier,
+    has_camera_exif, normalize_filename_stem, normalized_asset_media_kind,
+    ImmichDuplicateAssetDto, ImmichTarget, SmartSearchOutcome,
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -230,6 +231,8 @@ pub struct ActiveImageMeta {
     pub height: Option<i64>,
     pub file_size: Option<i64>,
     pub capture_time: Option<String>,
+    pub exif_capture_time: Option<String>,
+    pub has_camera_exif: bool,
     pub capture_epoch: Option<i64>,
     pub duplicate_id: Option<String>,
     pub format_tier: u8,
@@ -245,6 +248,8 @@ impl ActiveImageMeta {
             height: exif.and_then(|e| e.exif_image_height),
             file_size: exif.and_then(|e| e.file_size_in_byte),
             capture_time: asset_capture_iso(asset),
+            exif_capture_time: asset_exif_capture_iso(asset),
+            has_camera_exif: has_camera_exif(asset),
             capture_epoch: asset_capture_epoch_secs(asset),
             duplicate_id: asset
                 .duplicate_id
@@ -695,37 +700,156 @@ fn split_trailing_counter(stem: &str) -> Option<(&str, u64, usize)> {
     Some((&stem[..i], num, digit_len))
 }
 
-/// Detects burst/continuous-shot or retake metadata signals between two photos:
-///
-/// - Fine capture-time delta (`2.0s..=600.0s`): true duplicates of the same shutter share `< 2s`
-///   capture time (or `> 600s` when EXIF timezone/backup-date differs), whereas 2s–10min apart
-///   strongly indicates consecutive shots.
-/// - Embedded filename timestamps (`PYYYYMMDD_HHMMSSmmm_...`, `PXL_YYYYMMDD_HHMMSSmmm`,
-///   `YYYYMMDD_HHMMSS`) across midnight/minute rollovers, or sequential camera filenames with the
-///   same prefix and different trailing sequence number (`1..=20`, e.g. `IMG_6369.HEIC` vs
-///   `IMG_6370.HEIC`, `P1010001.JPG` vs `P1010002.JPG`).
+fn is_known_camera_counter_prefix(prefix: &str) -> bool {
+    matches!(
+        prefix,
+        "img"
+            | "img_"
+            | "img-"
+            | "dsc"
+            | "dsc_"
+            | "dsc-"
+            | "dscf"
+            | "dscn"
+            | "dscp"
+            | "cimg"
+            | "sam_"
+            | "mvi_"
+            | "p"
+            | "p_"
+            | "dji_"
+            | "gopr"
+            | "gp"
+            | "mvimg_"
+            | "pxl_"
+            | "dcim_"
+    )
+}
+
+/// Returns `true` when a normalized filename stem carries genuine per-capture identity
+/// (date+time timestamp, >=12 total digits / >=10-digit epoch, camera counter >=4 digits
+/// excluding year-only / date-only / resolution stems, or UUID-like hex) so two distinct
+/// consecutive shots would not share the exact same stem.
+/// Generic, year-named, and date-only stems (`media_0`, `jeju 2024`, `2024-05-01`, `20240501`)
+/// return `false` so EXIF capture-time delta protection stays active on bulk-renamed series.
+fn is_unique_asset_stem(stem: &str) -> bool {
+    if stem.is_empty() {
+        return false;
+    }
+    if parse_filename_capture_timestamp_ms(stem).is_some() {
+        return true;
+    }
+
+    let mut max_digit_run = 0usize;
+    let mut cur_digit_run = 0usize;
+    let mut total_digits = 0usize;
+    let mut hex_chars = 0usize;
+    let mut all_hex_or_sep = true;
+
+    for b in stem.bytes() {
+        if b.is_ascii_digit() {
+            total_digits += 1;
+            cur_digit_run += 1;
+            if cur_digit_run > max_digit_run {
+                max_digit_run = cur_digit_run;
+            }
+            hex_chars += 1;
+        } else {
+            cur_digit_run = 0;
+            if b.is_ascii_hexdigit() {
+                hex_chars += 1;
+            } else if b != b'-' && b != b'_' {
+                all_hex_or_sep = false;
+            }
+        }
+    }
+
+    if total_digits >= 12 || max_digit_run >= 10 {
+        return true;
+    }
+
+    if all_hex_or_sep && stem.len() >= 32 && hex_chars >= 16 {
+        return true;
+    }
+
+    if !stem.bytes().any(|b| b.is_ascii_whitespace()) {
+        if let Some((prefix, num, digit_len)) = split_trailing_counter(stem) {
+            if digit_len >= 4 {
+                let is_resolution_suffix = prefix.ends_with('x')
+                    && prefix
+                        .as_bytes()
+                        .get(prefix.len().saturating_sub(2))
+                        .is_some_and(u8::is_ascii_digit);
+                let is_year_only = digit_len == 4
+                    && (1900..=2099).contains(&num)
+                    && !is_known_camera_counter_prefix(prefix);
+                let is_date_only = digit_len == 8
+                    && chrono::NaiveDate::parse_from_str(
+                        &stem[stem.len() - 8..],
+                        "%Y%m%d",
+                    )
+                    .is_ok();
+                if !is_resolution_suffix && !is_year_only && !is_date_only {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Backward-compatible wrapper around `detect_burst_metadata_mismatch_with_exif` assuming both
+/// assets carry comparable camera EXIF metadata.
 pub fn detect_burst_metadata_mismatch(
     name_a: &str,
     capture_iso_a: Option<&str>,
     name_b: &str,
     capture_iso_b: Option<&str>,
 ) -> Option<String> {
+    detect_burst_metadata_mismatch_with_exif(name_a, capture_iso_a, true, name_b, capture_iso_b, true)
+}
+
+/// Detects burst/continuous-shot or retake metadata signals between two photos:
+///
+/// - Fine EXIF capture-time delta (`2.0s..=600.0s`): skipped when both assets share the exact
+///   same unique camera/timestamped stem (e.g. `20190131_122747.jpg` original vs recompressed copy
+///   whose upload/filename timestamp differs by a few seconds, or `Notes_..._1.jpg` vs `...(1).jpg`),
+///   or when camera EXIF (`Make`/`Model`/`LensModel`) is asymmetric (one copy had EXIF stripped and
+///   Immich synthesized `dateTimeOriginal` from upload/save time).
+/// - Embedded filename timestamps (`PYYYYMMDD_HHMMSSmmm_...`, `PXL_YYYYMMDD_HHMMSSmmm`,
+///   `YYYYMMDD_HHMMSS`) across midnight/minute rollovers, or sequential camera filenames with the
+///   same prefix and different trailing sequence number (`1..=20`, e.g. `IMG_6369.HEIC` vs
+///   `IMG_6370.HEIC`, `P1010001.JPG` vs `P1010002.JPG`).
+pub fn detect_burst_metadata_mismatch_with_exif(
+    name_a: &str,
+    exif_capture_iso_a: Option<&str>,
+    has_camera_exif_a: bool,
+    name_b: &str,
+    exif_capture_iso_b: Option<&str>,
+    has_camera_exif_b: bool,
+) -> Option<String> {
     let mut signals: Vec<String> = Vec::new();
 
-    if let (Some(iso_a), Some(iso_b)) = (capture_iso_a, capture_iso_b) {
-        if let (Some(ms_a), Some(ms_b)) = (
-            parse_capture_iso_epoch_ms(iso_a),
-            parse_capture_iso_epoch_ms(iso_b),
-        ) {
-            let diff_ms = (ms_a - ms_b).abs();
-            if (BURST_MIN_CAPTURE_DIFF_MS..=BURST_MAX_CAPTURE_DIFF_MS).contains(&diff_ms) {
-                signals.push(format!("촬영시각 {}초 차이", diff_ms / 1000));
+    let stem_a = normalize_filename_stem(name_a);
+    let stem_b = normalize_filename_stem(name_b);
+    let same_unique_stem = !stem_a.is_empty() && stem_a == stem_b && is_unique_asset_stem(&stem_a);
+    let comparable_camera_exif = has_camera_exif_a == has_camera_exif_b;
+
+    if !same_unique_stem && comparable_camera_exif {
+        if let (Some(iso_a), Some(iso_b)) = (exif_capture_iso_a, exif_capture_iso_b) {
+            if let (Some(ms_a), Some(ms_b)) = (
+                parse_capture_iso_epoch_ms(iso_a),
+                parse_capture_iso_epoch_ms(iso_b),
+            ) {
+                let diff_ms = (ms_a - ms_b).abs();
+                if (BURST_MIN_CAPTURE_DIFF_MS..=BURST_MAX_CAPTURE_DIFF_MS).contains(&diff_ms) {
+                    signals.push(format!("촬영시각 {}초 차이", diff_ms / 1000));
+                }
             }
         }
     }
 
-    let stem_a = normalize_filename_stem(name_a);
-    let stem_b = normalize_filename_stem(name_b);
     if !stem_a.is_empty() && !stem_b.is_empty() && stem_a != stem_b {
         if let (Some((pref_a, ms_a, has_ms_a)), Some((pref_b, ms_b, has_ms_b))) = (
             parse_filename_capture_timestamp_ms(&stem_a),
@@ -989,6 +1113,29 @@ pub fn classify_candidate_match(
     sim: VisualSimilarity,
     has_duplicate_id_candidate: bool,
 ) -> (TrashAuditVerdict, String) {
+    classify_candidate_match_with_exif(
+        trashed,
+        trashed.capture_time.as_deref(),
+        true,
+        matched,
+        matched.capture_time.as_deref(),
+        true,
+        sim,
+        has_duplicate_id_candidate,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_candidate_match_with_exif(
+    trashed: &TrashAuditAssetSummary,
+    trashed_exif_capture: Option<&str>,
+    trashed_has_camera_exif: bool,
+    matched: &TrashAuditAssetSummary,
+    matched_exif_capture: Option<&str>,
+    matched_has_camera_exif: bool,
+    sim: VisualSimilarity,
+    has_duplicate_id_candidate: bool,
+) -> (TrashAuditVerdict, String) {
     let (resolution_downgrade, raw_downgrade) = check_quality_regression(trashed, matched);
     let display_sim_pct = (sim.rgb_correlation.clamp(0.0, 1.0)) * 100.0;
 
@@ -1042,11 +1189,13 @@ pub fn classify_candidate_match(
             sim.p98_luma_diff * 100.0
         ));
     }
-    if let Some(burst_reason) = detect_burst_metadata_mismatch(
+    if let Some(burst_reason) = detect_burst_metadata_mismatch_with_exif(
         &trashed.original_file_name,
-        trashed.capture_time.as_deref(),
+        trashed_exif_capture,
+        trashed_has_camera_exif,
         &matched.original_file_name,
-        matched.capture_time.as_deref(),
+        matched_exif_capture,
+        matched_has_camera_exif,
     ) {
         downgrade_reasons.push(burst_reason);
     }
@@ -1427,6 +1576,9 @@ async fn evaluate_single_trashed_image(
         };
     }
 
+    let trashed_exif_capture = asset_exif_capture_iso(trashed);
+    let trashed_has_cam_exif = has_camera_exif(trashed);
+
     let mut best: Option<(
         ActiveImageMeta,
         CandidateSource,
@@ -1438,8 +1590,16 @@ async fn evaluate_single_trashed_image(
             let sim = compare_signatures(&t_sig, &c_sig);
             let cand_summary = TrashAuditAssetSummary::from_active_meta(cand_meta);
             let is_dup_id_cand = *source == CandidateSource::DuplicateId;
-            let (cand_verdict, _) =
-                classify_candidate_match(&trashed_summary, &cand_summary, sim, is_dup_id_cand);
+            let (cand_verdict, _) = classify_candidate_match_with_exif(
+                &trashed_summary,
+                trashed_exif_capture.as_deref(),
+                trashed_has_cam_exif,
+                &cand_summary,
+                cand_meta.exif_capture_time.as_deref(),
+                cand_meta.has_camera_exif,
+                sim,
+                is_dup_id_cand,
+            );
             let replace = match &best {
                 None => true,
                 Some((best_meta, _, best_sim, best_verdict)) => is_better_candidate_match(
@@ -1479,9 +1639,13 @@ async fn evaluate_single_trashed_image(
     };
 
     let matched_summary = TrashAuditAssetSummary::from_active_meta(&best_meta);
-    let (mut verdict, mut reason) = classify_candidate_match(
+    let (mut verdict, mut reason) = classify_candidate_match_with_exif(
         &trashed_summary,
+        trashed_exif_capture.as_deref(),
+        trashed_has_cam_exif,
         &matched_summary,
+        best_meta.exif_capture_time.as_deref(),
+        best_meta.has_camera_exif,
         best_sim,
         best_source == CandidateSource::DuplicateId,
     );
@@ -2464,6 +2628,8 @@ mod tests {
             height: Some(600),
             file_size: Some(200_000),
             capture_time: Some("2025-05-01T10:00:00Z".to_string()),
+            exif_capture_time: Some("2025-05-01T10:00:00Z".to_string()),
+            has_camera_exif: true,
             capture_epoch: Some(1_746_093_600),
             duplicate_id: None,
             format_tier: 1,
@@ -2475,6 +2641,8 @@ mod tests {
             height: Some(3024),
             file_size: Some(1_500_000),
             capture_time: Some("2025-05-01T10:00:00Z".to_string()),
+            exif_capture_time: Some("2025-05-01T10:00:00Z".to_string()),
+            has_camera_exif: true,
             capture_epoch: Some(1_746_093_600),
             duplicate_id: None,
             format_tier: 3,
@@ -2537,6 +2705,8 @@ mod tests {
             height: Some(3024),
             file_size: Some(1_000_000),
             capture_time: None,
+            exif_capture_time: None,
+            has_camera_exif: false,
             capture_epoch: None,
             duplicate_id: Some("dup-group-1".to_string()),
             format_tier: 1,
@@ -2548,6 +2718,8 @@ mod tests {
             height: Some(3024),
             file_size: Some(1_000_000),
             capture_time: None,
+            exif_capture_time: None,
+            has_camera_exif: false,
             capture_epoch: None,
             duplicate_id: None,
             format_tier: 1,
@@ -2921,6 +3093,116 @@ mod tests {
             None,
         )
         .is_none());
+
+        // 10. Identical unique camera/timestamped stem with EXIF vs save-time delta (15s) -> NOT flagged
+        assert!(detect_burst_metadata_mismatch_with_exif(
+            "20190131_122747.jpg",
+            Some("2019-01-31T12:27:32+10:00"),
+            true,
+            "20190131_122747.jpg",
+            Some("2019-01-31T12:27:47+10:00"),
+            true,
+        )
+        .is_none());
+
+        // 11. Takeout `(1)` duplicate suffix without space on unique stem -> NOT flagged
+        assert!(detect_burst_metadata_mismatch_with_exif(
+            "Notes_180822_050441_069_1.jpg",
+            Some("2018-08-22T05:04:41+09:00"),
+            false,
+            "Notes_180822_050441_069_1(1).jpg",
+            Some("2018-08-22T05:05:11+09:00"),
+            false,
+        )
+        .is_none());
+
+        // 12. Asymmetric camera EXIF (camera original vs EXIF-stripped copy with synthesized upload time) -> time delta NOT flagged
+        assert!(detect_burst_metadata_mismatch_with_exif(
+            "photo_orig.jpg",
+            Some("2019-01-31T12:27:32+10:00"),
+            true,
+            "photo_recompressed.jpg",
+            Some("2019-01-31T12:27:47+10:00"),
+            false,
+        )
+        .is_none());
+
+        // 13. Sequential burst filenames remain strictly caught even if one copy lost camera EXIF
+        assert!(detect_burst_metadata_mismatch_with_exif(
+            "IMG_6369.HEIC",
+            Some("2025-05-01T10:00:00Z"),
+            true,
+            "IMG_6370.JPG",
+            Some("2025-05-01T10:00:05Z"),
+            false,
+        )
+        .as_deref()
+        .unwrap_or("")
+        .contains("연번 파일명"));
+
+        // 14. Year-named, date-only, and resolution-suffixed bulk series MUST keep EXIF time-delta protection
+        for (a, b) in [
+            ("Jeju 2024 (1).jpg", "Jeju 2024 (2).jpg"),
+            ("2024-05-01 (1).jpg", "2024-05-01 (2).jpg"),
+            ("20240501(1).jpg", "20240501(2).jpg"),
+            ("trip_2024(1).jpg", "trip_2024(2).jpg"),
+            ("kakaotalk_20240501(1).jpg", "kakaotalk_20240501(2).jpg"),
+            ("export_4000x3000(1).jpg", "export_4000x3000(2).jpg"),
+        ] {
+            let res = detect_burst_metadata_mismatch_with_exif(
+                a,
+                Some("2024-05-01T10:00:00Z"),
+                true,
+                b,
+                Some("2024-05-01T10:00:05Z"),
+                true,
+            );
+            assert!(
+                res.as_deref().unwrap_or("").contains("촬영시각 5초 차이"),
+                "expected EXIF time-delta guard to protect bulk series ({} vs {}), got {:?}",
+                a,
+                b,
+                res
+            );
+        }
+
+        // 15. `classify_candidate_match_with_exif` honors asymmetric EXIF, missing EXIF timestamp, and same unique stem
+        let perfect_sim = VisualSimilarity {
+            dhash_distance: 0,
+            rgb_correlation: 0.999,
+            color_mae: 0.002,
+            chroma_mae: 0.002,
+            max_patch_chroma_mae: 0.004,
+            max_patch_mae: 0.004,
+            p98_luma_diff: 0.008,
+            aspect_ratio_diff: 0.0,
+            low_variance_warning: false,
+        };
+        let t_stripped = dummy_summary("t-s", "kakao_saved.jpg", 3024, 4032);
+        let m_orig = dummy_summary("m-o", "orig_camera.jpg", 3024, 4032);
+        let (v_asym, _) = classify_candidate_match_with_exif(
+            &t_stripped,
+            Some("2024-05-01T10:00:20Z"),
+            false,
+            &m_orig,
+            Some("2024-05-01T10:00:00Z"),
+            true,
+            perfect_sim,
+            false,
+        );
+        assert_eq!(v_asym, TrashAuditVerdict::SafeDuplicate);
+
+        let (v_missing_exif, _) = classify_candidate_match_with_exif(
+            &t_stripped,
+            None,
+            false,
+            &m_orig,
+            Some("2024-05-01T10:00:00Z"),
+            false,
+            perfect_sim,
+            false,
+        );
+        assert_eq!(v_missing_exif, TrashAuditVerdict::SafeDuplicate);
     }
 
     #[test]
