@@ -4701,7 +4701,7 @@ async fn test_strict_burst_guard_and_second_pass_high_res_preview_in_merge_and_t
     let mock_server = MockServer::start().await;
 
     // 1. Duplicate Smart-Merge (#3):
-    //    - Group 1 (`dup-burst-seq`): identical thumbs/previews, but sequential filenames IMG_5001 vs IMG_5002 -> HELD BACK
+    //    - Group 1 (`dup-burst-seq`): identical 250px thumbs, no `size=preview` (404 -> PreviewUnavailable), sequential IMG_5001 vs IMG_5002 -> HELD BACK (fail-closed)
     //    - Group 2 (`dup-hires-diff`): identical low-res thumbnail, but micro-diff in size=preview -> HELD BACK by 2nd-pass preview
     Mock::given(method("GET"))
         .and(path("/api/duplicates"))
@@ -6890,11 +6890,36 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
     img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
         .unwrap();
 
-    // 3 real-world false-hold groups that must now be ReadyToMerge (visual verification passes):
-    // 1. Same unique Samsung filename `20190131_122747.jpg` with 15s capture delta (2.2 MiB vs 259.8 KiB)
-    // 2. Takeout `(1)` suffix without space `Notes_180822_050441_069_1.jpg` vs `...(1).jpg` with 20s delta
-    // 3. Asymmetric camera EXIF (original with Make/Model vs EXIF-stripped copy with synthesized time)
-    // Plus 1 genuine sequential burst group `IMG_5001.jpg` vs `IMG_5002.jpg` that MUST remain HeldBack!
+    // Subtle handheld burst change (~3% of pixels shifted by +16 luma across blocks):
+    // passes standard guard (max_patch <= 3.5%, p98 <= 9%), MUST fail ultra-strict burst-override (p98 <= 4%)!
+    let mut subtle_burst_img = img.clone();
+    for y in (0..256).step_by(6) {
+        for x in (0..256).step_by(6) {
+            let p = subtle_burst_img.get_pixel(x, y);
+            subtle_burst_img.put_pixel(
+                x,
+                y,
+                Rgb([
+                    p[0].saturating_add(16),
+                    p[1].saturating_add(16),
+                    p[2].saturating_add(16),
+                ]),
+            );
+        }
+    }
+    let mut subtle_burst_png = Vec::new();
+    subtle_burst_img
+        .write_to(&mut Cursor::new(&mut subtle_burst_png), ImageFormat::Png)
+        .unwrap();
+
+    // Real-world duplicate groups that must be ReadyToMerge:
+    // 1. Same unique Samsung filename `20190131_122747.jpg` with 15s capture delta
+    // 2. Takeout `(1)` suffix without space `Notes_180822_050441_069_1.jpg` vs `...(1).jpg`
+    // 3. Asymmetric camera EXIF (original with Make/Model vs EXIF-stripped copy)
+    // 4. Pair 1: `IMG_0998.JPG` vs `IMG_1007.JPG` (sequential delta 9, 20m apart, pixel-identical preview) -> burst override!
+    // 5. Pair 3: `IMG_20180905_005814_707.jpg` vs `IMG_20180905_005616090.jpg` (118s filename diff, pixel-identical preview) -> burst override!
+    // 6. Pair 4: `3472392193379624237_...jpg` vs `20181225_021812.jpg` (25s EXIF diff, both samsung SM-N950N, pixel-identical preview) -> burst override!
+    // Plus 1 genuine sequential burst group (`IMG_5001.jpg` vs `IMG_5002.jpg`) with subtle 2.7% preview shift -> MUST remain HeldBack!
     Mock::given(method("GET"))
         .and(path("/api/duplicates"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([
@@ -6986,6 +7011,149 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
                 ]
             },
             {
+                "duplicateId": "dup-pair1-seq-resave",
+                "assets": [
+                    {
+                        "id": "p1-win",
+                        "originalFileName": "IMG_0998.JPG",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 720,
+                            "exifImageHeight": 960,
+                            "fileSizeInByte": 117750,
+                            "dateTimeOriginal": "2020-07-30T13:42:42+00:00"
+                        }
+                    },
+                    {
+                        "id": "p1-lose",
+                        "originalFileName": "IMG_1007.JPG",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 720,
+                            "exifImageHeight": 960,
+                            "fileSizeInByte": 117731,
+                            "dateTimeOriginal": "2020-07-30T14:03:02+00:00"
+                        }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-pair3-app-resave",
+                "assets": [
+                    {
+                        "id": "p3-win",
+                        "originalFileName": "IMG_20180905_005814_707.jpg",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 1440,
+                            "exifImageHeight": 1440,
+                            "fileSizeInByte": 47858,
+                            "dateTimeOriginal": "2018-09-04T15:58:15+00:00"
+                        }
+                    },
+                    {
+                        "id": "p3-lose",
+                        "originalFileName": "IMG_20180905_005616090.jpg",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 1440,
+                            "exifImageHeight": 1440,
+                            "fileSizeInByte": 36780,
+                            "make": "JP Brothers",
+                            "model": "CandyCamera",
+                            "dateTimeOriginal": "2018-09-04T15:56:16+00:00"
+                        }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-pair4-exif-25s-drift",
+                "assets": [
+                    {
+                        "id": "p4-win",
+                        "originalFileName": "3472392193379624237_20231225155639119.jpg",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 3350667,
+                            "make": "samsung",
+                            "model": "SM-N950N",
+                            "dateTimeOriginal": "2018-12-24T17:17:47+00:00"
+                        }
+                    },
+                    {
+                        "id": "p4-lose",
+                        "originalFileName": "20181225_021812.jpg",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 932428,
+                            "make": "samsung",
+                            "model": "SM-N950N",
+                            "dateTimeOriginal": "2018-12-24T17:18:12.027+00:00"
+                        }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-png-hires-burst",
+                "assets": [
+                    {
+                        "id": "png-win",
+                        "originalFileName": "IMG_7001.png",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 1080,
+                            "exifImageHeight": 1920,
+                            "fileSizeInByte": 500000,
+                            "dateTimeOriginal": "2023-05-01T10:00:00Z"
+                        }
+                    },
+                    {
+                        "id": "png-lose",
+                        "originalFileName": "IMG_7002.png",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 1080,
+                            "exifImageHeight": 1920,
+                            "fileSizeInByte": 480000,
+                            "dateTimeOriginal": "2023-05-01T10:00:03Z"
+                        }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-burst-preview-500",
+                "assets": [
+                    {
+                        "id": "err-win",
+                        "originalFileName": "IMG_8001.jpg",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 2500000,
+                            "make": "Apple",
+                            "dateTimeOriginal": "2023-05-01T10:00:00Z"
+                        }
+                    },
+                    {
+                        "id": "err-lose",
+                        "originalFileName": "IMG_8002.jpg",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 2400000,
+                            "make": "Apple",
+                            "dateTimeOriginal": "2023-05-01T10:00:03Z"
+                        }
+                    }
+                ]
+            },
+            {
                 "duplicateId": "dup-real-seq-burst",
                 "assets": [
                     {
@@ -7018,8 +7186,10 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
         .mount(&mock_server)
         .await;
 
+    use wiremock::matchers::query_param;
     for aid in [
-        "u-win", "u-lose", "n-win", "n-lose", "e-win", "e-lose", "b-win", "b-lose",
+        "u-win", "u-lose", "n-win", "n-lose", "e-win", "e-lose", "p1-win", "p1-lose", "p3-win",
+        "p3-lose", "p4-win", "p4-lose", "png-win", "png-lose", "b-win",
     ] {
         Mock::given(method("GET"))
             .and(path(format!("/api/assets/{}/thumbnail", aid)))
@@ -7029,6 +7199,36 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
             .mount(&mock_server)
             .await;
     }
+    // `err-win` / `err-lose`: identical 250px thumbnail, HTTP 500 on `size=preview` -> MUST fail closed!
+    for aid in ["err-win", "err-lose"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "preview"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "thumbnail"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(png_bytes.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+    }
+    // Real burst loser `b-lose`: identical 250px thumbnail, subtle distributed luma shift on high-res preview
+    Mock::given(method("GET"))
+        .and(path("/api/assets/b-lose/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(subtle_burst_png.clone(), "image/png"),
+        )
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/b-lose/thumbnail"))
+        .and(query_param("size", "thumbnail"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(png_bytes.clone(), "image/png"))
+        .mount(&mock_server)
+        .await;
 
     Mock::given(method("GET"))
         .and(path("/api/albums"))
@@ -7053,8 +7253,8 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
         .await
         .unwrap();
     assert_eq!(
-        ready_count, 3,
-        "all 3 false-burst duplicate groups must pass visual verification while real sequential burst stays held"
+        ready_count, 7,
+        "all 7 identical duplicate groups (including Pair 1/3/4 and already_hires PNG override) must be ReadyToMerge while subtle burst and preview-500 stay held"
     );
 
     let report = state
@@ -7063,13 +7263,17 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
         .await
         .clone()
         .unwrap();
-    assert_eq!(report.summary.ready_groups, 3);
-    assert_eq!(report.summary.held_back_groups, 1);
+    assert_eq!(report.summary.ready_groups, 7);
+    assert_eq!(report.summary.held_back_groups, 2);
 
     for ready_id in [
         "dup-same-unique-stem",
         "dup-takeout-paren1",
         "dup-asymmetric-exif",
+        "dup-pair1-seq-resave",
+        "dup-pair3-app-resave",
+        "dup-pair4-exif-25s-drift",
+        "dup-png-hires-burst",
     ] {
         let entry = report
             .entries
@@ -7085,11 +7289,24 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
         .unwrap();
     assert_eq!(burst_entry.verdict, DuplicateMergeVerdict::HeldBack);
     assert!(burst_entry.reason.contains("연번 파일명"));
+    assert!(burst_entry.reason.contains("고해상도 초고정밀 미달"));
+
+    let err_500_entry = report
+        .entries
+        .iter()
+        .find(|e| e.duplicate_id == "dup-burst-preview-500")
+        .unwrap();
+    assert_eq!(err_500_entry.verdict, DuplicateMergeVerdict::HeldBack);
+    assert!(err_500_entry.reason.contains("연번 파일명"));
+    assert!(err_500_entry.reason.contains("고해상도 프리뷰 조회 오류"));
 
     // 2. Verify Trash Reverse-Audit applies the exact same rules end-to-end:
     //    - `t-notes` (`Notes_180822_050441_069_1(1).jpg`, 20s delta) matches `a-notes` via normalized stem -> SafeDuplicate
-    //    - `t-noexif` (EXIF `dateTimeOriginal: null`, `fileCreatedAt` 20s later) matches `a-orig` via duplicateId -> SafeDuplicate
-    //    - `t-seq` (`IMG_5002.jpg`) vs `a-seq` (`IMG_5001.jpg`) -> NeedsReview
+    //    - `t-noexif` (EXIF `dateTimeOriginal: null`, `fileCreatedAt` 20s later) matches `a-orig` -> SafeDuplicate
+    //    - `t-p4` (25s EXIF drift, identical high-res preview) -> SafeDuplicate via ultra-strict burst override
+    //    - `t-seq` (`IMG_5002.jpg`, subtle preview shift) vs `a-seq` (`IMG_5001.jpg`) -> NeedsReview
+    //    - `t-p500` (burst-flagged, HTTP 500 on `size=preview`) -> NeedsReview (fail-closed)
+    //    - `t-res-burst` (4032x3024 vs 800x600 active + burst) -> NeedsReview (resolution downgrade blocks override)
     use mybox_immich_sync::trash_audit::{run_audit_immich_trash_with_limit, TrashAuditVerdict};
     use wiremock::matchers::body_partial_json;
 
@@ -7140,6 +7357,49 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
                         }
                     },
                     {
+                        "id": "t-p4",
+                        "originalFileName": "20181225_021812.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-ta-p4",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 932428,
+                            "make": "samsung",
+                            "model": "SM-N950N",
+                            "dateTimeOriginal": "2018-12-24T17:18:12.027+00:00"
+                        }
+                    },
+                    {
+                        "id": "t-p500",
+                        "originalFileName": "IMG_8102.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-ta-p500",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 2400000,
+                            "make": "Apple",
+                            "dateTimeOriginal": "2023-05-02T10:00:03Z"
+                        }
+                    },
+                    {
+                        "id": "t-res-burst",
+                        "originalFileName": "IMG_8202.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-ta-res-burst",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 2400000,
+                            "make": "Apple",
+                            "dateTimeOriginal": "2023-05-03T10:00:03Z"
+                        }
+                    },
+                    {
                         "id": "t-seq",
                         "originalFileName": "IMG_5002.jpg",
                         "isTrashed": true,
@@ -7150,7 +7410,7 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
                             "exifImageHeight": 3024,
                             "fileSizeInByte": 2400000,
                             "make": "Apple",
-                            "dateTimeOriginal": "2023-05-01T10:00:03Z"
+                            "dateTimeOriginal": "2023-05-04T10:00:03Z"
                         }
                     }
                 ],
@@ -7207,6 +7467,49 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
                         }
                     },
                     {
+                        "id": "a-p4",
+                        "originalFileName": "3472392193379624237_20231225155639119.jpg",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-ta-p4",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 3350667,
+                            "make": "samsung",
+                            "model": "SM-N950N",
+                            "dateTimeOriginal": "2018-12-24T17:17:47+00:00"
+                        }
+                    },
+                    {
+                        "id": "a-p500",
+                        "originalFileName": "IMG_8101.jpg",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-ta-p500",
+                        "exifInfo": {
+                            "exifImageWidth": 4032,
+                            "exifImageHeight": 3024,
+                            "fileSizeInByte": 2500000,
+                            "make": "Apple",
+                            "dateTimeOriginal": "2023-05-02T10:00:00Z"
+                        }
+                    },
+                    {
+                        "id": "a-res-burst",
+                        "originalFileName": "IMG_8201.jpg",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-ta-res-burst",
+                        "exifInfo": {
+                            "exifImageWidth": 800,
+                            "exifImageHeight": 600,
+                            "fileSizeInByte": 150000,
+                            "make": "Apple",
+                            "dateTimeOriginal": "2023-05-03T10:00:00Z"
+                        }
+                    },
+                    {
                         "id": "a-seq",
                         "originalFileName": "IMG_5001.jpg",
                         "isTrashed": false,
@@ -7217,7 +7520,7 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
                             "exifImageHeight": 3024,
                             "fileSizeInByte": 2500000,
                             "make": "Apple",
-                            "dateTimeOriginal": "2023-05-01T10:00:00Z"
+                            "dateTimeOriginal": "2023-05-04T10:00:00Z"
                         }
                     }
                 ],
@@ -7227,7 +7530,17 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
         .mount(&mock_server)
         .await;
 
-    for aid in ["t-notes", "a-notes", "t-noexif", "a-orig", "t-seq", "a-seq"] {
+    for aid in [
+        "t-notes",
+        "a-notes",
+        "t-noexif",
+        "a-orig",
+        "t-p4",
+        "a-p4",
+        "t-res-burst",
+        "a-res-burst",
+        "a-seq",
+    ] {
         Mock::given(method("GET"))
             .and(path(format!("/api/assets/{}/thumbnail", aid)))
             .respond_with(
@@ -7236,33 +7549,58 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
             .mount(&mock_server)
             .await;
     }
+    // `t-p500` / `a-p500`: burst-flagged identical thumbnail, HTTP 500 on `size=preview` -> fail-closed NeedsReview!
+    for aid in ["t-p500", "a-p500"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "preview"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "thumbnail"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(png_bytes.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+    }
+    // `t-seq` (real sequential burst): subtle preview shift -> stays NeedsReview!
+    Mock::given(method("GET"))
+        .and(path("/api/assets/t-seq/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(subtle_burst_png.clone(), "image/png"),
+        )
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/t-seq/thumbnail"))
+        .and(query_param("size", "thumbnail"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(png_bytes.clone(), "image/png"))
+        .mount(&mock_server)
+        .await;
 
     let safe_found = run_audit_immich_trash_with_limit(state.clone(), cfg, true, None)
         .await
         .unwrap();
-    assert_eq!(safe_found, 2);
+    assert_eq!(safe_found, 3);
 
     let audit_report = state.trash_audit_report.read().await.clone().unwrap();
-    assert_eq!(audit_report.summary.safe_duplicate, 2);
-    assert_eq!(audit_report.summary.needs_review, 1);
-    assert_eq!(
-        audit_report
-            .entries
-            .iter()
-            .find(|e| e.trashed.id == "t-notes")
-            .unwrap()
-            .verdict,
-        TrashAuditVerdict::SafeDuplicate
-    );
-    assert_eq!(
-        audit_report
-            .entries
-            .iter()
-            .find(|e| e.trashed.id == "t-noexif")
-            .unwrap()
-            .verdict,
-        TrashAuditVerdict::SafeDuplicate
-    );
+    assert_eq!(audit_report.summary.safe_duplicate, 3);
+    assert_eq!(audit_report.summary.needs_review, 3);
+    for safe_id in ["t-notes", "t-noexif", "t-p4"] {
+        assert_eq!(
+            audit_report
+                .entries
+                .iter()
+                .find(|e| e.trashed.id == safe_id)
+                .unwrap()
+                .verdict,
+            TrashAuditVerdict::SafeDuplicate,
+            "expected {} to be SafeDuplicate",
+            safe_id
+        );
+    }
     let seq_audit = audit_report
         .entries
         .iter()
@@ -7270,4 +7608,22 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
         .unwrap();
     assert_eq!(seq_audit.verdict, TrashAuditVerdict::NeedsReview);
     assert!(seq_audit.reason.contains("연번 파일명"));
+    assert!(seq_audit.reason.contains("고해상도 초고정밀 미달"));
+
+    let p500_audit = audit_report
+        .entries
+        .iter()
+        .find(|e| e.trashed.id == "t-p500")
+        .unwrap();
+    assert_eq!(p500_audit.verdict, TrashAuditVerdict::NeedsReview);
+    assert!(p500_audit.reason.contains("연번 파일명"));
+    assert!(p500_audit.reason.contains("고해상도 프리뷰 조회 오류"));
+
+    let res_burst_audit = audit_report
+        .entries
+        .iter()
+        .find(|e| e.trashed.id == "t-res-burst")
+        .unwrap();
+    assert_eq!(res_burst_audit.verdict, TrashAuditVerdict::NeedsReview);
+    assert!(res_burst_audit.reason.contains("고해상도"));
 }

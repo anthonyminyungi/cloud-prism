@@ -33,6 +33,20 @@ const SAFE_MAX_PATCH_CHROMA_MAE: f32 = 0.14;
 const SAFE_MAX_ASPECT_RATIO_DIFF: f64 = 0.05;
 const SAFE_MAX_PATCH_MAE: f32 = 0.035;
 const SAFE_MAX_P98_LUMA_DIFF: f32 = 0.09;
+
+// Ultra-strict high-res preview thresholds required to override a burst metadata warning
+// (e.g. re-saved messenger copies with sequential/timestamped filenames or EXIF time drift).
+// Fail-closed: only applies when 2nd-pass high-res `size=preview` verification actually succeeds.
+const BURST_OVERRIDE_MAX_DHASH_DISTANCE: u32 = 1;
+const BURST_OVERRIDE_MIN_RGB_CORRELATION: f32 = 0.996;
+const BURST_OVERRIDE_MAX_COLOR_MAE: f32 = 0.035;
+const BURST_OVERRIDE_MAX_CHROMA_MAE: f32 = 0.02;
+const BURST_OVERRIDE_MAX_PATCH_CHROMA_MAE: f32 = 0.05;
+const BURST_OVERRIDE_MAX_ASPECT_RATIO_DIFF: f64 = 0.01;
+// Intentionally matches SAFE_MAX_PATCH_MAE (3.5%) so sharp-edge JPEG recompression ringing passes
+// while still providing defense-in-depth for standalone callers.
+const BURST_OVERRIDE_MAX_PATCH_MAE: f32 = 0.035;
+const BURST_OVERRIDE_MAX_P98_LUMA_DIFF: f32 = 0.04;
 const REVIEW_MAX_DHASH_DISTANCE: u32 = 14;
 const REVIEW_MIN_RGB_CORRELATION: f32 = 0.85;
 const RESOLUTION_DOWNGRADE_RATIO: f64 = 1.15;
@@ -956,6 +970,54 @@ pub fn verify_visual_duplicate_pair(
     }
 }
 
+/// Ultra-strict pixel-identity verifier used ONLY on 2nd-pass high-resolution (`size=preview`)
+/// signatures to safely override a metadata-only burst warning (e.g. messenger re-saves with
+/// sequential filenames, app re-exports minutes later, or camera EXIF timestamp drift on the
+/// exact same photograph). Any subtle handheld shake, blink, or pose shift exceeds these limits.
+pub fn verify_ultra_strict_burst_override(sim: &VisualSimilarity) -> std::result::Result<(), String> {
+    if sim.low_variance_warning {
+        return Err(format!(
+            "단색 또는 저대비 이미지 (dHash {}/64)",
+            sim.dhash_distance
+        ));
+    }
+
+    let mut reasons: Vec<String> = Vec::new();
+    if sim.aspect_ratio_diff > BURST_OVERRIDE_MAX_ASPECT_RATIO_DIFF {
+        reasons.push(format!("종횡비 차이 {:.1}%", sim.aspect_ratio_diff * 100.0));
+    }
+    if sim.dhash_distance > BURST_OVERRIDE_MAX_DHASH_DISTANCE {
+        reasons.push(format!("dHash {}/64", sim.dhash_distance));
+    }
+    if sim.rgb_correlation < BURST_OVERRIDE_MIN_RGB_CORRELATION {
+        reasons.push(format!(
+            "유사도 {:.2}%",
+            sim.rgb_correlation.clamp(0.0, 1.0) * 100.0
+        ));
+    }
+    if sim.color_mae > BURST_OVERRIDE_MAX_COLOR_MAE {
+        reasons.push(format!("밝기·노출 차이 {:.3}", sim.color_mae));
+    }
+    if sim.chroma_mae > BURST_OVERRIDE_MAX_CHROMA_MAE {
+        reasons.push(format!("색상차 {:.3}", sim.chroma_mae));
+    }
+    if sim.max_patch_chroma_mae > BURST_OVERRIDE_MAX_PATCH_CHROMA_MAE {
+        reasons.push(format!("국소색상차 {:.3}", sim.max_patch_chroma_mae));
+    }
+    if sim.max_patch_mae > BURST_OVERRIDE_MAX_PATCH_MAE {
+        reasons.push(format!("최대패치 {:.1}%", sim.max_patch_mae * 100.0));
+    }
+    if sim.p98_luma_diff > BURST_OVERRIDE_MAX_P98_LUMA_DIFF {
+        reasons.push(format!("상위2% {:.1}%", sim.p98_luma_diff * 100.0));
+    }
+
+    if reasons.is_empty() {
+        Ok(())
+    } else {
+        Err(reasons.join(" · "))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum HighResPreviewOutcome {
     Passed(VisualSimilarity),
@@ -1136,6 +1198,30 @@ fn classify_candidate_match_with_exif(
     sim: VisualSimilarity,
     has_duplicate_id_candidate: bool,
 ) -> (TrashAuditVerdict, String) {
+    let (verdict, reason, _) = classify_candidate_match_detailed(
+        trashed,
+        trashed_exif_capture,
+        trashed_has_camera_exif,
+        matched,
+        matched_exif_capture,
+        matched_has_camera_exif,
+        sim,
+        has_duplicate_id_candidate,
+    );
+    (verdict, reason)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_candidate_match_detailed(
+    trashed: &TrashAuditAssetSummary,
+    trashed_exif_capture: Option<&str>,
+    trashed_has_camera_exif: bool,
+    matched: &TrashAuditAssetSummary,
+    matched_exif_capture: Option<&str>,
+    matched_has_camera_exif: bool,
+    sim: VisualSimilarity,
+    has_duplicate_id_candidate: bool,
+) -> (TrashAuditVerdict, String, Option<String>) {
     let (resolution_downgrade, raw_downgrade) = check_quality_regression(trashed, matched);
     let display_sim_pct = (sim.rgb_correlation.clamp(0.0, 1.0)) * 100.0;
 
@@ -1146,6 +1232,7 @@ fn classify_candidate_match_with_exif(
                 "단색 또는 저대비 이미지로 상관계수 산출 불가 — 수동 확인 필요 (dHash {}/64)",
                 sim.dhash_distance
             ),
+            None,
         );
     }
 
@@ -1189,15 +1276,17 @@ fn classify_candidate_match_with_exif(
             sim.p98_luma_diff * 100.0
         ));
     }
-    if let Some(burst_reason) = detect_burst_metadata_mismatch_with_exif(
+    let non_burst_downgrades = downgrade_reasons.len();
+    let burst_reason_opt = detect_burst_metadata_mismatch_with_exif(
         &trashed.original_file_name,
         trashed_exif_capture,
         trashed_has_camera_exif,
         &matched.original_file_name,
         matched_exif_capture,
         matched_has_camera_exif,
-    ) {
-        downgrade_reasons.push(burst_reason);
+    );
+    if let Some(ref burst_reason) = burst_reason_opt {
+        downgrade_reasons.push(burst_reason.clone());
     }
 
     if visual_base_pass {
@@ -1208,8 +1297,14 @@ fn classify_candidate_match_with_exif(
                     "활성 사진첩에 동등 이상 화질의 동일 보관본 생존 확인 (유사도 {:.1}%, dHash {}/64)",
                     display_sim_pct, sim.dhash_distance
                 ),
+                None,
             );
         } else {
+            let burst_only = if non_burst_downgrades == 0 {
+                burst_reason_opt
+            } else {
+                None
+            };
             return (
                 TrashAuditVerdict::NeedsReview,
                 format!(
@@ -1217,6 +1312,7 @@ fn classify_candidate_match_with_exif(
                     display_sim_pct,
                     downgrade_reasons.join(" · ")
                 ),
+                burst_only,
             );
         }
     }
@@ -1233,6 +1329,7 @@ fn classify_candidate_match_with_exif(
                     display_sim_pct,
                     sim.dhash_distance
                 ),
+                None,
             );
         }
         return (
@@ -1241,6 +1338,7 @@ fn classify_candidate_match_with_exif(
                 "중간 유사도 구간 — 좌우 비교 후 직접 판단 필요 (유사도 {:.1}%, dHash {}/64)",
                 display_sim_pct, sim.dhash_distance
             ),
+            None,
         );
     }
 
@@ -1251,6 +1349,7 @@ fn classify_candidate_match_with_exif(
                 "Immich duplicateId 일치 후보가 있으나 시각 유사도 기준 미달 (유사도 {:.1}%, dHash {}/64)",
                 display_sim_pct, sim.dhash_distance
             ),
+            None,
         );
     }
 
@@ -1260,6 +1359,7 @@ fn classify_candidate_match_with_exif(
             "보관함에 시각적으로 일치하는 사진이 없습니다 (최고 유사도 {:.1}%, dHash {}/64 — 직접 삭제한 단독 사진일 수 있음)",
             display_sim_pct, sim.dhash_distance
         ),
+        None,
     )
 }
 
@@ -1363,14 +1463,16 @@ async fn get_or_fetch_signature(
     sig
 }
 
-fn verdict_rank(verdict: TrashAuditVerdict) -> u8 {
+fn verdict_rank_with_burst(verdict: TrashAuditVerdict, burst_only: bool) -> u8 {
     match verdict {
-        TrashAuditVerdict::SafeDuplicate => 2,
+        TrashAuditVerdict::SafeDuplicate => 3,
+        TrashAuditVerdict::NeedsReview if burst_only => 2,
         TrashAuditVerdict::NeedsReview => 1,
         TrashAuditVerdict::NoMatch => 0,
     }
 }
 
+#[cfg(test)]
 fn is_better_candidate_match(
     cand_verdict: TrashAuditVerdict,
     cand_sim: &VisualSimilarity,
@@ -1379,8 +1481,31 @@ fn is_better_candidate_match(
     best_sim: &VisualSimilarity,
     best_meta: &ActiveImageMeta,
 ) -> bool {
-    let vr_c = verdict_rank(cand_verdict);
-    let vr_b = verdict_rank(best_verdict);
+    is_better_candidate_match_with_burst_rank(
+        cand_verdict,
+        false,
+        cand_sim,
+        cand_meta,
+        best_verdict,
+        false,
+        best_sim,
+        best_meta,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_better_candidate_match_with_burst_rank(
+    cand_verdict: TrashAuditVerdict,
+    cand_burst_only: bool,
+    cand_sim: &VisualSimilarity,
+    cand_meta: &ActiveImageMeta,
+    best_verdict: TrashAuditVerdict,
+    best_burst_only: bool,
+    best_sim: &VisualSimilarity,
+    best_meta: &ActiveImageMeta,
+) -> bool {
+    let vr_c = verdict_rank_with_burst(cand_verdict, cand_burst_only);
+    let vr_b = verdict_rank_with_burst(best_verdict, best_burst_only);
     if vr_c != vr_b {
         return vr_c > vr_b;
     }
@@ -1584,13 +1709,15 @@ async fn evaluate_single_trashed_image(
         CandidateSource,
         VisualSimilarity,
         TrashAuditVerdict,
+        String,
+        Option<String>,
     )> = None;
     for (cand_meta, source) in &candidates {
         if let Some(c_sig) = get_or_fetch_signature(immich_target, &cand_meta.id, sig_cache).await {
             let sim = compare_signatures(&t_sig, &c_sig);
             let cand_summary = TrashAuditAssetSummary::from_active_meta(cand_meta);
             let is_dup_id_cand = *source == CandidateSource::DuplicateId;
-            let (cand_verdict, _) = classify_candidate_match_with_exif(
+            let (cand_verdict, cand_reason, cand_burst_only) = classify_candidate_match_detailed(
                 &trashed_summary,
                 trashed_exif_capture.as_deref(),
                 trashed_has_cam_exif,
@@ -1602,22 +1729,34 @@ async fn evaluate_single_trashed_image(
             );
             let replace = match &best {
                 None => true,
-                Some((best_meta, _, best_sim, best_verdict)) => is_better_candidate_match(
-                    cand_verdict,
-                    &sim,
-                    cand_meta,
-                    *best_verdict,
-                    best_sim,
-                    best_meta,
-                ),
+                Some((best_meta, _, best_sim, best_verdict, _, best_burst_only)) => {
+                    is_better_candidate_match_with_burst_rank(
+                        cand_verdict,
+                        cand_burst_only.is_some(),
+                        &sim,
+                        cand_meta,
+                        *best_verdict,
+                        best_burst_only.is_some(),
+                        best_sim,
+                        best_meta,
+                    )
+                }
             };
             if replace {
-                best = Some((cand_meta.clone(), *source, sim, cand_verdict));
+                best = Some((
+                    cand_meta.clone(),
+                    *source,
+                    sim,
+                    cand_verdict,
+                    cand_reason,
+                    cand_burst_only,
+                ));
             }
         }
     }
 
-    let Some((best_meta, best_source, best_sim, _)) = best else {
+    let Some((best_meta, best_source, best_sim, mut verdict, mut reason, burst_only_reason)) = best
+    else {
         let fallback_matched = candidates
             .first()
             .map(|(m, _)| TrashAuditAssetSummary::from_active_meta(m));
@@ -1639,20 +1778,10 @@ async fn evaluate_single_trashed_image(
     };
 
     let matched_summary = TrashAuditAssetSummary::from_active_meta(&best_meta);
-    let (mut verdict, mut reason) = classify_candidate_match_with_exif(
-        &trashed_summary,
-        trashed_exif_capture.as_deref(),
-        trashed_has_cam_exif,
-        &matched_summary,
-        best_meta.exif_capture_time.as_deref(),
-        best_meta.has_camera_exif,
-        best_sim,
-        best_source == CandidateSource::DuplicateId,
-    );
     let mut final_sim = best_sim;
 
     // 2nd-pass high-resolution preview verification (~1440px -> 256x256 8x8 + p98)
-    // only for pairs about to be awarded SafeDuplicate, keeping NAS RAM footprint flat.
+    // for SafeDuplicate candidates AND burst-metadata-only holds (ultra-strict override, fail-closed).
     if verdict == TrashAuditVerdict::SafeDuplicate {
         match verify_pair_high_res_preview(immich_target, &trashed.id, &best_meta.id).await {
             HighResPreviewOutcome::Passed(hi_sim) => {
@@ -1679,6 +1808,47 @@ async fn evaluate_single_trashed_image(
                 );
             }
             HighResPreviewOutcome::PreviewUnavailable => {}
+        }
+    } else if let Some(b_reason) = burst_only_reason {
+        match verify_pair_high_res_preview(immich_target, &trashed.id, &best_meta.id).await {
+            HighResPreviewOutcome::Passed(hi_sim) => {
+                final_sim = hi_sim;
+                match verify_ultra_strict_burst_override(&hi_sim) {
+                    Ok(()) => {
+                        verdict = TrashAuditVerdict::SafeDuplicate;
+                        reason = format!(
+                            "활성 사진첩에 동일 보관본 생존 확인 · 연사 의심 메타데이터를 고해상도 프리뷰 초고정밀 픽셀 일치로 해제·통과 (유사도 {:.1}%, dHash {}/64, 최대패치 {:.1}%, 상위2% {:.1}%)",
+                            hi_sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+                            hi_sim.dhash_distance,
+                            hi_sim.max_patch_mae * 100.0,
+                            hi_sim.p98_luma_diff * 100.0
+                        );
+                    }
+                    Err(strict_err) => {
+                        reason = format!(
+                            "시각 유사도 통과({:.1}%)했으나 보호 가드로 보류: {} (고해상도 초고정밀 미달: {})",
+                            hi_sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+                            b_reason,
+                            strict_err
+                        );
+                    }
+                }
+            }
+            HighResPreviewOutcome::Rejected(hi_sim, hi_reason) => {
+                final_sim = hi_sim;
+                reason = format!(
+                    "{} · 고해상도 프리뷰 정밀 비교에서 미세 차이 감지 — 수동 확인 필요: {}",
+                    b_reason, hi_reason
+                );
+            }
+            HighResPreviewOutcome::TransientError(err_msg) => {
+                // Fail-closed: surface transient preview failure alongside the burst guard reason.
+                reason = format!("{} · {}", b_reason, err_msg);
+            }
+            HighResPreviewOutcome::PreviewUnavailable => {
+                // Fail-closed: never override burst metadata without a verified high-res preview.
+                reason = format!("{} (고해상도 프리뷰 미제공으로 보류 유지)", b_reason);
+            }
         }
     }
 
@@ -3203,6 +3373,153 @@ mod tests {
             false,
         );
         assert_eq!(v_missing_exif, TrashAuditVerdict::SafeDuplicate);
+    }
+
+    #[test]
+    fn test_ultra_strict_burst_override_passes_identical_reencode_and_blocks_subtle_shift() {
+        let base = make_colorful_pattern(256, 256);
+        let png_bytes = encode_rgb(&base, ImageFormat::Png);
+        let jpg_bytes = encode_rgb(&base, ImageFormat::Jpeg);
+
+        let hi_png = decode_high_res_image_signature(&png_bytes).unwrap();
+        let hi_jpg = decode_high_res_image_signature(&jpg_bytes).unwrap();
+        let reencode_sim = compare_signatures(&hi_png, &hi_jpg);
+        assert!(
+            verify_ultra_strict_burst_override(&reencode_sim).is_ok(),
+            "identical PNG vs JPEG reencode must pass ultra-strict burst override: {:?}",
+            reencode_sim
+        );
+
+        // Subtle handheld micro-shift (p98 = 5.5%): passes standard 9% guard, MUST fail ultra-strict 4% guard!
+        let subtle_sim = VisualSimilarity {
+            dhash_distance: 0,
+            rgb_correlation: 0.998,
+            color_mae: 0.008,
+            chroma_mae: 0.006,
+            max_patch_chroma_mae: 0.012,
+            max_patch_mae: 0.025,
+            p98_luma_diff: 0.055,
+            aspect_ratio_diff: 0.0,
+            low_variance_warning: false,
+        };
+        let err = verify_ultra_strict_burst_override(&subtle_sim).unwrap_err();
+        assert!(err.contains("상위2%"), "expected p98 reason, got {}", err);
+
+        // Exposure-bracketed (AEB) uniform brightness shift (+24 RGB): dHash/RGB-corr/chroma/mean-centered patch
+        // stay near-identical, so `color_mae` MUST catch it!
+        let mut brighter = base.clone();
+        for px in brighter.pixels_mut() {
+            *px = Rgb([
+                px[0].saturating_add(24),
+                px[1].saturating_add(24),
+                px[2].saturating_add(24),
+            ]);
+        }
+        let brighter_png = encode_rgb(&brighter, ImageFormat::Png);
+        let hi_bright = decode_high_res_image_signature(&brighter_png).unwrap();
+        let aeb_sim = compare_signatures(&hi_png, &hi_bright);
+        let aeb_err = verify_ultra_strict_burst_override(&aeb_sim).unwrap_err();
+        assert!(
+            aeb_err.contains("밝기·노출 차이"),
+            "exposure-bracketed shift must be caught by color_mae, got {} (sim={:?})",
+            aeb_err,
+            aeb_sim
+        );
+
+        // Low-variance solid image must never override burst metadata
+        let flat_sim = VisualSimilarity {
+            low_variance_warning: true,
+            ..subtle_sim
+        };
+        assert!(verify_ultra_strict_burst_override(&flat_sim).is_err());
+    }
+
+    #[test]
+    fn test_burst_only_needs_review_outranks_non_burst_and_quality_regression_blocks_override() {
+        let perfect_sim = VisualSimilarity {
+            dhash_distance: 0,
+            rgb_correlation: 0.9990,
+            color_mae: 0.002,
+            chroma_mae: 0.002,
+            max_patch_chroma_mae: 0.004,
+            max_patch_mae: 0.004,
+            p98_luma_diff: 0.008,
+            aspect_ratio_diff: 0.0,
+            low_variance_warning: false,
+        };
+        let slightly_higher_sim = VisualSimilarity {
+            rgb_correlation: 0.9995,
+            ..perfect_sim
+        };
+
+        let lowres_meta = ActiveImageMeta {
+            id: "m-lowres".to_string(),
+            original_file_name: "IMG_5001.jpg".to_string(),
+            width: Some(800),
+            height: Some(600),
+            file_size: Some(200_000),
+            capture_time: Some("2025-05-01T10:00:00Z".to_string()),
+            exif_capture_time: Some("2025-05-01T10:00:00Z".to_string()),
+            has_camera_exif: true,
+            capture_epoch: Some(1_746_093_600),
+            duplicate_id: None,
+            format_tier: 1,
+        };
+        let fullres_burst_meta = ActiveImageMeta {
+            id: "m-full-burst".to_string(),
+            original_file_name: "IMG_5001.jpg".to_string(),
+            width: Some(4032),
+            height: Some(3024),
+            file_size: Some(2_500_000),
+            capture_time: Some("2025-05-01T10:00:00Z".to_string()),
+            exif_capture_time: Some("2025-05-01T10:00:00Z".to_string()),
+            has_camera_exif: true,
+            capture_epoch: Some(1_746_093_600),
+            duplicate_id: None,
+            format_tier: 1,
+        };
+
+        let trashed = dummy_summary("t-burst", "IMG_5002.jpg", 4032, 3024);
+        let (v_low, _, burst_low) = classify_candidate_match_detailed(
+            &trashed,
+            Some("2025-05-01T10:00:03Z"),
+            true,
+            &TrashAuditAssetSummary::from_active_meta(&lowres_meta),
+            Some("2025-05-01T10:00:00Z"),
+            true,
+            slightly_higher_sim,
+            false,
+        );
+        assert_eq!(v_low, TrashAuditVerdict::NeedsReview);
+        assert!(
+            burst_low.is_none(),
+            "resolution_downgrade combined with burst must NOT produce burst_only_reason"
+        );
+
+        let (v_full, _, burst_full) = classify_candidate_match_detailed(
+            &trashed,
+            Some("2025-05-01T10:00:03Z"),
+            true,
+            &TrashAuditAssetSummary::from_active_meta(&fullres_burst_meta),
+            Some("2025-05-01T10:00:00Z"),
+            true,
+            perfect_sim,
+            false,
+        );
+        assert_eq!(v_full, TrashAuditVerdict::NeedsReview);
+        assert!(burst_full.is_some());
+
+        // Burst-only NeedsReview candidate MUST outrank non-burst NeedsReview even with lower 250px rgb_correlation
+        assert!(is_better_candidate_match_with_burst_rank(
+            v_full,
+            burst_full.is_some(),
+            &perfect_sim,
+            &fullres_burst_meta,
+            v_low,
+            burst_low.is_some(),
+            &slightly_higher_sim,
+            &lowres_meta,
+        ));
     }
 
     #[test]

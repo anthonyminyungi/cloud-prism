@@ -27,10 +27,10 @@ use crate::targets::immich::{
     ImmichDuplicateAssetDto, ImmichTarget, ThumbnailHealth, IMMICH_SYNC_DEVICE_ID,
 };
 use crate::trash_audit::{
-    compare_signatures, decode_high_res_image_signature, decode_image_signature,
+    decode_high_res_image_signature, decode_image_signature,
     detect_burst_metadata_mismatch_with_exif, verify_pair_high_res_preview,
-    verify_visual_duplicate_pair, verify_visual_duplicate_video_pair, HighResPreviewOutcome,
-    ImageSignature, VisualSimilarity,
+    verify_ultra_strict_burst_override, verify_visual_duplicate_pair,
+    verify_visual_duplicate_video_pair, HighResPreviewOutcome, ImageSignature, VisualSimilarity,
 };
 use crate::targets::nextcloud::NextcloudTarget;
 use crate::targets::{TargetProvider, UploadContext, UploadOutcome, VerifyStatus};
@@ -3134,48 +3134,23 @@ async fn run_merge_immich_duplicates_core(
 
                     let loser_exif_capture_iso = asset_exif_capture_iso(loser);
                     let loser_has_camera_exif = has_camera_exif(loser);
-                    if let Some(burst_reason) = detect_burst_metadata_mismatch_with_exif(
+                    let burst_reason_opt = detect_burst_metadata_mismatch_with_exif(
                         &initial_plan.winner.original_file_name,
                         winner_exif_capture_iso.as_deref(),
                         winner_has_camera_exif,
                         &loser.original_file_name,
                         loser_exif_capture_iso.as_deref(),
                         loser_has_camera_exif,
-                    ) {
-                        skipped_visual_losers += 1;
-                        let sim_opt = loser_sig.map(|l_sig| compare_signatures(w_sig, l_sig));
-                        hold_reasons.push(burst_reason.clone());
-                        loser_reports.push(loser_entry_from_sim(
-                            loser,
-                            false,
-                            sim_opt,
-                            burst_reason.clone(),
-                        ));
-                        state
-                            .emit_warn(
-                                "repair",
-                                JobState::Syncing,
-                                Some(loser.original_file_name.clone()),
-                                format!(
-                                    "[{}] 연속 촬영 보호 가드로 병합 보류 ({} ↔ {}): {}",
-                                    mode_tag,
-                                    loser.original_file_name,
-                                    initial_plan.winner.original_file_name,
-                                    burst_reason
-                                ),
-                            )
-                            .await;
-                        continue;
-                    }
+                    );
 
                     match loser_sig {
                         Some(l_sig) => match verify_visual_duplicate_pair(w_sig, l_sig) {
                             Ok(sim) => {
                                 // 2nd-pass high-res preview verification when 1st pass only inspected 250px thumbnails
-                                let hi_outcome = if (winner_used_hires && loser_used_hires)
-                                    || winner_preview_unavail
-                                    || loser_preview_unavail
-                                {
+                                let already_hires = winner_used_hires && loser_used_hires;
+                                let hi_outcome = if already_hires {
+                                    HighResPreviewOutcome::Passed(sim)
+                                } else if winner_preview_unavail || loser_preview_unavail {
                                     HighResPreviewOutcome::PreviewUnavailable
                                 } else {
                                     verify_pair_high_res_preview(
@@ -3189,10 +3164,16 @@ async fn run_merge_immich_duplicates_core(
                                 match hi_outcome {
                                     HighResPreviewOutcome::Rejected(hi_sim, hi_reason) => {
                                         skipped_visual_losers += 1;
-                                        let reason = format!(
-                                            "고해상도 프리뷰 정밀 비교 보류: {}",
-                                            hi_reason
-                                        );
+                                        let reason = match burst_reason_opt {
+                                            Some(b_reason) => format!(
+                                                "{} · 고해상도 프리뷰 정밀 비교 보류: {}",
+                                                b_reason, hi_reason
+                                            ),
+                                            None => format!(
+                                                "고해상도 프리뷰 정밀 비교 보류: {}",
+                                                hi_reason
+                                            ),
+                                        };
                                         hold_reasons.push(reason.clone());
                                         loser_reports.push(loser_entry_from_sim(
                                             loser,
@@ -3217,12 +3198,16 @@ async fn run_merge_immich_duplicates_core(
                                     }
                                     HighResPreviewOutcome::TransientError(err_msg) => {
                                         skipped_visual_losers += 1;
-                                        hold_reasons.push(err_msg.clone());
+                                        let reason = match burst_reason_opt {
+                                            Some(b_reason) => format!("{} · {}", b_reason, err_msg),
+                                            None => err_msg,
+                                        };
+                                        hold_reasons.push(reason.clone());
                                         loser_reports.push(loser_entry_from_sim(
                                             loser,
                                             false,
                                             Some(sim),
-                                            err_msg.clone(),
+                                            reason.clone(),
                                         ));
                                         state
                                             .emit_warn(
@@ -3234,47 +3219,123 @@ async fn run_merge_immich_duplicates_core(
                                                     mode_tag,
                                                     loser.original_file_name,
                                                     initial_plan.winner.original_file_name,
-                                                    err_msg
+                                                    reason
                                                 ),
                                             )
                                             .await;
                                     }
                                     HighResPreviewOutcome::Passed(hi_sim) => {
-                                        verified_losers.push(loser.clone());
-                                        loser_reports.push(loser_entry_from_sim(
-                                            loser,
-                                            true,
-                                            Some(hi_sim),
-                                            format!(
-                                                "고해상도 프리뷰·비율·색감·8×8 패치 정밀 검증 통과 (유사도 {:.1}%, dHash {}/64)",
-                                                hi_sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
-                                                hi_sim.dhash_distance
-                                            ),
-                                        ));
+                                        if let Some(b_reason) = burst_reason_opt {
+                                            match verify_ultra_strict_burst_override(&hi_sim) {
+                                                Ok(()) => {
+                                                    verified_losers.push(loser.clone());
+                                                    loser_reports.push(loser_entry_from_sim(
+                                                        loser,
+                                                        true,
+                                                        Some(hi_sim),
+                                                        format!(
+                                                            "연사 의심 메타데이터를 고해상도 프리뷰 초고정밀 픽셀 일치로 해제·통과 (유사도 {:.1}%, dHash {}/64, 최대패치 {:.1}%, 상위2% {:.1}%)",
+                                                            hi_sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+                                                            hi_sim.dhash_distance,
+                                                            hi_sim.max_patch_mae * 100.0,
+                                                            hi_sim.p98_luma_diff * 100.0
+                                                        ),
+                                                    ));
+                                                }
+                                                Err(strict_err) => {
+                                                    skipped_visual_losers += 1;
+                                                    let reason = format!(
+                                                        "{} (고해상도 초고정밀 미달: {})",
+                                                        b_reason, strict_err
+                                                    );
+                                                    hold_reasons.push(reason.clone());
+                                                    loser_reports.push(loser_entry_from_sim(
+                                                        loser,
+                                                        false,
+                                                        Some(hi_sim),
+                                                        reason.clone(),
+                                                    ));
+                                                    state
+                                                        .emit_warn(
+                                                            "repair",
+                                                            JobState::Syncing,
+                                                            Some(loser.original_file_name.clone()),
+                                                            format!(
+                                                                "[{}] 연속 촬영 보호 가드로 병합 보류 ({} ↔ {}): {}",
+                                                                mode_tag,
+                                                                loser.original_file_name,
+                                                                initial_plan.winner.original_file_name,
+                                                                reason
+                                                            ),
+                                                        )
+                                                        .await;
+                                                }
+                                            }
+                                        } else {
+                                            verified_losers.push(loser.clone());
+                                            loser_reports.push(loser_entry_from_sim(
+                                                loser,
+                                                true,
+                                                Some(hi_sim),
+                                                format!(
+                                                    "고해상도 프리뷰·비율·색감·8×8 패치 정밀 검증 통과 (유사도 {:.1}%, dHash {}/64)",
+                                                    hi_sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+                                                    hi_sim.dhash_distance
+                                                ),
+                                            ));
+                                        }
                                     }
                                     HighResPreviewOutcome::PreviewUnavailable => {
-                                        verified_losers.push(loser.clone());
-                                        let pass_label = if winner_used_hires && loser_used_hires {
-                                            "고해상도 프리뷰·비율·색감·8×8 패치 정밀 검증 통과"
+                                        if let Some(b_reason) = burst_reason_opt {
+                                            // Fail-closed: never override burst metadata using only a 250px thumbnail.
+                                            skipped_visual_losers += 1;
+                                            let reason = format!(
+                                                "{} (고해상도 프리뷰 미제공으로 보류 유지)",
+                                                b_reason
+                                            );
+                                            hold_reasons.push(reason.clone());
+                                            loser_reports.push(loser_entry_from_sim(
+                                                loser,
+                                                false,
+                                                Some(sim),
+                                                reason.clone(),
+                                            ));
+                                            state
+                                                .emit_warn(
+                                                    "repair",
+                                                    JobState::Syncing,
+                                                    Some(loser.original_file_name.clone()),
+                                                    format!(
+                                                        "[{}] 연속 촬영 보호 가드로 병합 보류 ({} ↔ {}): {}",
+                                                        mode_tag,
+                                                        loser.original_file_name,
+                                                        initial_plan.winner.original_file_name,
+                                                        reason
+                                                    ),
+                                                )
+                                                .await;
                                         } else {
-                                            "시각·비율·색감·8×8 패치 정밀 검증 통과"
-                                        };
-                                        loser_reports.push(loser_entry_from_sim(
-                                            loser,
-                                            true,
-                                            Some(sim),
-                                            format!(
-                                                "{} (유사도 {:.1}%, dHash {}/64)",
-                                                pass_label,
-                                                sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
-                                                sim.dhash_distance
-                                            ),
-                                        ));
+                                            verified_losers.push(loser.clone());
+                                            loser_reports.push(loser_entry_from_sim(
+                                                loser,
+                                                true,
+                                                Some(sim),
+                                                format!(
+                                                    "시각·비율·색감·8×8 패치 정밀 검증 통과 (유사도 {:.1}%, dHash {}/64)",
+                                                    sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+                                                    sim.dhash_distance
+                                                ),
+                                            ));
+                                        }
                                     }
                                 }
                             }
-                            Err((sim, reason)) => {
+                            Err((sim, vis_reason)) => {
                                 skipped_visual_losers += 1;
+                                let reason = match burst_reason_opt {
+                                    Some(b_reason) => format!("{} · {}", b_reason, vis_reason),
+                                    None => vis_reason,
+                                };
                                 hold_reasons.push(reason.clone());
                                 loser_reports.push(loser_entry_from_sim(
                                     loser,
@@ -3300,19 +3361,32 @@ async fn run_merge_immich_duplicates_core(
                         },
                         None => {
                             skipped_visual_losers += 1;
-                            let reason = "중복본 썸네일 시각 검증 불가(Fail-Closed)로 병합 보류".to_string();
+                            let reason = match burst_reason_opt {
+                                Some(b_reason) => format!(
+                                    "{} · 중복본 썸네일 시각 검증 불가(Fail-Closed)",
+                                    b_reason
+                                ),
+                                None => "중복본 썸네일 시각 검증 불가(Fail-Closed)로 병합 보류"
+                                    .to_string(),
+                            };
                             hold_reasons.push(reason.clone());
-                            loser_reports.push(loser_entry_from_sim(loser, false, None, reason));
+                            loser_reports.push(loser_entry_from_sim(
+                                loser,
+                                false,
+                                None,
+                                reason.clone(),
+                            ));
                             state
                                 .emit_warn(
                                     "repair",
                                     JobState::Syncing,
                                     Some(loser.original_file_name.clone()),
                                     format!(
-                                        "[{}] 중복본 썸네일 시각 검증 불가로 병합 보류 ({} ↔ {})",
+                                        "[{}] 중복본 썸네일 시각 검증 불가로 병합 보류 ({} ↔ {}): {}",
                                         mode_tag,
                                         loser.original_file_name,
-                                        initial_plan.winner.original_file_name
+                                        initial_plan.winner.original_file_name,
+                                        reason
                                     ),
                                 )
                                 .await;
