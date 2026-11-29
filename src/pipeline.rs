@@ -5,6 +5,7 @@ use crate::duplicate_merge::{
     DuplicateMergeLoserEntry, DuplicateMergeReport, DuplicateMergeResolution, DuplicateMergeSummary,
     DuplicateMergeVerdict,
 };
+use crate::immich_db::{ImmichDbClient, ImmichDbRenameError, ImmichFilenameUpdater};
 use crate::limiter::RateLimiter;
 use crate::router::{
     extract_timestamp_from_filename, inspect_file_path, pick_older_timestamp,
@@ -2386,6 +2387,7 @@ async fn fetch_asset_signature_for_merge(
 fn build_absorbed_summary(
     plan: &DuplicateMergePlan,
     albums_to_join: &[(String, String)],
+    db_rename_enabled: bool,
 ) -> String {
     let mut absorbed_parts: Vec<String> = Vec::new();
     if let Some(ref dt) = plan.metadata_update.date_time_original {
@@ -2420,6 +2422,11 @@ fn build_absorbed_summary(
     if plan.merged_live_photo_video_id.is_some() {
         absorbed_parts.push("라이브포토 영상".to_string());
     }
+    if db_rename_enabled {
+        if let Some(ref name) = plan.merged_original_file_name {
+            absorbed_parts.push(format!("파일명(비공식 DB)={}", name));
+        }
+    }
 
     if absorbed_parts.is_empty() {
         "Winner에 이미 모든 최신/최적 메타데이터 보유".to_string()
@@ -2428,26 +2435,88 @@ fn build_absorbed_summary(
     }
 }
 
-pub async fn execute_duplicate_merge_plan(
+#[derive(Debug)]
+pub enum DuplicateMergeExecutionError {
+    GroupHeld(anyhow::Error),
+    DbInfrastructure(String),
+}
+
+impl std::fmt::Display for DuplicateMergeExecutionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GroupHeld(err) => write!(f, "{}", err),
+            Self::DbInfrastructure(msg) => write!(f, "{}", msg),
+        }
+    }
+}
+
+impl std::error::Error for DuplicateMergeExecutionError {}
+
+pub(crate) async fn preflight_immich_db_client(
+    state: &Arc<AppState>,
+    config: &AppConfig,
+    immich_target: &ImmichTarget,
+) -> Result<Option<ImmichDbClient>> {
+    if !config.enable_immich_db_rename {
+        return Ok(None);
+    }
+    match ImmichDbClient::connect_and_verify(
+        &config.immich_db_url,
+        Some(immich_target),
+        config.immich_filename_rollback_path(),
+    )
+    .await
+    {
+        Ok((client, msg)) => {
+            state
+                .record_connection_result("immich_db", true, msg)
+                .await;
+            Ok(Some(client))
+        }
+        Err(err) => {
+            let err_msg = err.to_string();
+            state
+                .record_connection_result("immich_db", false, err_msg.clone())
+                .await;
+            Err(anyhow!(
+                "비공식 Immich DB 사전 검증(Preflight) 실패: {}",
+                err_msg
+            ))
+        }
+    }
+}
+
+pub async fn execute_duplicate_merge_plan_with_updater(
     state: &Arc<AppState>,
     immich_target: &ImmichTarget,
     plan: &DuplicateMergePlan,
     albums_to_join: &[(String, String)],
     mode_tag: &str,
     job_state: JobState,
-) -> Result<()> {
+    filename_updater: Option<&dyn ImmichFilenameUpdater>,
+) -> std::result::Result<Option<String>, DuplicateMergeExecutionError> {
     if plan.metadata_update.has_updates() {
         immich_target
             .update_asset_metadata(&plan.metadata_update)
             .await
-            .map_err(|err| anyhow!("메타데이터 병합 실패로 삭제 보류: {}", err))?;
+            .map_err(|err| {
+                DuplicateMergeExecutionError::GroupHeld(anyhow!(
+                    "메타데이터 병합 실패로 삭제 보류: {}",
+                    err
+                ))
+            })?;
     }
 
     if let Some(ref vid_id) = plan.merged_live_photo_video_id {
         immich_target
             .link_live_photo_video(&plan.winner.id, vid_id)
             .await
-            .map_err(|err| anyhow!("라이브포토 영상 연결 실패로 삭제 보류: {}", err))?;
+            .map_err(|err| {
+                DuplicateMergeExecutionError::GroupHeld(anyhow!(
+                    "라이브포토 영상 연결 실패로 삭제 보류: {}",
+                    err
+                ))
+            })?;
     }
 
     for (album_id, album_name) in albums_to_join {
@@ -2457,17 +2526,17 @@ pub async fn execute_duplicate_merge_plan(
         {
             let err_str = err.to_string();
             if err_str.contains("HTTP 403") {
-                return Err(anyhow!(
+                return Err(DuplicateMergeExecutionError::GroupHeld(anyhow!(
                     "공유 앨범('{}') 쓰기 권한 부족(HTTP 403)으로 삭제 보류: {}",
                     album_name,
                     err_str
-                ));
+                )));
             }
-            return Err(anyhow!(
+            return Err(DuplicateMergeExecutionError::GroupHeld(anyhow!(
                 "앨범('{}') 편입 실패로 삭제 보류: {}",
                 album_name,
                 err_str
-            ));
+            )));
         }
     }
 
@@ -2475,20 +2544,64 @@ pub async fn execute_duplicate_merge_plan(
         immich_target
             .add_assets_to_tag(tag_id, std::slice::from_ref(&plan.winner.id))
             .await
-            .map_err(|err| anyhow!("태그 편입 실패로 삭제 보류: {}", err))?;
+            .map_err(|err| {
+                DuplicateMergeExecutionError::GroupHeld(anyhow!(
+                    "태그 편입 실패로 삭제 보류: {}",
+                    err
+                ))
+            })?;
+    }
+
+    let mut applied_new_name: Option<String> = None;
+    if let (Some(updater), Some(ref new_name)) =
+        (filename_updater, &plan.merged_original_file_name)
+    {
+        match updater
+            .rename_asset_original_file_name(
+                &plan.duplicate_id,
+                &plan.winner.id,
+                &plan.winner.original_file_name,
+                new_name,
+            )
+            .await
+        {
+            Ok(()) => {
+                applied_new_name = Some(new_name.clone());
+            }
+            Err(ImmichDbRenameError::RowMismatch {
+                asset_id,
+                expected_db_value,
+            }) => {
+                return Err(DuplicateMergeExecutionError::GroupHeld(anyhow!(
+                    "Immich DB 파일명 불일치(asset={}, expected='{}')로 패자 삭제 보류(Fail-Closed)",
+                    asset_id,
+                    expected_db_value
+                )));
+            }
+            Err(ImmichDbRenameError::Infrastructure(msg)) => {
+                return Err(DuplicateMergeExecutionError::DbInfrastructure(msg));
+            }
+        }
     }
 
     for loser_id in &plan.loser_ids_to_unlink_live_video {
         immich_target
             .unlink_live_photo_video(loser_id)
             .await
-            .map_err(|err| anyhow!("중복본 라이브포토 연결 해제 실패로 삭제 보류: {}", err))?;
+            .map_err(|err| {
+                DuplicateMergeExecutionError::GroupHeld(anyhow!(
+                    "중복본 라이브포토 연결 해제 실패로 삭제 보류: {}",
+                    err
+                ))
+            })?;
     }
 
     immich_target
         .trash_assets(&plan.loser_ids)
         .await
-        .map_err(|err| anyhow!("중복본 휴지통 이동 실패: {}", err))?;
+        .map_err(|err| {
+            DuplicateMergeExecutionError::GroupHeld(anyhow!("중복본 휴지통 이동 실패: {}", err))
+        })?;
 
     // Only match local DB `resource_id` against `device_asset_id` when the asset was uploaded
     // by this sync engine (or when `device_id` is omitted in older/mock responses).
@@ -2533,7 +2646,32 @@ pub async fn execute_duplicate_merge_plan(
             .await;
     }
 
-    Ok(())
+    Ok(applied_new_name)
+}
+
+pub async fn execute_duplicate_merge_plan(
+    state: &Arc<AppState>,
+    immich_target: &ImmichTarget,
+    plan: &DuplicateMergePlan,
+    albums_to_join: &[(String, String)],
+    mode_tag: &str,
+    job_state: JobState,
+) -> Result<()> {
+    execute_duplicate_merge_plan_with_updater(
+        state,
+        immich_target,
+        plan,
+        albums_to_join,
+        mode_tag,
+        job_state,
+        None,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| match err {
+        DuplicateMergeExecutionError::GroupHeld(e) => e,
+        DuplicateMergeExecutionError::DbInfrastructure(msg) => anyhow!(msg),
+    })
 }
 
 fn loser_entry_from_sim(
@@ -2565,12 +2703,7 @@ pub async fn run_merge_immich_duplicates(
     run_merge_immich_duplicates_with_limit(state, config, dry_run, None).await
 }
 
-pub async fn run_merge_immich_duplicates_with_limit(
-    state: Arc<AppState>,
-    config: AppConfig,
-    dry_run: bool,
-    limit: Option<u64>,
-) -> Result<u64> {
+fn build_merge_immich_target(state: &Arc<AppState>, config: &AppConfig) -> Result<Arc<ImmichTarget>> {
     if config.immich_url.trim().is_empty() || config.immich_api_key.trim().is_empty() {
         return Err(anyhow!(
             "Immich 서버 URL 또는 API Key가 설정되지 않았습니다."
@@ -2579,12 +2712,103 @@ pub async fn run_merge_immich_duplicates_with_limit(
 
     let target_limiter =
         RateLimiter::new((config.rate_limit_rps * 10.0).max(50.0), config.max_retries);
-    let immich_target = Arc::new(ImmichTarget::new_with_client(
+    Ok(Arc::new(ImmichTarget::new_with_client(
         config.immich_url.clone(),
         config.immich_api_key.clone(),
         state.http_client.clone(),
         target_limiter,
-    ));
+    )))
+}
+
+async fn persist_duplicate_merge_report(
+    state: &Arc<AppState>,
+    config: &AppConfig,
+    mode_tag: &str,
+    dry_run: bool,
+    mut report_entries: Vec<DuplicateMergeGroupEntry>,
+) {
+    // Order held-back and partial-hold groups first so reviewers see exceptions immediately
+    report_entries.sort_by_key(|e| match e.verdict {
+        DuplicateMergeVerdict::HeldBack => 0u8,
+        DuplicateMergeVerdict::PartialHold => 1u8,
+        DuplicateMergeVerdict::ReadyToMerge => 2u8,
+    });
+
+    let mut report = DuplicateMergeReport {
+        generated_at: chrono::Utc::now().to_rfc3339(),
+        immich_url: config.immich_url.clone(),
+        dry_run,
+        summary: DuplicateMergeSummary::default(),
+        entries: report_entries,
+    };
+    report.recompute_summary();
+    if let Err(err) =
+        save_duplicate_merge_report(&config.duplicate_merge_report_path(), &report)
+    {
+        state
+            .emit_warn(
+                "repair",
+                JobState::Syncing,
+                None,
+                format!("[{}] 비교 리포트 저장 경고: {}", mode_tag, err),
+            )
+            .await;
+    }
+    *state.duplicate_merge_report.write().await = Some(report);
+}
+
+pub async fn run_merge_immich_duplicates_with_limit(
+    state: Arc<AppState>,
+    config: AppConfig,
+    dry_run: bool,
+    limit: Option<u64>,
+) -> Result<u64> {
+    let immich_target = build_merge_immich_target(&state, &config)?;
+    let preflight_client = preflight_immich_db_client(&state, &config, &immich_target).await?;
+    let db_client = if dry_run {
+        if let Some(client) = preflight_client {
+            client.close().await;
+        }
+        None
+    } else {
+        preflight_client
+    };
+
+    let result = run_merge_immich_duplicates_core(
+        state,
+        config,
+        immich_target,
+        dry_run,
+        limit,
+        db_client.as_ref().map(|c| c as &dyn ImmichFilenameUpdater),
+    )
+    .await;
+    if let Some(client) = db_client {
+        client.close().await;
+    }
+    result
+}
+
+pub async fn run_merge_immich_duplicates_with_updater(
+    state: Arc<AppState>,
+    config: AppConfig,
+    dry_run: bool,
+    limit: Option<u64>,
+    filename_updater: Option<&dyn ImmichFilenameUpdater>,
+) -> Result<u64> {
+    let immich_target = build_merge_immich_target(&state, &config)?;
+    let updater = if dry_run { None } else { filename_updater };
+    run_merge_immich_duplicates_core(state, config, immich_target, dry_run, limit, updater).await
+}
+
+async fn run_merge_immich_duplicates_core(
+    state: Arc<AppState>,
+    config: AppConfig,
+    immich_target: Arc<ImmichTarget>,
+    dry_run: bool,
+    limit: Option<u64>,
+    filename_updater: Option<&dyn ImmichFilenameUpdater>,
+) -> Result<u64> {
 
     let groups = immich_target.get_duplicates().await?;
     let mut plans: Vec<Box<DuplicateMergePlan>> = groups
@@ -2777,6 +3001,8 @@ pub async fn run_merge_immich_duplicates_with_limit(
                     resolution: DuplicateMergeResolution::Pending,
                     absorbed_summary: "보류됨".to_string(),
                     reason: msg.clone(),
+                    target_file_name: None,
+                    renamed_from: None,
                 });
                 state
                     .emit_warn(
@@ -2809,6 +3035,8 @@ pub async fn run_merge_immich_duplicates_with_limit(
                         resolution: DuplicateMergeResolution::Pending,
                         absorbed_summary: "보류됨".to_string(),
                         reason: msg.clone(),
+                        target_file_name: None,
+                        renamed_from: None,
                     });
                     state
                         .emit_warn(
@@ -3149,6 +3377,8 @@ pub async fn run_merge_immich_duplicates_with_limit(
                     resolution: DuplicateMergeResolution::Pending,
                     absorbed_summary: "보류됨".to_string(),
                     reason: summary_reason,
+                    target_file_name: None,
+                    renamed_from: None,
                 });
                 state.processed_files.fetch_add(1, Ordering::SeqCst);
                 continue;
@@ -3176,6 +3406,8 @@ pub async fn run_merge_immich_duplicates_with_limit(
                             resolution: DuplicateMergeResolution::Pending,
                             absorbed_summary: "보류됨".to_string(),
                             reason: "유효 중복본 부족으로 보류".to_string(),
+                            target_file_name: None,
+                            renamed_from: None,
                         });
                         state.processed_files.fetch_add(1, Ordering::SeqCst);
                         continue;
@@ -3217,6 +3449,8 @@ pub async fn run_merge_immich_duplicates_with_limit(
                             resolution: DuplicateMergeResolution::Pending,
                             absorbed_summary: "보류됨".to_string(),
                             reason: msg.clone(),
+                            target_file_name: None,
+                            renamed_from: None,
                         });
                         state
                             .emit_error(
@@ -3273,6 +3507,8 @@ pub async fn run_merge_immich_duplicates_with_limit(
                         resolution: DuplicateMergeResolution::Pending,
                         absorbed_summary: "보류됨".to_string(),
                         reason: err_msg.clone(),
+                        target_file_name: None,
+                        renamed_from: None,
                     });
                     state
                         .emit_error(
@@ -3287,7 +3523,8 @@ pub async fn run_merge_immich_duplicates_with_limit(
                 }
             }
 
-            let absorbed_summary = build_absorbed_summary(&plan, &albums_to_join);
+            let absorbed_summary =
+                build_absorbed_summary(&plan, &albums_to_join, config.enable_immich_db_rename);
             let verdict = if had_partial_hold {
                 DuplicateMergeVerdict::PartialHold
             } else {
@@ -3330,6 +3567,12 @@ pub async fn run_merge_immich_duplicates_with_limit(
                     resolution: DuplicateMergeResolution::Pending,
                     absorbed_summary: absorbed_summary.clone(),
                     reason: entry_reason,
+                    target_file_name: if config.enable_immich_db_rename {
+                        plan.merged_original_file_name.clone()
+                    } else {
+                        None
+                    },
+                    renamed_from: None,
                 });
                 state.processed_files.fetch_add(1, Ordering::SeqCst);
                 state
@@ -3353,44 +3596,78 @@ pub async fn run_merge_immich_duplicates_with_limit(
                 continue;
             }
 
-            if let Err(err) = execute_duplicate_merge_plan(
+            let applied_new_name = match execute_duplicate_merge_plan_with_updater(
                 &state,
                 &immich_target,
                 &plan,
                 &albums_to_join,
                 mode_tag,
                 JobState::Syncing,
+                filename_updater,
             )
             .await
             {
-                skipped_visual_groups += 1;
-                for l in &mut loser_reports {
-                    l.verified = false;
+                Ok(new_name) => new_name,
+                Err(DuplicateMergeExecutionError::GroupHeld(err)) => {
+                    skipped_visual_groups += 1;
+                    for l in &mut loser_reports {
+                        l.verified = false;
+                    }
+                    let msg = err.to_string();
+                    report_entries.push(DuplicateMergeGroupEntry {
+                        duplicate_id: plan.duplicate_id.clone(),
+                        winner: DuplicateMergeAssetSummary::from_dto(&plan.winner),
+                        losers: loser_reports,
+                        verdict: DuplicateMergeVerdict::HeldBack,
+                        resolution: DuplicateMergeResolution::Pending,
+                        absorbed_summary,
+                        reason: msg.clone(),
+                        target_file_name: None,
+                        renamed_from: None,
+                    });
+                    state
+                        .emit_error(
+                            "repair",
+                            JobState::Syncing,
+                            Some(plan.winner.original_file_name.clone()),
+                            format!(
+                                "[{}] {} ({})",
+                                mode_tag, msg, plan.winner.original_file_name
+                            ),
+                        )
+                        .await;
+                    state.processed_files.fetch_add(1, Ordering::SeqCst);
+                    continue;
                 }
-                let msg = err.to_string();
-                report_entries.push(DuplicateMergeGroupEntry {
-                    duplicate_id: plan.duplicate_id.clone(),
-                    winner: DuplicateMergeAssetSummary::from_dto(&plan.winner),
-                    losers: loser_reports,
-                    verdict: DuplicateMergeVerdict::HeldBack,
-                    resolution: DuplicateMergeResolution::Pending,
-                    absorbed_summary,
-                    reason: msg.clone(),
-                });
-                state
-                    .emit_error(
-                        "repair",
-                        JobState::Syncing,
-                        Some(plan.winner.original_file_name.clone()),
-                        format!(
-                            "[{}] {} ({})",
-                            mode_tag, msg, plan.winner.original_file_name
-                        ),
-                    )
-                    .await;
-                state.processed_files.fetch_add(1, Ordering::SeqCst);
-                continue;
-            }
+                Err(DuplicateMergeExecutionError::DbInfrastructure(msg)) => {
+                    state
+                        .record_connection_result("immich_db", false, msg.clone())
+                        .await;
+                    let cb_err_msg = format!(
+                        "비공식 Immich DB 연결 오류로 중복 병합을 즉시 중단했습니다(Circuit-Breaker): {}",
+                        msg
+                    );
+                    state
+                        .emit_error(
+                            "repair",
+                            JobState::Syncing,
+                            Some(plan.winner.original_file_name.clone()),
+                            format!("[{}] {}", mode_tag, cb_err_msg),
+                        )
+                        .await;
+                    if !report_entries.is_empty() {
+                        persist_duplicate_merge_report(
+                            &state,
+                            &config,
+                            mode_tag,
+                            dry_run,
+                            report_entries,
+                        )
+                        .await;
+                    }
+                    return Err(anyhow!(cb_err_msg));
+                }
+            };
 
             merged_groups += 1;
             trashed_assets += plan.loser_ids.len() as u64;
@@ -3415,26 +3692,37 @@ pub async fn run_merge_immich_duplicates_with_limit(
             } else {
                 DuplicateMergeResolution::Merged
             };
+            let mut winner_summary = DuplicateMergeAssetSummary::from_dto(&plan.winner);
+            let (target_file_name, renamed_from) = if let Some(ref new_name) = applied_new_name {
+                let old_name = winner_summary.original_file_name.clone();
+                winner_summary.original_file_name = new_name.clone();
+                (Some(new_name.clone()), Some(old_name))
+            } else {
+                (None, None)
+            };
+            let winner_display_name = winner_summary.original_file_name.clone();
             report_entries.push(DuplicateMergeGroupEntry {
                 duplicate_id: plan.duplicate_id.clone(),
-                winner: DuplicateMergeAssetSummary::from_dto(&plan.winner),
+                winner: winner_summary,
                 losers: loser_reports,
                 verdict,
                 resolution: entry_resolution,
                 absorbed_summary: absorbed_summary.clone(),
                 reason: done_reason,
+                target_file_name,
+                renamed_from,
             });
             state.processed_files.fetch_add(1, Ordering::SeqCst);
             state
                 .emit_progress_throttled(
                     "repair",
                     JobState::Syncing,
-                    Some(plan.winner.original_file_name.clone()),
+                    Some(winner_display_name.clone()),
                     || {
                         format!(
                             "[{}] 병합 완료: {} ({:.2} MB) 유지 | {} | 중복 {}건 휴지통 이동",
                             mode_tag,
-                            plan.winner.original_file_name,
+                            winner_display_name,
                             winner_mb,
                             absorbed_summary,
                             plan.loser_ids.len()
@@ -3448,37 +3736,10 @@ pub async fn run_merge_immich_duplicates_with_limit(
     let stopped_early = state.is_stopping();
     let processed_count = report_entries.len() as u64;
 
-    // Order held-back and partial-hold groups first so reviewers see exceptions immediately
-    report_entries.sort_by_key(|e| match e.verdict {
-        DuplicateMergeVerdict::HeldBack => 0u8,
-        DuplicateMergeVerdict::PartialHold => 1u8,
-        DuplicateMergeVerdict::ReadyToMerge => 2u8,
-    });
-
     // Do not overwrite an existing completed Dry-Run report if stopped early during Dry-Run.
     let should_persist_report = !stopped_early || (!dry_run && !report_entries.is_empty());
     if should_persist_report {
-        let mut report = DuplicateMergeReport {
-            generated_at: chrono::Utc::now().to_rfc3339(),
-            immich_url: config.immich_url.clone(),
-            dry_run,
-            summary: DuplicateMergeSummary::default(),
-            entries: report_entries,
-        };
-        report.recompute_summary();
-        if let Err(err) =
-            save_duplicate_merge_report(&config.duplicate_merge_report_path(), &report)
-        {
-            state
-                .emit_warn(
-                    "repair",
-                    JobState::Syncing,
-                    None,
-                    format!("[{}] 비교 리포트 저장 경고: {}", mode_tag, err),
-                )
-                .await;
-        }
-        *state.duplicate_merge_report.write().await = Some(report);
+        persist_duplicate_merge_report(&state, &config, mode_tag, dry_run, report_entries).await;
     }
 
     let finish_msg = if stopped_early {

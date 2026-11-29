@@ -2,6 +2,7 @@ use crate::config::SettingsUpdateRequest;
 use crate::duplicate_merge::{
     execute_single_duplicate_merge_action, DuplicateMergeSingleAction,
 };
+use crate::immich_db::ImmichDbClient;
 use crate::limiter::{format_error_chain, RateLimiter};
 use crate::pipeline::{
     build_source_provider, build_target_providers, run_merge_immich_duplicates_with_limit,
@@ -229,6 +230,49 @@ pub async fn verify_single_service(
                 }
             }
         }
+        "immich_db" => {
+            if !cfg.enable_immich_db_rename {
+                state.connection_status.write().await.remove("immich_db");
+                return Some(ServiceConnectionStatus {
+                    verified: false,
+                    ok: false,
+                    message: "비공식 Immich DB 파일명 흡수 비활성화 상태".to_string(),
+                    checked_at: None,
+                });
+            }
+            if cfg.immich_db_url.trim().is_empty() {
+                (
+                    false,
+                    "Immich PostgreSQL URL이 설정되지 않았습니다.".to_string(),
+                )
+            } else {
+                let immich_target = if !cfg.immich_url.trim().is_empty()
+                    && !cfg.immich_api_key.trim().is_empty()
+                {
+                    Some(ImmichTarget::new_with_client(
+                        cfg.immich_url.clone(),
+                        cfg.immich_api_key.clone(),
+                        state.http_client.clone(),
+                        limiter,
+                    ))
+                } else {
+                    None
+                };
+                match ImmichDbClient::connect_and_verify(
+                    &cfg.immich_db_url,
+                    immich_target.as_ref(),
+                    cfg.immich_filename_rollback_path(),
+                )
+                .await
+                {
+                    Ok((client, msg)) => {
+                        client.close().await;
+                        (true, msg)
+                    }
+                    Err(e) => (false, e.to_string()),
+                }
+            }
+        }
         _ => return None,
     };
 
@@ -249,6 +293,7 @@ pub async fn verify_all_configured(
             "nextcloud",
             cfg.enable_nextcloud && !cfg.nextcloud_url.is_empty(),
         ),
+        ("immich_db", cfg.enable_immich_db_rename),
     ];
 
     for (svc, should_test) in candidates {
@@ -517,19 +562,22 @@ async fn update_settings(
             let latest_cfg = state.effective_config().await;
 
             let current_state = *state.job_state.read().await;
-            let log_msg = match (&verify_target, &verification) {
-                (Some(svc), Some(v)) => format!(
-                    "[{}] 설정 저장 및 연결 확인: {} ({})",
-                    svc,
-                    if v.ok { "정상" } else { "실패" },
-                    v.message
+            let (log_level, log_msg) = match (&verify_target, &verification) {
+                (Some(svc), Some(v)) if !v.verified => (
+                    LogLevel::Info,
+                    format!("[{}] 설정 저장 및 비활성화 ({})", svc, v.message),
                 ),
-                _ => "설정이 저장되어 반영되었습니다.".to_string(),
-            };
-            let log_level = if verification.as_ref().is_some_and(|v| !v.ok) {
-                LogLevel::Warn
-            } else {
-                LogLevel::Info
+                (Some(svc), Some(v)) => {
+                    let level = if v.ok { LogLevel::Info } else { LogLevel::Warn };
+                    let msg = format!(
+                        "[{}] 설정 저장 및 연결 확인: {} ({})",
+                        svc,
+                        if v.ok { "정상" } else { "실패" },
+                        v.message
+                    );
+                    (level, msg)
+                }
+                _ => (LogLevel::Info, "설정이 저장되어 반영되었습니다.".to_string()),
             };
             state
                 .emit_detached_log(log_level, "system", current_state, None, log_msg)
@@ -1504,6 +1552,33 @@ async fn start_repair_job(
             StatusCode::BAD_REQUEST,
             "Immich 서버 URL 또는 API Key가 설정되어 있지 않습니다.",
         );
+    }
+
+    if req.mode == RepairMode::ImmichDuplicates && cfg.enable_immich_db_rename {
+        if cfg.immich_db_url.trim().is_empty() {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "비공식 Immich DB 파일명 흡수가 활성화되어 있지만 PostgreSQL URL이 설정되지 않았습니다. 연동 설정에서 DB URL을 입력하거나 옵션을 꺼 주세요.",
+            );
+        }
+        match verify_single_service(&state, "immich_db").await {
+            Some(v) if v.ok => {}
+            Some(v) => {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "비공식 Immich DB 사전 검증 실패로 3단계 병합을 차단했습니다: {}",
+                        v.message
+                    ),
+                );
+            }
+            None => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "비공식 Immich DB 사전 검증을 실행할 수 없습니다.",
+                );
+            }
+        }
     }
 
     {

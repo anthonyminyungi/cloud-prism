@@ -1,6 +1,7 @@
 pub mod config;
 pub mod db;
 pub mod duplicate_merge;
+pub mod immich_db;
 pub mod limiter;
 pub mod pipeline;
 pub mod router;

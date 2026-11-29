@@ -340,3 +340,67 @@ fn test_hybrid_temp_dir_selection_and_cleanup() {
     assert!(!stale_file.exists());
     assert!(ram_tmp.path().exists());
 }
+
+#[test]
+fn test_immich_db_config_summary_redaction_clear_and_url_masking() {
+    use mybox_immich_sync::config::{mask_postgres_url_host, AppConfig, SettingsUpdateRequest};
+    use mybox_immich_sync::state::redact_sensitive_urls;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let mut cfg = AppConfig::default();
+    assert!(!cfg.enable_immich_db_rename);
+    assert!(cfg.immich_db_url.is_empty());
+    assert_eq!(
+        cfg.immich_filename_rollback_path(),
+        PathBuf::from("/data/immich_filename_rollback.jsonl")
+    );
+
+    let mut env_map = HashMap::new();
+    env_map.insert("enable_immich_db_rename".to_string(), "true".to_string());
+    env_map.insert(
+        "immich_db_url".to_string(),
+        "postgres://immich_user:p@ss,1)?secret@192.168.0.10:5432/immich?sslmode=disable"
+            .to_string(),
+    );
+    cfg.apply_env_map(&env_map);
+
+    assert!(cfg.enable_immich_db_rename);
+    let summary = cfg.summary();
+    assert!(summary.enable_immich_db_rename);
+    assert!(summary.immich_db_configured);
+    assert_eq!(summary.immich_db_target_hint, "192.168.0.10:5432/immich");
+    let summary_json = serde_json::to_string(&summary).unwrap();
+    assert!(!summary_json.contains("p@ss"));
+    assert!(!summary_json.contains("secret"));
+    assert!(!summary_json.contains("immich_user"));
+
+    // Empty string update preserves existing DB URL
+    cfg.apply_settings_update(&SettingsUpdateRequest {
+        immich_db_url: Some("   ".to_string()),
+        ..Default::default()
+    });
+    assert!(cfg.summary().immich_db_configured);
+
+    // Explicit clear removes URL and disables the unofficial feature
+    cfg.apply_settings_update(&SettingsUpdateRequest {
+        clear_immich_db_url: Some(true),
+        ..Default::default()
+    });
+    assert!(!cfg.enable_immich_db_rename);
+    assert!(cfg.immich_db_url.is_empty());
+    assert!(!cfg.summary().immich_db_configured);
+    assert_eq!(cfg.summary().immich_db_target_hint, "");
+
+    assert_eq!(
+        mask_postgres_url_host("postgresql://user:s3cr@t@db.local:5433/prod?sslmode=require"),
+        "db.local:5433/prod"
+    );
+
+    let redacted = redact_sensitive_urls(
+        "DB 실패: postgres://user:p@ss,1)?x@10.0.0.5:5432/immich?sslmode=disable 연결 거부",
+    );
+    assert!(!redacted.contains("p@ss"));
+    assert!(!redacted.contains("user:"));
+    assert!(redacted.contains("postgres://***@10.0.0.5:5432/immich?***"));
+}

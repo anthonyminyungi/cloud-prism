@@ -1,5 +1,10 @@
+use crate::config::AppConfig;
+use crate::immich_db::ImmichFilenameUpdater;
 use crate::limiter::RateLimiter;
-use crate::pipeline::execute_duplicate_merge_plan;
+use crate::pipeline::{
+    execute_duplicate_merge_plan_with_updater, preflight_immich_db_client,
+    DuplicateMergeExecutionError,
+};
 use crate::state::{AppState, JobState, LogLevel};
 use crate::targets::immich::{
     asset_capture_iso, asset_stack_id, evaluate_duplicate_group, normalized_asset_media_kind,
@@ -87,6 +92,10 @@ pub struct DuplicateMergeGroupEntry {
     pub resolution: DuplicateMergeResolution,
     pub absorbed_summary: String,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -203,6 +212,22 @@ pub struct DuplicateMergeSingleActionResult {
     pub summary: Option<DuplicateMergeSummary>,
 }
 
+fn build_immich_target(state: &Arc<AppState>, cfg: &AppConfig) -> Result<ImmichTarget> {
+    if cfg.immich_url.trim().is_empty() || cfg.immich_api_key.trim().is_empty() {
+        return Err(anyhow!(
+            "Immich 서버 URL 또는 API Key가 설정되지 않았습니다."
+        ));
+    }
+
+    let limiter = RateLimiter::new((cfg.rate_limit_rps * 10.0).max(50.0), cfg.max_retries);
+    Ok(ImmichTarget::new_with_client(
+        cfg.immich_url.clone(),
+        cfg.immich_api_key.clone(),
+        state.http_client.clone(),
+        limiter,
+    ))
+}
+
 pub async fn execute_single_duplicate_merge_action(
     state: &Arc<AppState>,
     duplicate_id: &str,
@@ -211,25 +236,71 @@ pub async fn execute_single_duplicate_merge_action(
     expected_loser_ids: Option<&[String]>,
 ) -> Result<DuplicateMergeSingleActionResult> {
     let cfg = state.effective_config().await;
-    if cfg.immich_url.trim().is_empty() || cfg.immich_api_key.trim().is_empty() {
-        return Err(anyhow!(
-            "Immich 서버 URL 또는 API Key가 설정되지 않았습니다."
-        ));
+    let immich_target = build_immich_target(state, &cfg)?;
+
+    let db_client = match action {
+        // Dismiss never touches Immich PostgreSQL; allow even if unofficial DB is unavailable.
+        DuplicateMergeSingleAction::Dismiss => None,
+        DuplicateMergeSingleAction::Merge => {
+            preflight_immich_db_client(state, &cfg, &immich_target).await?
+        }
+    };
+
+    let result = execute_single_duplicate_merge_action_with_target(
+        state,
+        &cfg,
+        &immich_target,
+        duplicate_id,
+        action,
+        expected_winner_id,
+        expected_loser_ids,
+        db_client.as_ref().map(|c| c as &dyn ImmichFilenameUpdater),
+    )
+    .await;
+    if let Some(client) = db_client {
+        client.close().await;
     }
+    result
+}
 
-    let limiter = RateLimiter::new((cfg.rate_limit_rps * 10.0).max(50.0), cfg.max_retries);
-    let immich_target = ImmichTarget::new_with_client(
-        cfg.immich_url.clone(),
-        cfg.immich_api_key.clone(),
-        state.http_client.clone(),
-        limiter,
-    );
+pub async fn execute_single_duplicate_merge_action_with_updater(
+    state: &Arc<AppState>,
+    duplicate_id: &str,
+    action: DuplicateMergeSingleAction,
+    expected_winner_id: Option<&str>,
+    expected_loser_ids: Option<&[String]>,
+    filename_updater: Option<&dyn ImmichFilenameUpdater>,
+) -> Result<DuplicateMergeSingleActionResult> {
+    let cfg = state.effective_config().await;
+    let immich_target = build_immich_target(state, &cfg)?;
+    execute_single_duplicate_merge_action_with_target(
+        state,
+        &cfg,
+        &immich_target,
+        duplicate_id,
+        action,
+        expected_winner_id,
+        expected_loser_ids,
+        filename_updater,
+    )
+    .await
+}
 
+async fn execute_single_duplicate_merge_action_with_target(
+    state: &Arc<AppState>,
+    cfg: &AppConfig,
+    immich_target: &ImmichTarget,
+    duplicate_id: &str,
+    action: DuplicateMergeSingleAction,
+    expected_winner_id: Option<&str>,
+    expected_loser_ids: Option<&[String]>,
+    filename_updater: Option<&dyn ImmichFilenameUpdater>,
+) -> Result<DuplicateMergeSingleActionResult> {
     let clean_id = duplicate_id.trim();
-    let new_resolution = match action {
+    let (new_resolution, renamed_to) = match action {
         DuplicateMergeSingleAction::Dismiss => {
             immich_target.dismiss_duplicate_group(clean_id).await?;
-            DuplicateMergeResolution::Dismissed
+            (DuplicateMergeResolution::Dismissed, None)
         }
         DuplicateMergeSingleAction::Merge => {
             let groups = immich_target.get_duplicates().await?;
@@ -303,17 +374,28 @@ pub async fn execute_single_duplicate_merge_action(
                 }
             }
 
-            execute_duplicate_merge_plan(
+            let renamed_to = match execute_duplicate_merge_plan_with_updater(
                 state,
-                &immich_target,
+                immich_target,
                 &plan,
                 &albums_to_join,
                 "중복 수동 병합",
                 JobState::Idle,
+                filename_updater,
             )
-            .await?;
+            .await
+            {
+                Ok(new_name) => new_name,
+                Err(DuplicateMergeExecutionError::GroupHeld(err)) => return Err(err),
+                Err(DuplicateMergeExecutionError::DbInfrastructure(msg)) => {
+                    state
+                        .record_connection_result("immich_db", false, msg.clone())
+                        .await;
+                    return Err(anyhow!(msg));
+                }
+            };
 
-            DuplicateMergeResolution::Merged
+            (DuplicateMergeResolution::Merged, renamed_to)
         }
     };
 
@@ -334,6 +416,13 @@ pub async fn execute_single_duplicate_merge_action(
                     for loser in &mut entry.losers {
                         loser.verified = true;
                         loser.trashed = true;
+                    }
+                    if let Some(ref new_name) = renamed_to {
+                        entry.renamed_from = Some(entry.winner.original_file_name.clone());
+                        entry.winner.original_file_name = new_name.clone();
+                        entry.target_file_name = Some(new_name.clone());
+                    } else if !cfg.enable_immich_db_rename && entry.renamed_from.is_none() {
+                        entry.target_file_name = None;
                     }
                 }
                 updated_entry = Some(entry.clone());

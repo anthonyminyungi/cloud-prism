@@ -83,21 +83,29 @@ pub fn redact_sensitive_urls(input: &str) -> String {
         c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '>' | ',')
     }
 
+    fn is_postgres_delimiter(c: char) -> bool {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '>')
+    }
+
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
 
     while !rest.is_empty() {
-        let start = rest.char_indices().find_map(|(idx, _)| {
+        let found = rest.char_indices().find_map(|(idx, _)| {
             let tail = rest.as_bytes().get(idx..)?;
-            if (tail.len() >= 7 && tail[..7].eq_ignore_ascii_case(b"http://"))
-                || (tail.len() >= 8 && tail[..8].eq_ignore_ascii_case(b"https://"))
-            {
-                Some(idx)
+            if tail.len() >= 13 && tail[..13].eq_ignore_ascii_case(b"postgresql://") {
+                Some((idx, 13usize, true))
+            } else if tail.len() >= 11 && tail[..11].eq_ignore_ascii_case(b"postgres://") {
+                Some((idx, 11usize, true))
+            } else if tail.len() >= 8 && tail[..8].eq_ignore_ascii_case(b"https://") {
+                Some((idx, 8usize, false))
+            } else if tail.len() >= 7 && tail[..7].eq_ignore_ascii_case(b"http://") {
+                Some((idx, 7usize, false))
             } else {
                 None
             }
         });
-        let Some(start) = start else {
+        let Some((start, scheme_len, is_postgres)) = found else {
             out.push_str(rest);
             break;
         };
@@ -106,12 +114,34 @@ pub fn redact_sensitive_urls(input: &str) -> String {
         let url_tail = &rest[start..];
         let end = url_tail
             .char_indices()
-            .find(|(_, c)| is_url_delimiter(*c))
+            .find(|(_, c)| {
+                if is_postgres {
+                    is_postgres_delimiter(*c)
+                } else {
+                    is_url_delimiter(*c)
+                }
+            })
             .map(|(idx, _)| idx)
             .unwrap_or(url_tail.len());
         let url = &url_tail[..end];
 
-        if let Some(q_idx) = url.find('?') {
+        if is_postgres {
+            let scheme = &url[..scheme_len];
+            let body = &url[scheme_len..];
+            out.push_str(scheme);
+            let tail = if let Some(at_idx) = body.rfind('@') {
+                out.push_str("***@");
+                &body[at_idx + 1..]
+            } else {
+                body
+            };
+            if let Some(q_idx) = tail.find('?') {
+                out.push_str(&tail[..q_idx]);
+                out.push_str("?***");
+            } else {
+                out.push_str(tail);
+            }
+        } else if let Some(q_idx) = url.find('?') {
             out.push_str(&url[..q_idx]);
             out.push_str("?***");
         } else {
@@ -371,6 +401,14 @@ impl AppState {
         }
         if before.immich_url != cfg.immich_url || before.immich_api_key != cfg.immich_api_key {
             conn.remove("immich");
+        }
+        if before.immich_url != cfg.immich_url
+            || before.immich_api_key != cfg.immich_api_key
+            || before.enable_immich_db_rename != cfg.enable_immich_db_rename
+            || before.immich_db_url != cfg.immich_db_url
+            || req.clear_immich_db_url == Some(true)
+        {
+            conn.remove("immich_db");
         }
         if before.enable_nextcloud != cfg.enable_nextcloud
             || before.nextcloud_url != cfg.nextcloud_url
@@ -854,5 +892,101 @@ impl Drop for JobRunGuard {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn test_update_settings_invalidates_immich_db_connection_status() {
+        let tmp = TempDir::new().unwrap();
+        let db = CheckpointDB::connect(":memory:").await.unwrap();
+        let cfg = AppConfig {
+            db_path: tmp.path().join("state_test.db").to_str().unwrap().to_string(),
+            immich_url: "http://immich.local:2283".to_string(),
+            immich_api_key: "key-1".to_string(),
+            enable_immich_db_rename: true,
+            immich_db_url: "postgres://user:pass@localhost:5432/immich".to_string(),
+            ..Default::default()
+        };
+        let state = AppState::new(db, cfg);
+
+        // Unrelated setting change keeps cached immich_db status
+        state
+            .record_connection_result("immich_db", true, "cached ok")
+            .await;
+        state
+            .update_settings(&SettingsUpdateRequest {
+                concurrency: Some(4),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(state.connection_status.read().await.contains_key("immich_db"));
+
+        // Changing immich_db_url invalidates immich_db cache
+        state
+            .update_settings(&SettingsUpdateRequest {
+                immich_db_url: Some("postgres://user:pass@other-host:5432/immich".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!state.connection_status.read().await.contains_key("immich_db"));
+
+        // Changing enable_immich_db_rename invalidates immich_db cache
+        state
+            .record_connection_result("immich_db", true, "cached ok")
+            .await;
+        state
+            .update_settings(&SettingsUpdateRequest {
+                enable_immich_db_rename: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!state.connection_status.read().await.contains_key("immich_db"));
+
+        // Changing immich_url invalidates immich_db cache
+        state
+            .record_connection_result("immich_db", true, "cached ok")
+            .await;
+        state
+            .update_settings(&SettingsUpdateRequest {
+                immich_url: Some("http://immich2.local:2283".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!state.connection_status.read().await.contains_key("immich_db"));
+
+        // Changing immich_api_key invalidates immich_db cache
+        state
+            .record_connection_result("immich_db", true, "cached ok")
+            .await;
+        state
+            .update_settings(&SettingsUpdateRequest {
+                immich_api_key: Some("key-2".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!state.connection_status.read().await.contains_key("immich_db"));
+
+        // Explicit clear_immich_db_url invalidates immich_db cache
+        state
+            .record_connection_result("immich_db", true, "cached ok")
+            .await;
+        state
+            .update_settings(&SettingsUpdateRequest {
+                clear_immich_db_url: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!state.connection_status.read().await.contains_key("immich_db"));
     }
 }

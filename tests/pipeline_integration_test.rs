@@ -5661,3 +5661,768 @@ async fn test_logging_pipeline_separation_redaction_hydration_and_job_run_guard(
         "running"
     );
 }
+
+#[derive(Clone, Copy)]
+enum MockRenameMode {
+    Success,
+    RowMismatch,
+    Infrastructure,
+    SuccessThenInfrastructure { succeed_first_n: usize },
+    RowMismatchThenSuccess { fail_first_n: usize },
+}
+
+struct MockFilenameUpdater {
+    calls: std::sync::Arc<std::sync::Mutex<Vec<(String, String, String, String)>>>,
+    mode: MockRenameMode,
+    schema: mybox_immich_sync::immich_db::ImmichAssetTableSchema,
+}
+
+impl MockFilenameUpdater {
+    fn new(mode: MockRenameMode) -> Self {
+        Self {
+            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            mode,
+            schema: mybox_immich_sync::immich_db::ImmichAssetTableSchema {
+                table_name: "asset".to_string(),
+                stores_extension: true,
+                can_update_updated_at: true,
+                checksum_is_bytea: true,
+            },
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl mybox_immich_sync::immich_db::ImmichFilenameUpdater for MockFilenameUpdater {
+    async fn rename_asset_original_file_name(
+        &self,
+        duplicate_id: &str,
+        asset_id: &str,
+        expected_api_old_name: &str,
+        new_api_name: &str,
+    ) -> std::result::Result<(), mybox_immich_sync::immich_db::ImmichDbRenameError> {
+        let idx = {
+            let mut guard = self.calls.lock().unwrap();
+            let current = guard.len();
+            guard.push((
+                duplicate_id.to_string(),
+                asset_id.to_string(),
+                expected_api_old_name.to_string(),
+                new_api_name.to_string(),
+            ));
+            current
+        };
+        match self.mode {
+            MockRenameMode::Success => Ok(()),
+            MockRenameMode::RowMismatch => {
+                Err(mybox_immich_sync::immich_db::ImmichDbRenameError::RowMismatch {
+                    asset_id: asset_id.to_string(),
+                    expected_db_value: expected_api_old_name.to_string(),
+                })
+            }
+            MockRenameMode::Infrastructure => {
+                Err(mybox_immich_sync::immich_db::ImmichDbRenameError::Infrastructure(
+                    "mock postgres connection lost".to_string(),
+                ))
+            }
+            MockRenameMode::SuccessThenInfrastructure { succeed_first_n } => {
+                if idx < succeed_first_n {
+                    Ok(())
+                } else {
+                    Err(mybox_immich_sync::immich_db::ImmichDbRenameError::Infrastructure(
+                        "mock postgres connection lost mid-batch".to_string(),
+                    ))
+                }
+            }
+            MockRenameMode::RowMismatchThenSuccess { fail_first_n } => {
+                if idx < fail_first_n {
+                    Err(mybox_immich_sync::immich_db::ImmichDbRenameError::RowMismatch {
+                        asset_id: asset_id.to_string(),
+                        expected_db_value: expected_api_old_name.to_string(),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn schema(&self) -> &mybox_immich_sync::immich_db::ImmichAssetTableSchema {
+        &self.schema
+    }
+}
+
+#[tokio::test]
+async fn test_execute_duplicate_merge_plan_with_updater_success_and_row_mismatch_fail_closed() {
+    use mybox_immich_sync::limiter::RateLimiter;
+    use mybox_immich_sync::pipeline::{
+        execute_duplicate_merge_plan_with_updater, DuplicateMergeExecutionError,
+    };
+    use mybox_immich_sync::targets::immich::{
+        evaluate_duplicate_group, DuplicateGroupEvaluation, ImmichDuplicateGroupDto, ImmichTarget,
+    };
+    use wiremock::matchers::body_json;
+
+    let group: ImmichDuplicateGroupDto = serde_json::from_value(json!({
+        "duplicateId": "dup-1",
+        "assets": [
+            {
+                "id": "winner-1",
+                "originalFileName": "P20251222_UUID.JPG",
+                "type": "IMAGE",
+                "isFavorite": false,
+                "isTrashed": false,
+                "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 4000000 }
+            },
+            {
+                "id": "lose-1",
+                "originalFileName": "IMG_3434.JPG",
+                "type": "IMAGE",
+                "isFavorite": true,
+                "isTrashed": false,
+                "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1500000 }
+            }
+        ]
+    }))
+    .unwrap();
+
+    let DuplicateGroupEvaluation::Merge(plan) = evaluate_duplicate_group(&group) else {
+        panic!("expected merge plan");
+    };
+    assert_eq!(plan.winner.id, "winner-1");
+    assert_eq!(
+        plan.merged_original_file_name.as_deref(),
+        Some("IMG_3434.JPG")
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let db = CheckpointDB::connect(":memory:").await.unwrap();
+    let cfg = AppConfig {
+        db_path: tmp.path().join("exec_plan.db").to_str().unwrap().to_string(),
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg);
+
+    // 1. Success mode: metadata PUT -> DB rename -> DELETE /api/assets called once
+    {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/api/assets"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/assets"))
+            .and(body_json(json!({ "ids": ["lose-1"], "force": false })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let target = ImmichTarget::new(
+            mock_server.uri(),
+            "secret-key".to_string(),
+            RateLimiter::new(200.0, 0),
+        );
+        let updater = MockFilenameUpdater::new(MockRenameMode::Success);
+        let res = execute_duplicate_merge_plan_with_updater(
+            &state,
+            &target,
+            &plan,
+            &[],
+            "테스트",
+            JobState::Syncing,
+            Some(&updater),
+        )
+        .await
+        .expect("success mode should succeed");
+        assert_eq!(res.as_deref(), Some("IMG_3434.JPG"));
+        let calls = updater.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![(
+                "dup-1".to_string(),
+                "winner-1".to_string(),
+                "P20251222_UUID.JPG".to_string(),
+                "IMG_3434.JPG".to_string(),
+            )]
+        );
+    }
+
+    // 2. RowMismatch mode: Fail-Closed -> GroupHeld, DELETE /api/assets called 0 times
+    {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/api/assets"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/assets"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+
+        let target = ImmichTarget::new(
+            mock_server.uri(),
+            "secret-key".to_string(),
+            RateLimiter::new(200.0, 0),
+        );
+        let updater = MockFilenameUpdater::new(MockRenameMode::RowMismatch);
+        let res = execute_duplicate_merge_plan_with_updater(
+            &state,
+            &target,
+            &plan,
+            &[],
+            "테스트",
+            JobState::Syncing,
+            Some(&updater),
+        )
+        .await;
+        assert!(matches!(res, Err(DuplicateMergeExecutionError::GroupHeld(_))));
+    }
+
+    // 3. Infrastructure mode: DbInfrastructure, DELETE /api/assets called 0 times
+    {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/api/assets"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/assets"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+
+        let target = ImmichTarget::new(
+            mock_server.uri(),
+            "secret-key".to_string(),
+            RateLimiter::new(200.0, 0),
+        );
+        let updater = MockFilenameUpdater::new(MockRenameMode::Infrastructure);
+        let res = execute_duplicate_merge_plan_with_updater(
+            &state,
+            &target,
+            &plan,
+            &[],
+            "테스트",
+            JobState::Syncing,
+            Some(&updater),
+        )
+        .await;
+        assert!(matches!(
+            res,
+            Err(DuplicateMergeExecutionError::DbInfrastructure(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn test_single_duplicate_merge_dismiss_succeeds_even_when_unofficial_db_unavailable() {
+    use mybox_immich_sync::duplicate_merge::{
+        execute_single_duplicate_merge_action, DuplicateMergeSingleAction,
+        DuplicateMergeResolution,
+    };
+
+    let mock_server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/duplicates/dup-dismiss-1"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/assets"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let db = CheckpointDB::connect(":memory:").await.unwrap();
+    let cfg = AppConfig {
+        db_path: tmp.path().join("single_action.db").to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "secret-key".to_string(),
+        enable_immich_db_rename: true,
+        immich_db_url: String::new(),
+        rate_limit_rps: 200.0,
+        max_retries: 0,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg);
+
+    let dismiss_res = execute_single_duplicate_merge_action(
+        &state,
+        "dup-dismiss-1",
+        DuplicateMergeSingleAction::Dismiss,
+        None,
+        None,
+    )
+    .await
+    .expect("Dismiss must succeed even when unofficial DB is unavailable");
+    assert_eq!(dismiss_res.resolution, DuplicateMergeResolution::Dismissed);
+    assert!(
+        state
+            .connection_status
+            .read()
+            .await
+            .get("immich_db")
+            .is_none(),
+        "Dismiss must not probe or alter immich_db connection status"
+    );
+
+    let merge_err = execute_single_duplicate_merge_action(
+        &state,
+        "dup-merge-1",
+        DuplicateMergeSingleAction::Merge,
+        None,
+        None,
+    )
+    .await
+    .expect_err("Merge must fail DB Preflight when enable_immich_db_rename is true and DB URL is empty");
+    let err_str = merge_err.to_string();
+    assert!(
+        err_str.contains("Preflight") || err_str.contains("Immich PostgreSQL URL"),
+        "expected DB preflight failure message, got: {}",
+        err_str
+    );
+    let db_status = state
+        .connection_status
+        .read()
+        .await
+        .get("immich_db")
+        .cloned()
+        .expect("Failed preflight must record immich_db status");
+    assert!(db_status.verified);
+    assert!(!db_status.ok);
+}
+
+#[tokio::test]
+async fn test_merge_immich_duplicates_preflight_blocks_when_unofficial_db_unconfigured() {
+    use mybox_immich_sync::pipeline::run_merge_immich_duplicates_with_limit;
+
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/duplicates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let db = CheckpointDB::connect(":memory:").await.unwrap();
+    let cfg = AppConfig {
+        db_path: tmp.path().join("preflight.db").to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "secret-key".to_string(),
+        enable_immich_db_rename: true,
+        immich_db_url: String::new(),
+        rate_limit_rps: 200.0,
+        max_retries: 0,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    let err = run_merge_immich_duplicates_with_limit(state.clone(), cfg, true, None)
+        .await
+        .expect_err("Preflight must fail before fetching duplicates");
+    let err_str = err.to_string();
+    assert!(
+        err_str.contains("Preflight") || err_str.contains("Immich PostgreSQL URL"),
+        "expected preflight failure message, got: {}",
+        err_str
+    );
+    let db_status = state
+        .connection_status
+        .read()
+        .await
+        .get("immich_db")
+        .cloned()
+        .expect("Preflight failure must record immich_db status");
+    assert!(db_status.verified);
+    assert!(!db_status.ok);
+}
+
+#[tokio::test]
+async fn test_merge_immich_duplicates_batch_circuit_breaker_row_mismatch_and_report_sync() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use mybox_immich_sync::duplicate_merge::{
+        execute_single_duplicate_merge_action_with_updater, load_duplicate_merge_report,
+        DuplicateMergeResolution, DuplicateMergeSingleAction, DuplicateMergeVerdict,
+    };
+    use mybox_immich_sync::pipeline::run_merge_immich_duplicates_with_updater;
+    use mybox_immich_sync::state::LogLevel;
+    use std::io::Cursor;
+    use wiremock::matchers::body_json;
+
+    fn encode_png(w: u32, h: u32) -> Vec<u8> {
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w.max(1) as f32;
+                let fy = y as f32 / h.max(1) as f32;
+                let (r, g, b) = if fy < 0.4 {
+                    (50, (120.0 + fy * 120.0) as u8, 220)
+                } else if fx < 0.5 {
+                    (200, 65, 50)
+                } else {
+                    (40, 165, 70)
+                };
+                img.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, ImageFormat::Png).unwrap();
+        buf.into_inner()
+    }
+
+    let thumb = encode_png(160, 120);
+
+    // 1. Batch Circuit-Breaker: Group 1 succeeds (renamed & trashed), Group 2 hits Infrastructure ->
+    //    aborts immediately BEFORE Group 3, records immich_db ok=false, emits Error log, persists partial report!
+    {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/duplicates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "duplicateId": "dup-cb-1",
+                    "assets": [
+                        {
+                            "id": "win-cb-1",
+                            "originalFileName": "P20251222_UUID.JPG",
+                            "type": "IMAGE",
+                            "isTrashed": false,
+                            "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 4000000 }
+                        },
+                        {
+                            "id": "lose-cb-1",
+                            "originalFileName": "img_3434.jpg",
+                            "type": "IMAGE",
+                            "isTrashed": false,
+                            "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1500000 }
+                        }
+                    ]
+                },
+                {
+                    "duplicateId": "dup-cb-2",
+                    "assets": [
+                        {
+                            "id": "win-cb-2",
+                            "originalFileName": "P20251223_UUID.JPG",
+                            "type": "IMAGE",
+                            "isTrashed": false,
+                            "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 4000000 }
+                        },
+                        {
+                            "id": "lose-cb-2",
+                            "originalFileName": "IMG_3435.JPG",
+                            "type": "IMAGE",
+                            "isTrashed": false,
+                            "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1500000 }
+                        }
+                    ]
+                },
+                {
+                    "duplicateId": "dup-cb-3",
+                    "assets": [
+                        {
+                            "id": "win-cb-3",
+                            "originalFileName": "P20251224_UUID.JPG",
+                            "type": "IMAGE",
+                            "isTrashed": false,
+                            "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 4000000 }
+                        },
+                        {
+                            "id": "lose-cb-3",
+                            "originalFileName": "IMG_3436.JPG",
+                            "type": "IMAGE",
+                            "isTrashed": false,
+                            "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1500000 }
+                        }
+                    ]
+                }
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/albums"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&mock_server)
+            .await;
+
+        for aid in [
+            "win-cb-1",
+            "lose-cb-1",
+            "win-cb-2",
+            "lose-cb-2",
+            "win-cb-3",
+            "lose-cb-3",
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/assets/{}/thumbnail", aid)))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(thumb.clone(), "image/png"))
+                .mount(&mock_server)
+                .await;
+        }
+
+        // Only Group 1's loser may be trashed
+        Mock::given(method("DELETE"))
+            .and(path("/api/assets"))
+            .and(body_json(json!({ "ids": ["lose-cb-1"], "force": false })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        for untouched in ["lose-cb-2", "lose-cb-3"] {
+            Mock::given(method("DELETE"))
+                .and(path("/api/assets"))
+                .and(body_json(json!({ "ids": [untouched], "force": false })))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(0)
+                .mount(&mock_server)
+                .await;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let db = CheckpointDB::connect(":memory:").await.unwrap();
+        let cfg = AppConfig {
+            db_path: tmp.path().join("cb_batch.db").to_str().unwrap().to_string(),
+            immich_url: mock_server.uri(),
+            immich_api_key: "secret-key".to_string(),
+            enable_immich_db_rename: true,
+            immich_db_url: "postgres://u:p@localhost:5432/immich".to_string(),
+            rate_limit_rps: 200.0,
+            max_retries: 0,
+            ..AppConfig::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+        state
+            .record_connection_result("immich_db", true, "initial ok")
+            .await;
+
+        let updater = MockFilenameUpdater::new(MockRenameMode::SuccessThenInfrastructure {
+            succeed_first_n: 1,
+        });
+        let err = run_merge_immich_duplicates_with_updater(
+            state.clone(),
+            cfg.clone(),
+            false,
+            None,
+            Some(&updater),
+        )
+        .await
+        .expect_err("DbInfrastructure must trigger Circuit-Breaker");
+        assert!(
+            err.to_string().contains("Circuit-Breaker"),
+            "expected Circuit-Breaker error, got: {}",
+            err
+        );
+
+        let cb_calls = updater.calls.lock().unwrap().clone();
+        assert_eq!(
+            cb_calls.len(),
+            2,
+            "Group 3 must never be attempted after Circuit-Breaker on Group 2"
+        );
+
+        let status = state
+            .connection_status
+            .read()
+            .await
+            .get("immich_db")
+            .cloned()
+            .unwrap();
+        assert!(!status.ok);
+        assert!(status.message.contains("mock postgres connection lost"));
+
+        let has_cb_error_log = state
+            .recent_logs
+            .read()
+            .await
+            .iter()
+            .any(|l| l.level == LogLevel::Error && l.message.contains("Circuit-Breaker"));
+        assert!(has_cb_error_log, "must emit LogLevel::Error on Circuit-Breaker");
+
+        let disk_report = load_duplicate_merge_report(&cfg.duplicate_merge_report_path())
+            .expect("partial report must be persisted to disk");
+        let mem_report = state
+            .duplicate_merge_report
+            .read()
+            .await
+            .clone()
+            .expect("partial report must be stored in memory");
+        assert_eq!(disk_report.entries.len(), 1);
+        assert_eq!(mem_report.entries.len(), 1);
+        let entry1 = &disk_report.entries[0];
+        assert_eq!(entry1.duplicate_id, "dup-cb-1");
+        assert_eq!(entry1.resolution, DuplicateMergeResolution::Merged);
+        assert_eq!(entry1.renamed_from.as_deref(), Some("P20251222_UUID.JPG"));
+        assert_eq!(entry1.winner.original_file_name, "IMG_3434.JPG");
+        assert_eq!(entry1.target_file_name.as_deref(), Some("IMG_3434.JPG"));
+        assert!(entry1
+            .absorbed_summary
+            .contains("파일명(비공식 DB)=IMG_3434.JPG"));
+    }
+
+    // 2. Batch RowMismatch continues + Manual merge updates report entry on rename
+    {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/duplicates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "duplicateId": "dup-row-1",
+                    "assets": [
+                        {
+                            "id": "win-row-1",
+                            "originalFileName": "P20251222_ROW.PNG",
+                            "type": "IMAGE",
+                            "isTrashed": false,
+                            "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 4000000 }
+                        },
+                        {
+                            "id": "lose-row-1",
+                            "originalFileName": "IMG_0208.jpeg",
+                            "type": "IMAGE",
+                            "isTrashed": false,
+                            "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1500000 }
+                        }
+                    ]
+                },
+                {
+                    "duplicateId": "dup-ok-2",
+                    "assets": [
+                        {
+                            "id": "win-ok-2",
+                            "originalFileName": "P20251225_OK.JPG",
+                            "type": "IMAGE",
+                            "isTrashed": false,
+                            "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 4000000 }
+                        },
+                        {
+                            "id": "lose-ok-2",
+                            "originalFileName": "IMG_4444.JPG",
+                            "type": "IMAGE",
+                            "isTrashed": false,
+                            "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1500000 }
+                        }
+                    ]
+                }
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/albums"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&mock_server)
+            .await;
+
+        for aid in ["win-row-1", "lose-row-1", "win-ok-2", "lose-ok-2"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/assets/{}/thumbnail", aid)))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(thumb.clone(), "image/png"))
+                .mount(&mock_server)
+                .await;
+        }
+
+        // Batch trashes ONLY lose-ok-2 (lose-row-1 held back by RowMismatch)
+        Mock::given(method("DELETE"))
+            .and(path("/api/assets"))
+            .and(body_json(json!({ "ids": ["lose-ok-2"], "force": false })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        // Manual merge later trashes lose-row-1
+        Mock::given(method("DELETE"))
+            .and(path("/api/assets"))
+            .and(body_json(json!({ "ids": ["lose-row-1"], "force": false })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let tmp = TempDir::new().unwrap();
+        let db = CheckpointDB::connect(":memory:").await.unwrap();
+        let cfg = AppConfig {
+            db_path: tmp.path().join("row_mismatch.db").to_str().unwrap().to_string(),
+            immich_url: mock_server.uri(),
+            immich_api_key: "secret-key".to_string(),
+            enable_immich_db_rename: true,
+            immich_db_url: "postgres://u:p@localhost:5432/immich".to_string(),
+            rate_limit_rps: 200.0,
+            max_retries: 0,
+            ..AppConfig::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+
+        let updater = MockFilenameUpdater::new(MockRenameMode::RowMismatchThenSuccess {
+            fail_first_n: 1,
+        });
+        let merged = run_merge_immich_duplicates_with_updater(
+            state.clone(),
+            cfg.clone(),
+            false,
+            None,
+            Some(&updater),
+        )
+        .await
+        .expect("RowMismatch must hold back group 1 and continue to group 2");
+        assert_eq!(merged, 1);
+
+        let report_after_batch = state.duplicate_merge_report.read().await.clone().unwrap();
+        let row_entry = report_after_batch
+            .entries
+            .iter()
+            .find(|e| e.duplicate_id == "dup-row-1")
+            .unwrap();
+        assert_eq!(row_entry.verdict, DuplicateMergeVerdict::HeldBack);
+        assert_eq!(row_entry.resolution, DuplicateMergeResolution::Pending);
+        assert!(row_entry.renamed_from.is_none());
+
+        let ok_entry = report_after_batch
+            .entries
+            .iter()
+            .find(|e| e.duplicate_id == "dup-ok-2")
+            .unwrap();
+        assert_eq!(ok_entry.resolution, DuplicateMergeResolution::Merged);
+        assert_eq!(ok_entry.renamed_from.as_deref(), Some("P20251225_OK.JPG"));
+        assert_eq!(ok_entry.winner.original_file_name, "IMG_4444.JPG");
+
+        // Now manual merge on dup-row-1 succeeds and updates report entry with winner extension preserved (.PNG)
+        let manual_updater = MockFilenameUpdater::new(MockRenameMode::Success);
+        let manual_res = execute_single_duplicate_merge_action_with_updater(
+            &state,
+            "dup-row-1",
+            DuplicateMergeSingleAction::Merge,
+            Some("win-row-1"),
+            Some(&["lose-row-1".to_string()]),
+            Some(&manual_updater),
+        )
+        .await
+        .expect("manual merge should succeed");
+        assert_eq!(manual_res.resolution, DuplicateMergeResolution::Merged);
+        let updated_entry = manual_res.entry.unwrap();
+        assert_eq!(
+            updated_entry.renamed_from.as_deref(),
+            Some("P20251222_ROW.PNG")
+        );
+        assert_eq!(updated_entry.winner.original_file_name, "IMG_0208.PNG");
+        assert_eq!(
+            updated_entry.target_file_name.as_deref(),
+            Some("IMG_0208.PNG")
+        );
+    }
+}

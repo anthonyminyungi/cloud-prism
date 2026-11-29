@@ -912,9 +912,25 @@ fn assert_ui_3_tab_console_and_constraints(html: &str) {
     assert!(html.contains("after_id="));
     assert!(html.contains("ev.kind !== 'progress'"));
     assert!(html.contains("data-run-id="));
+    assert!(html.contains("id=\"cfgEnableImmichDbRename\""));
+    assert!(html.contains("id=\"badgeImmichDb\""));
+    assert!(html.contains("id=\"immichDbFieldsBody\""));
+    assert!(html.contains("id=\"cfgImmichDbUrl\""));
+    assert!(html.contains("id=\"btnClearImmichDbUrl\""));
+    assert!(html.contains("id=\"immichDbDisabledNote\""));
+    assert!(html.contains("id=\"connMsgImmichDb\""));
+    assert!(html.contains("id=\"saveImmichDbBtn\""));
+    assert!(html.contains("id=\"dupMergeDbIndicator\""));
+    assert!(html.contains("id=\"dupMergeModalDbBanner\""));
+    assert!(html.contains("비공식"));
+    assert!(html.contains("clearImmichDbUrl"));
+    assert!(html.contains("saveAndVerifyCard('immich_db')"));
+    assert!(html.contains("dbRenameBlocked"));
     assert!(!html.contains("linear-gradient("));
     assert!(!html.contains("📦"));
     assert!(!html.contains("🚀"));
+    assert!(!html.contains("✅"));
+    assert!(!html.contains("⚠"));
 }
 
 #[tokio::test]
@@ -938,4 +954,309 @@ async fn test_ui_html_contains_3_tab_log_console_and_no_forbidden_tokens() {
     let html_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let html = String::from_utf8_lossy(&html_bytes);
     assert_ui_3_tab_console_and_constraints(&html);
+}
+
+#[tokio::test]
+async fn test_immich_db_connection_verify_disabled_and_repair_sync_preflight() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/server/ping"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "res": "pong" })))
+        .mount(&mock_server)
+        .await;
+
+    // Immediate-close local TCP listener to deterministically trigger a fast Postgres handshake failure.
+    let dead_pg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_pg_port = dead_pg_listener.local_addr().unwrap().port();
+    let listener_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = dead_pg_listener.accept().await {
+            drop(stream);
+        }
+    });
+
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("immich_db_preflight.db");
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "immich-secret-key".to_string(),
+        enable_immich_db_rename: false,
+        immich_db_url: String::new(),
+        enable_nextcloud: false,
+        ..AppConfig::default()
+    };
+
+    let db = CheckpointDB::connect(&cfg.db_path).await.unwrap();
+    let state = AppState::new(db, cfg);
+    let app = build_router(state.clone());
+
+    // 0. Verify Immich HTTP API first so targets_ready becomes true
+    let immich_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/connections/test?service=immich")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(immich_resp.status(), StatusCode::OK);
+
+    // 1. Disabled immich_db: POST /api/connections/test?service=immich_db returns 200 OK,
+    //    verified=false, ok=false, and does NOT pollute connections map.
+    let disabled_test_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/connections/test?service=immich_db")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disabled_test_resp.status(), StatusCode::OK);
+    let disabled_test_json: Value = serde_json::from_slice(
+        &to_bytes(disabled_test_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(disabled_test_json["results"]["immich_db"]["verified"], false);
+    assert_eq!(disabled_test_json["results"]["immich_db"]["ok"], false);
+    assert!(disabled_test_json["results"]["immich_db"]["checked_at"].is_null());
+    assert!(disabled_test_json["connections"].get("immich_db").is_none());
+
+    // 2. Enable immich_db without URL -> repair immich_duplicates fails synchronously with 400 Bad Request,
+    //    job_state remains Idle, and readiness.targets_ready is NOT blocked by immich_db.
+    let enable_no_url_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "enable_immich_db_rename": true,
+                        "immich_url": mock_server.uri(),
+                        "immich_api_key": "immich-secret-key"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enable_no_url_resp.status(), StatusCode::OK);
+
+    let repair_400_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/jobs/repair")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "mode": "immich_duplicates",
+                        "dry_run": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(repair_400_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(*state.job_state.read().await, JobState::Idle);
+    assert!(state.db.get_recent_job_runs(10).await.unwrap().is_empty());
+
+    let status_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_json: Value = serde_json::from_slice(
+        &to_bytes(status_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status_json["config_summary"]["enable_immich_db_rename"], true);
+    assert_eq!(status_json["config_summary"]["immich_db_configured"], false);
+    assert_eq!(status_json["readiness"]["targets_ready"], true);
+
+    // 3. verify_all_configured (POST /api/connections/test without service) includes immich_db when enabled
+    let verify_all_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/connections/test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(verify_all_resp.status(), StatusCode::OK);
+    let verify_all_json: Value = serde_json::from_slice(
+        &to_bytes(verify_all_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(verify_all_json["results"]["immich_db"]["verified"], true);
+    assert_eq!(verify_all_json["results"]["immich_db"]["ok"], false);
+    assert_eq!(verify_all_json["connections"]["immich_db"]["ok"], false);
+    assert_eq!(verify_all_json["readiness"]["targets_ready"], true);
+
+    // 4. Configure unreachable immich_db_url -> repair immich_duplicates returns synchronous 502 Bad Gateway,
+    //    does NOT start background job, and masks DB credentials everywhere.
+    let secret_db_url = format!(
+        "postgres://dbadmin:s3cr3tPass@127.0.0.1:{}/immich?sslmode=disable",
+        dead_pg_port
+    );
+    let save_bad_db_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "enable_immich_db_rename": true,
+                        "immich_db_url": secret_db_url,
+                        "verify_service": "immich_db"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_bad_db_resp.status(), StatusCode::OK);
+    let save_bad_db_json: Value = serde_json::from_slice(
+        &to_bytes(save_bad_db_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(save_bad_db_json["verification"]["verified"], true);
+    assert_eq!(save_bad_db_json["verification"]["ok"], false);
+    assert_eq!(save_bad_db_json["config_summary"]["immich_db_configured"], true);
+    assert_eq!(
+        save_bad_db_json["config_summary"]["immich_db_target_hint"],
+        format!("127.0.0.1:{}/immich", dead_pg_port)
+    );
+
+    let repair_502_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/jobs/repair")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "mode": "immich_duplicates",
+                        "dry_run": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(repair_502_resp.status(), StatusCode::BAD_GATEWAY);
+    let repair_502_body = String::from_utf8_lossy(
+        &to_bytes(repair_502_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .to_string();
+    assert!(!repair_502_body.contains("s3cr3tPass"));
+    assert!(!repair_502_body.contains("dbadmin"));
+    assert_eq!(*state.job_state.read().await, JobState::Idle);
+    assert!(state.db.get_recent_job_runs(10).await.unwrap().is_empty());
+
+    // 5. Turning OFF enable_immich_db_rename with verify_service=immich_db clears cached map entry
+    //    and emits a clean Info log (NOT Warn / "실패").
+    let disable_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "enable_immich_db_rename": false,
+                        "verify_service": "immich_db"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disable_resp.status(), StatusCode::OK);
+    let disable_json: Value = serde_json::from_slice(
+        &to_bytes(disable_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(disable_json["verification"]["verified"], false);
+    assert_eq!(disable_json["verification"]["ok"], false);
+    assert!(disable_json["verification"]["checked_at"].is_null());
+    assert!(disable_json["connections"].get("immich_db").is_none());
+
+    let logs_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/logs?limit=20")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logs_resp.status(), StatusCode::OK);
+    let logs_json: Value = serde_json::from_slice(
+        &to_bytes(logs_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let disable_log = logs_json["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("[immich_db]") && m.contains("비활성화"))
+        })
+        .expect("disable settings save should emit an [immich_db] log mentioning 비활성화");
+    assert_eq!(disable_log["level"], "info");
+    assert!(
+        !disable_log["message"]
+            .as_str()
+            .unwrap()
+            .contains("실패"),
+        "disabled log must not say 실패: {}",
+        disable_log["message"]
+    );
+
+    listener_task.abort();
 }

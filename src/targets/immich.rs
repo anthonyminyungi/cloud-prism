@@ -538,6 +538,7 @@ pub struct DuplicateMergePlan {
     pub loser_ids_to_unlink_live_video: Vec<String>,
     pub metadata_update: AssetMetadataUpdateRequest,
     pub merged_live_photo_video_id: Option<String>,
+    pub merged_original_file_name: Option<String>,
     pub tag_ids_to_add: Vec<String>,
 }
 
@@ -597,26 +598,23 @@ pub fn format_quality_tier(filename: &str) -> u8 {
     }
 }
 
-/// Returns true if `filename` matches Apple's canonical iPhone camera naming format:
-/// `IMG_<4..=5 digits>.<ext>` (case-insensitive, e.g. `IMG_9112.HEIC`, `img_0480.mov`).
-/// Excludes cloud-suffixed duplicates (`IMG_9112+1.heic`, `IMG_9112 (1).heic`), edited copies
-/// (`IMG_E9112.heic`), and date/timestamp tokens (`IMG_20231025.jpg`, `20231025_141230.heic`).
-pub fn is_iphone_original_filename(filename: &str) -> bool {
-    let name = filename
+fn extract_basename(filename: &str) -> &str {
+    filename
         .trim()
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
-        .trim();
-    let Some((stem, ext)) = name.split_once('.') else {
-        return false;
-    };
-    if ext.is_empty()
-        || ext.eq_ignore_ascii_case("null")
-        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
-    {
-        return false;
-    }
+        .trim()
+}
+
+fn is_valid_alnum_extension(ext: &str) -> bool {
+    !ext.is_empty()
+        && !ext.eq_ignore_ascii_case("null")
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Returns true if `stem` matches Apple's canonical iPhone camera stem `IMG_<4..=5 digits>` (case-insensitive).
+pub fn is_iphone_original_stem(stem: &str) -> bool {
     let Some(prefix) = stem.get(..4) else {
         return false;
     };
@@ -625,6 +623,155 @@ pub fn is_iphone_original_filename(filename: &str) -> bool {
     }
     let digits = &stem[4..];
     (4..=5).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Extracts and normalizes a canonical `IMG_<4..=5 digits>` stem from a filename or stem-only string.
+pub fn extract_canonical_iphone_stem(filename: &str) -> Option<String> {
+    let name = extract_basename(filename);
+    if name.is_empty() {
+        return None;
+    }
+    let stem = match name.split_once('.') {
+        Some((s, ext)) => {
+            if !is_valid_alnum_extension(ext) {
+                return None;
+            }
+            s
+        }
+        None => name,
+    };
+    if is_iphone_original_stem(stem) {
+        Some(format!("IMG_{}", &stem[4..]))
+    } else {
+        None
+    }
+}
+
+/// Returns true if `ext` (case-insensitive, without leading dot) is a recognized photo/video media extension.
+pub fn is_known_media_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "dng"
+            | "cr2"
+            | "cr3"
+            | "nef"
+            | "arw"
+            | "orf"
+            | "rw2"
+            | "pef"
+            | "raf"
+            | "heic"
+            | "heif"
+            | "heics"
+            | "avif"
+            | "jxl"
+            | "png"
+            | "tif"
+            | "tiff"
+            | "bmp"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "mov"
+            | "mp4"
+            | "m4v"
+            | "3gp"
+            | "mkv"
+            | "avi"
+            | "webm"
+            | "mts"
+            | "m2ts"
+            | "mpg"
+            | "mpeg"
+            | "wmv"
+            | "flv"
+    )
+}
+
+/// Returns true if two extensions represent the same media format (case-insensitive, e.g. `jpg`/`jpeg`).
+pub fn extensions_equivalent(a: &str, b: &str) -> bool {
+    let la = a.to_ascii_lowercase();
+    let lb = b.to_ascii_lowercase();
+    la == lb
+        || matches!(
+            (la.as_str(), lb.as_str()),
+            ("jpg", "jpeg")
+                | ("jpeg", "jpg")
+                | ("tif", "tiff")
+                | ("tiff", "tif")
+                | ("heic", "heif")
+                | ("heif", "heic")
+        )
+}
+
+/// Validates and extracts the Winner's filename extension, guarding against non-extension dot tokens
+/// and mismatches against `original_path`.
+pub fn resolve_winner_extension(winner: &ImmichDuplicateAssetDto) -> Option<String> {
+    let name = extract_basename(&winner.original_file_name);
+    let (_, ext) = name.rsplit_once('.')?;
+    if !is_valid_alnum_extension(ext) {
+        return None;
+    }
+
+    if let Some(path_ext) = winner
+        .original_path
+        .as_deref()
+        .map(extract_basename)
+        .and_then(|base| base.rsplit_once('.'))
+        .map(|(_, e)| e.trim())
+        .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        if !extensions_equivalent(ext, path_ext) {
+            return None;
+        }
+    } else if !is_known_media_extension(ext) {
+        return None;
+    }
+
+    Some(ext.to_string())
+}
+
+/// Computes the absorbed canonical iPhone `originalFileName` for a merge plan, preserving the Winner's
+/// extension when present and returning `None` if the Winner already has a canonical iPhone name or
+/// no verified Loser carries one.
+pub fn resolve_absorbed_iphone_filename(
+    winner: &ImmichDuplicateAssetDto,
+    losers: &[ImmichDuplicateAssetDto],
+) -> Option<String> {
+    if extract_canonical_iphone_stem(&winner.original_file_name).is_some() {
+        return None;
+    }
+    let loser_stem = losers
+        .iter()
+        .find_map(|l| extract_canonical_iphone_stem(&l.original_file_name))?;
+
+    let winner_base = extract_basename(&winner.original_file_name);
+
+    let candidate = if winner_base.contains('.') {
+        let winner_ext = resolve_winner_extension(winner)?;
+        format!("{}.{}", loser_stem, winner_ext)
+    } else {
+        loser_stem
+    };
+
+    if candidate == winner_base {
+        None
+    } else {
+        Some(candidate)
+    }
+}
+
+/// Returns true if `filename` matches Apple's canonical iPhone camera naming format:
+/// `IMG_<4..=5 digits>.<ext>` (case-insensitive, e.g. `IMG_9112.HEIC`, `img_0480.mov`).
+/// Excludes cloud-suffixed duplicates (`IMG_9112+1.heic`, `IMG_9112 (1).heic`), edited copies
+/// (`IMG_E9112.heic`), and date/timestamp tokens (`IMG_20231025.jpg`, `20231025_141230.heic`).
+pub fn is_iphone_original_filename(filename: &str) -> bool {
+    let name = extract_basename(filename);
+    let Some((stem, ext)) = name.split_once('.') else {
+        return false;
+    };
+    is_valid_alnum_extension(ext) && is_iphone_original_stem(stem)
 }
 
 fn is_exact_hour_tz_offset(diff_secs: i64) -> bool {
@@ -1221,6 +1368,8 @@ pub fn build_duplicate_merge_plan_with_winner(
         rating: merged_rating,
     };
 
+    let merged_original_file_name = resolve_absorbed_iphone_filename(&winner, &losers);
+
     DuplicateGroupEvaluation::Merge(Box::new(DuplicateMergePlan {
         duplicate_id,
         winner,
@@ -1229,6 +1378,7 @@ pub fn build_duplicate_merge_plan_with_winner(
         loser_ids_to_unlink_live_video,
         metadata_update,
         merged_live_photo_video_id,
+        merged_original_file_name,
         tag_ids_to_add,
     }))
 }
@@ -2110,6 +2260,62 @@ impl ImmichTarget {
             .filter(|&np| np > page && !items.is_empty());
 
         Ok((items, next_page))
+    }
+
+    /// Fetches a single active (or archived) asset sample via `POST /api/search/metadata`
+    /// returning `Some((asset_id, sha1_hex_opt))` for DB cross-verification.
+    pub async fn fetch_single_active_asset_sample(
+        &self,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let url = self.endpoint(ENDPOINT_SEARCH_METADATA);
+        let payloads = [
+            json!({
+                "page": 1,
+                "size": 1,
+                "withArchived": true
+            }),
+            json!({
+                "page": 1,
+                "size": 1
+            }),
+        ];
+
+        for (idx, payload) in payloads.iter().enumerate() {
+            let resp = self
+                .limiter
+                .send_with_retry(|| {
+                    self.client
+                        .post(&url)
+                        .header(HEADER_API_KEY, &self.api_key)
+                        .json(payload)
+                })
+                .await?;
+
+            let status = resp.status();
+            if !status.is_success() {
+                if idx == 0 && (status.as_u16() == 400 || status.as_u16() == 422) {
+                    continue;
+                }
+                let text = resp.text().await.unwrap_or_default();
+                return Err(anyhow!(
+                    "Immich 샘플 자산 조회 실패 (HTTP {}): {}",
+                    status,
+                    text
+                ));
+            }
+
+            let dto: ImmichSearchMetadataResponse =
+                decode_json_response(resp, "Immich 샘플 자산 조회").await?;
+            return Ok(dto
+                .assets
+                .items
+                .into_iter()
+                .next()
+                .filter(|a| !a.id.trim().is_empty())
+                .map(|a| (a.id, decode_immich_checksum_to_hex(a.checksum.as_deref()))));
+        }
+
+        Ok(None)
     }
 
     pub async fn search_trashed_videos_page(
@@ -4345,5 +4551,171 @@ mod tests {
         let v3_album: ImmichAlbumDetailDto = serde_json::from_str(v3_album_json).unwrap();
         assert_eq!(v3_album.asset_count, 12);
         assert!(v3_album.assets.is_empty());
+    }
+
+    #[test]
+    fn test_resolve_absorbed_iphone_filename_preserves_winner_extension_and_guards_edges() {
+        let make_asset = |id: &str, name: &str, path: Option<&str>| ImmichDuplicateAssetDto {
+            id: id.to_string(),
+            original_file_name: name.to_string(),
+            original_path: path.map(str::to_string),
+            ..Default::default()
+        };
+
+        // 1. PNG Winner + JPEG Loser -> IMG_0208.PNG (keeps Winner lossless extension)
+        let w_png = make_asset(
+            "w1",
+            "P20190422_001527000_D5E04D99.PNG",
+            Some("/upload/library/uuid.PNG"),
+        );
+        let l_jpg = make_asset("l1", "IMG_0208.jpeg", Some("/upload/library/l1.jpeg"));
+        assert_eq!(
+            resolve_absorbed_iphone_filename(&w_png, &[l_jpg]).as_deref(),
+            Some("IMG_0208.PNG")
+        );
+
+        // 2. Lowercase img_3434.jpg normalizes prefix to IMG_3434.JPG
+        let w_jpg = make_asset(
+            "w2",
+            "P20251222_155528312_UUID.JPG",
+            Some("/upload/library/w2.JPG"),
+        );
+        let l_lower = make_asset("l2", "img_3434.jpg", None);
+        assert_eq!(
+            resolve_absorbed_iphone_filename(&w_jpg, &[l_lower]).as_deref(),
+            Some("IMG_3434.JPG")
+        );
+
+        // 3. Already iPhone Winner -> None
+        let w_iphone = make_asset("w3", "IMG_9112.HEIC", Some("/upload/library/w3.HEIC"));
+        let l_other = make_asset("l3", "IMG_9113.JPG", None);
+        assert_eq!(resolve_absorbed_iphone_filename(&w_iphone, &[l_other]), None);
+
+        // 4. Non-extension dot token (.2) must NOT produce IMG_0208.2
+        let w_dot = make_asset("w4", "P20190422_foo_v1.2", None);
+        let l_ok = make_asset("l4", "IMG_0208.jpg", None);
+        assert_eq!(resolve_absorbed_iphone_filename(&w_dot, &[l_ok.clone()]), None);
+
+        // 5. Path extension mismatch rejects suspicious filename extension
+        let w_mismatch = make_asset(
+            "w5",
+            "P20190422_foo.v1",
+            Some("/upload/library/w5.PNG"),
+        );
+        assert_eq!(resolve_absorbed_iphone_filename(&w_mismatch, &[l_ok]), None);
+
+        // 6. Stem-only legacy API response (no dot on Winner or Loser)
+        let w_stem = make_asset("w6", "P20251222_155528312_UUID", Some("/upload/library/w6.JPG"));
+        let l_stem = make_asset("l6", "img_3434", Some("/upload/library/l6.JPG"));
+        assert_eq!(
+            resolve_absorbed_iphone_filename(&w_stem, &[l_stem]).as_deref(),
+            Some("IMG_3434")
+        );
+
+        // 7. No canonical iPhone loser -> None
+        let l_suffixed = make_asset("l7", "IMG_3434+1.JPG", None);
+        assert_eq!(resolve_absorbed_iphone_filename(&w_jpg, &[l_suffixed]), None);
+
+        // 8. Partial-hold integration: build_duplicate_merge_plan_with_winner only absorbs verified losers
+        let DuplicateGroupEvaluation::Merge(plan) = build_duplicate_merge_plan_with_winner(
+            "dup-absorb".to_string(),
+            w_png,
+            vec![make_asset("l8", "IMG_0208.jpeg", None)],
+        ) else {
+            panic!("Expected Merge plan");
+        };
+        assert_eq!(plan.merged_original_file_name.as_deref(), Some("IMG_0208.PNG"));
+    }
+
+    #[tokio::test]
+    async fn test_fetch_single_active_asset_sample_parses_checksum_and_handles_empty_or_error() {
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let target = ImmichTarget::new(
+            server.uri(),
+            "test-api-key".to_string(),
+            RateLimiter::new(200.0, 0),
+        );
+
+        let b64_sha1 = base64::engine::general_purpose::STANDARD.encode([0xabu8; 20]);
+        let expected_hex = "ab".repeat(20);
+
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .and(header("x-api-key", "test-api-key"))
+            .and(body_json(json!({
+                "page": 1,
+                "size": 1,
+                "withArchived": true
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "assets": {
+                    "items": [{
+                        "id": "asset-uuid-1",
+                        "originalFileName": "IMG_0001.HEIC",
+                        "checksum": b64_sha1
+                    }]
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let sample = target.fetch_single_active_asset_sample().await.unwrap();
+        assert_eq!(sample, Some(("asset-uuid-1".to_string(), Some(expected_hex))));
+
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "assets": { "items": [] }
+            })))
+            .mount(&server)
+            .await;
+
+        let empty = target.fetch_single_active_asset_sample().await.unwrap();
+        assert_eq!(empty, None);
+
+        server.reset().await;
+        // Fallback test: 400 on `withArchived` retries cleanly without `withArchived`
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .and(body_json(json!({
+                "page": 1,
+                "size": 1,
+                "withArchived": true
+            })))
+            .respond_with(ResponseTemplate::new(400).set_body_string("property withArchived should not exist"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .and(body_json(json!({
+                "page": 1,
+                "size": 1
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "assets": {
+                    "items": [{
+                        "id": "asset-uuid-fallback",
+                        "originalFileName": "IMG_0002.HEIC"
+                    }]
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let fallback = target.fetch_single_active_asset_sample().await.unwrap();
+        assert_eq!(fallback, Some(("asset-uuid-fallback".to_string(), None)));
+
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("db error"))
+            .mount(&server)
+            .await;
+
+        assert!(target.fetch_single_active_asset_sample().await.is_err());
     }
 }

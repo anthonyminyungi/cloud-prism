@@ -1345,6 +1345,7 @@
             </div>
             <div class="s-metric" style="border: 1px solid var(--border); border-radius: 6px; grid-column: 1 / -1;" id="duplicateMergeCard">
               <div class="s-metric-label">3. Immich 중복 사진 스마트 병합 (원본 화질 유지 + 촬영일·앨범·GPS·태그·설명·라이브포토 통합)</div>
+              <div id="dupMergeDbIndicator" style="display:none; margin-top:6px;"></div>
               <div style="display:flex; gap:8px; align-items:center; margin-top:6px; flex-wrap: wrap;">
                 <button id="btnMergeDupDryRun" class="btn" onclick="startRepairJob('immich_duplicates', true)">1단계: 병합 Dry-run (미리보기)</button>
                 <button id="btnMergeDupExecute" class="btn btn-primary" onclick="startRepairJob('immich_duplicates', false)">2단계: 메타데이터 병합 후 중복 휴지통 이동</button>
@@ -1459,6 +1460,43 @@
         <div class="integration-footer">
           <div id="connMsgImmich" class="conn-feedback mono"></div>
           <button class="btn btn-primary" onclick="saveAndVerifyCard('immich')">저장 및 연결 확인</button>
+        </div>
+        <div class="integration-header" style="border-top: 1px dashed var(--border);">
+          <div class="integration-title-group">
+            <span class="integration-title">아이폰 파일명 DB 직접 흡수 (3단계 병합)</span>
+            <span class="role-tag" style="color:var(--warn);border-color:var(--warn);">비공식 · 실험적</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:12px;">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+              <input id="cfgEnableImmichDbRename" type="checkbox" onchange="toggleImmichDbFields()" />
+              <span>사용함</span>
+            </label>
+            <span id="badgeImmichDb" class="verified-chip"><span class="dot"></span>비활성</span>
+          </div>
+        </div>
+        <div id="immichDbFieldsBody" class="integration-body" style="display:none;">
+          <div style="font-size:12px;color:var(--warn);margin-bottom:12px;padding:8px 10px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.35);border-radius:6px;">
+            Immich 공식 API가 파일명 변경을 지원하지 않아 PostgreSQL DB의 <span class="mono">originalFileName</span> 컬럼을 직접 수정하는 <strong>비공식 기능</strong>입니다. 디스크 원본(<span class="mono">originalPath</span>)과 Live Photo 동반 <span class="mono">.MOV</span>는 변경하지 않으며, 변경 이력은 <span class="mono">/data/immich_filename_rollback.jsonl</span>에 저장됩니다. TrueNAS 내부 Docker 망에서는 보통 <span class="mono">?sslmode=disable</span>이 필요합니다.
+          </div>
+          <div class="form-field">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <label class="field-label" for="cfgImmichDbUrl">Immich PostgreSQL URL <span class="req-tag">필수 · SELECT/UPDATE 권한 필요</span></label>
+              <span id="immichDbTargetHint" class="opt-tag mono"></span>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <input id="cfgImmichDbUrl" type="password" class="input-text mono" style="flex:1;min-width:240px;"
+                placeholder="postgres://postgres:비밀번호@호스트:5432/immich?sslmode=disable" autocomplete="off" />
+              <button id="btnClearImmichDbUrl" type="button" class="btn btn-danger-outline" style="display:none;"
+                onclick="clearImmichDbUrl()">저장된 DB URL 초기화</button>
+            </div>
+          </div>
+        </div>
+        <div id="immichDbDisabledNote" class="integration-body" style="color:var(--muted);font-size:12.5px;">
+          비활성화 상태입니다. 3단계 중복 병합 시 Immich 공식 API만 사용하며 DB의 <span class="mono">originalFileName</span>을 수정하지 않습니다.
+        </div>
+        <div class="integration-footer">
+          <div id="connMsgImmichDb" class="conn-feedback mono"></div>
+          <button id="saveImmichDbBtn" class="btn" onclick="saveAndVerifyCard('immich_db')">비활성화 저장</button>
         </div>
       </div>
 
@@ -1695,6 +1733,7 @@
       </div>
       <div class="audit-modal-subheader">
         <div id="dupMergeModalSummaryBar" class="audit-summary-bar" style="display:none;"></div>
+        <div id="dupMergeModalDbBanner" class="audit-modal-banner"></div>
         <div id="dupMergeModalErrorBanner" class="audit-modal-banner is-error"></div>
         <div id="dupMergeFilterTabs" class="audit-filter-tabs"></div>
       </div>
@@ -1779,9 +1818,13 @@
     let pendingDeleteSource = null;
     let cleanupIncludeTargetDeleted = localStorage.getItem('cp_include_target_deleted') === 'true';
     let statusFetchInFlight = false;
+    let statusFetchSeq = 0;
+    let latestAppliedStatusSeq = 0;
     let statusRefreshTimer = null;
     let jobRunsRefreshTimer = null;
     let logScrollPending = false;
+    let latestConfigSummary = {};
+    let latestConnections = {};
     let latestReadiness = {
       targets_ready: false,
       sync_tab_enabled: false,
@@ -1863,6 +1906,58 @@
       const btn = document.getElementById('saveNextcloudBtn');
       btn.textContent = enabled ? '저장 및 연결 확인' : '사용 안 함 저장';
       btn.classList.toggle('btn-primary', enabled);
+    }
+
+    function isImmichDbRenameEnabled() {
+      return Boolean(latestConfigSummary && latestConfigSummary.enable_immich_db_rename);
+    }
+
+    function isImmichDbRenameBlocked() {
+      const c = latestConfigSummary || {};
+      const conn = latestConnections || {};
+      return Boolean(c.enable_immich_db_rename && !(conn.immich_db && conn.immich_db.ok));
+    }
+
+    function toggleImmichDbFields() {
+      const chk = document.getElementById('cfgEnableImmichDbRename');
+      const enabled = Boolean(chk && chk.checked);
+      const body = document.getElementById('immichDbFieldsBody');
+      const note = document.getElementById('immichDbDisabledNote');
+      const btn = document.getElementById('saveImmichDbBtn');
+      if (body) body.style.display = enabled ? 'block' : 'none';
+      if (note) note.style.display = enabled ? 'none' : 'block';
+      if (btn) {
+        btn.textContent = enabled ? '저장 및 DB 수정 권한 확인' : '비활성화 저장';
+        btn.classList.toggle('btn-primary', enabled);
+      }
+    }
+
+    async function clearImmichDbUrl() {
+      if (!window.confirm('저장된 Immich PostgreSQL URL을 초기화하고 비공식 DB 파일명 흡수 기능을 비활성화할까요?')) return;
+      const msgEl = document.getElementById('connMsgImmichDb');
+      if (msgEl) {
+        msgEl.style.color = 'var(--muted)';
+        msgEl.textContent = '저장된 DB URL 초기화 중...';
+      }
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clear_immich_db_url: true })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (msgEl) {
+          msgEl.style.color = 'var(--err)';
+          msgEl.textContent = data.error || 'DB URL 초기화 실패';
+        }
+        return;
+      }
+      const urlInput = document.getElementById('cfgImmichDbUrl');
+      if (urlInput) urlInput.value = '';
+      const chk = document.getElementById('cfgEnableImmichDbRename');
+      if (chk) chk.checked = false;
+      toggleImmichDbFields();
+      await fetchStatus(true);
     }
 
     function switchViewerTab(tab) {
@@ -2194,16 +2289,19 @@
     }
 
     async function verifyAllConnections() {
-      const res = await fetch('/api/connections/test', { method: 'POST' });
-      if (res.ok) {
-        await fetchStatus();
-      }
+      try {
+        const res = await fetch('/api/connections/test', { method: 'POST' });
+        if (res.ok) {
+          await fetchStatus(true);
+        }
+      } catch (_) {}
     }
 
     async function saveAndVerifyCard(service) {
       let payload = { verify_service: service };
       const msgElMap = {
         immich: 'connMsgImmich',
+        immich_db: 'connMsgImmichDb',
         nextcloud: 'connMsgNextcloud',
         mybox: 'connMsgMybox',
         takeout: 'connMsgTakeout'
@@ -2214,67 +2312,83 @@
         msgEl.textContent = '저장 및 연결 확인 중...';
       }
 
-      if (service === 'immich') {
-        payload.immich_url = document.getElementById('cfgImmichUrl').value;
-        payload.immich_api_key = document.getElementById('cfgImmichApiKey').value;
-      } else if (service === 'nextcloud') {
-        const enabled = document.getElementById('cfgEnableNextcloud').checked;
-        payload.enable_nextcloud = enabled;
-        if (enabled) {
-          payload.nextcloud_url = document.getElementById('cfgNextcloudUrl').value;
-          payload.nextcloud_user = document.getElementById('cfgNextcloudUser').value;
-          payload.nextcloud_app_password = document.getElementById('cfgNextcloudPassword').value;
-          payload.nextcloud_base_dir = document.getElementById('cfgNextcloudBaseDir').value;
-        }
-      } else if (service === 'mybox') {
-        payload.mybox_pat = document.getElementById('cfgMyboxPat').value;
-        payload.mybox_api_base = document.getElementById('cfgMyboxApiBase').value;
-      } else if (service === 'takeout') {
-        const takeout_dir = (document.getElementById('cfgTakeoutDir').value || '').trim();
-        const res = await fetch('/api/takeout/path', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ takeout_dir })
-        });
-        const data = await res.json();
-        if (!res.ok && msgEl) {
-          msgEl.style.color = 'var(--err)';
-          msgEl.textContent = data.error || '경로 저장 실패';
+      try {
+        if (service === 'immich') {
+          payload.immich_url = document.getElementById('cfgImmichUrl').value;
+          payload.immich_api_key = document.getElementById('cfgImmichApiKey').value;
+        } else if (service === 'immich_db') {
+          const enabled = document.getElementById('cfgEnableImmichDbRename').checked;
+          payload.enable_immich_db_rename = enabled;
+          if (enabled) {
+            payload.immich_db_url = document.getElementById('cfgImmichDbUrl').value;
+          }
+        } else if (service === 'nextcloud') {
+          const enabled = document.getElementById('cfgEnableNextcloud').checked;
+          payload.enable_nextcloud = enabled;
+          if (enabled) {
+            payload.nextcloud_url = document.getElementById('cfgNextcloudUrl').value;
+            payload.nextcloud_user = document.getElementById('cfgNextcloudUser').value;
+            payload.nextcloud_app_password = document.getElementById('cfgNextcloudPassword').value;
+            payload.nextcloud_base_dir = document.getElementById('cfgNextcloudBaseDir').value;
+          }
+        } else if (service === 'mybox') {
+          payload.mybox_pat = document.getElementById('cfgMyboxPat').value;
+          payload.mybox_api_base = document.getElementById('cfgMyboxApiBase').value;
+        } else if (service === 'takeout') {
+          const takeout_dir = (document.getElementById('cfgTakeoutDir').value || '').trim();
+          const res = await fetch('/api/takeout/path', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ takeout_dir })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok && msgEl) {
+            msgEl.style.color = 'var(--err)';
+            msgEl.textContent = data.error || `경로 저장 실패 (HTTP ${res.status})`;
+            return;
+          }
+          await fetchStatus(true);
           return;
         }
-        await fetchStatus();
-        return;
-      }
 
-      const res = await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      const data = await res.json();
-      if (!res.ok) {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (msgEl) {
+            msgEl.style.color = 'var(--err)';
+            msgEl.textContent = data.error || `설정 저장 실패 (HTTP ${res.status})`;
+          }
+          return;
+        }
+
+        const cs = data.config_summary || {};
+        if (service === 'immich') {
+          document.getElementById('cfgImmichApiKey').value = '';
+          if (cs.immich_url) document.getElementById('cfgImmichUrl').value = cs.immich_url;
+        }
+        if (service === 'immich_db') {
+          document.getElementById('cfgImmichDbUrl').value = '';
+        }
+        if (service === 'nextcloud') {
+          document.getElementById('cfgNextcloudPassword').value = '';
+          if (cs.nextcloud_url) document.getElementById('cfgNextcloudUrl').value = cs.nextcloud_url;
+        }
+        if (service === 'mybox') {
+          document.getElementById('cfgMyboxPat').value = '';
+          if (cs.mybox_api_base) document.getElementById('cfgMyboxApiBase').value = cs.mybox_api_base;
+        }
+
+        await fetchStatus(true);
+      } catch (err) {
         if (msgEl) {
           msgEl.style.color = 'var(--err)';
-          msgEl.textContent = data.error || '설정 저장 실패';
+          msgEl.textContent = `요청 중 네트워크 오류: ${(err && err.message) || err}`;
         }
-        return;
       }
-
-      const cs = data.config_summary || {};
-      if (service === 'immich') {
-        document.getElementById('cfgImmichApiKey').value = '';
-        if (cs.immich_url) document.getElementById('cfgImmichUrl').value = cs.immich_url;
-      }
-      if (service === 'nextcloud') {
-        document.getElementById('cfgNextcloudPassword').value = '';
-        if (cs.nextcloud_url) document.getElementById('cfgNextcloudUrl').value = cs.nextcloud_url;
-      }
-      if (service === 'mybox') {
-        document.getElementById('cfgMyboxPat').value = '';
-        if (cs.mybox_api_base) document.getElementById('cfgMyboxApiBase').value = cs.mybox_api_base;
-      }
-
-      await fetchStatus();
     }
 
     async function saveEngineOptions() {
@@ -2429,17 +2543,23 @@
       }, delayMs);
     }
 
-    async function fetchStatus() {
-      if (statusFetchInFlight) return;
+    async function fetchStatus(force = false) {
+      if (!force && statusFetchInFlight) return;
+      const reqSeq = ++statusFetchSeq;
       statusFetchInFlight = true;
       try {
         const res = await fetch('/api/status');
         if (!res.ok) return;
         const d = await res.json();
-        renderStatus(d);
+        if (reqSeq >= latestAppliedStatusSeq) {
+          latestAppliedStatusSeq = reqSeq;
+          renderStatus(d);
+        }
       } catch (_) {
       } finally {
-        statusFetchInFlight = false;
+        if (reqSeq === statusFetchSeq) {
+          statusFetchInFlight = false;
+        }
       }
     }
 
@@ -2581,8 +2701,10 @@
       if (btnAnomalies) btnAnomalies.disabled = !isIdle;
       if (btnAlbum) btnAlbum.disabled = !isIdle;
       if (btnAll) btnAll.disabled = !isIdle;
-      if (btnMergeDupDryRun) btnMergeDupDryRun.disabled = !isIdle;
-      if (btnMergeDupExecute) btnMergeDupExecute.disabled = !isIdle;
+      const dbRenameBlocked = isImmichDbRenameBlocked();
+      if (btnMergeDupDryRun) btnMergeDupDryRun.disabled = !isIdle || dbRenameBlocked;
+      if (btnMergeDupExecute) btnMergeDupExecute.disabled = !isIdle || dbRenameBlocked;
+      renderDupMergeDbIndicator();
       if (btnRepairBrokenDryRun) btnRepairBrokenDryRun.disabled = !isIdle;
       if (btnRepairBrokenExecute) btnRepairBrokenExecute.disabled = !isIdle;
       if (btnRestoreTrashedMovDryRun) btnRestoreTrashedMovDryRun.disabled = !isIdle;
@@ -2732,6 +2854,54 @@
       }).join('');
     }
 
+    function renderImmichDbBadge(c, connObj) {
+      const badge = document.getElementById('badgeImmichDb');
+      const msgEl = document.getElementById('connMsgImmichDb');
+      if (!badge) return;
+
+      if (!c.enable_immich_db_rename) {
+        badge.innerHTML = '<span class="dot"></span>비활성';
+        if (msgEl) msgEl.textContent = '';
+        return;
+      }
+
+      if (!c.immich_db_configured) {
+        badge.innerHTML = '<span class="dot warn"></span>DB URL 미설정';
+        if (msgEl) {
+          if (connObj && connObj.verified && !connObj.ok) {
+            msgEl.style.color = 'var(--err)';
+            msgEl.textContent = connObj.message || '';
+          } else {
+            msgEl.style.color = 'var(--muted)';
+            msgEl.textContent = 'PostgreSQL URL을 입력한 뒤 [저장 및 DB 수정 권한 확인]을 누르세요.';
+          }
+        }
+        return;
+      }
+
+      if (connObj && connObj.verified) {
+        if (connObj.ok) {
+          badge.innerHTML = '<span class="dot ok"></span>DB 수정 가능';
+          if (msgEl) {
+            msgEl.style.color = 'var(--ok)';
+            msgEl.textContent = connObj.message || '';
+          }
+        } else {
+          badge.innerHTML = '<span class="dot err"></span>DB 접근 불가';
+          if (msgEl) {
+            msgEl.style.color = 'var(--err)';
+            msgEl.textContent = connObj.message || '';
+          }
+        }
+      } else {
+        badge.innerHTML = '<span class="dot warn"></span>연결 확인 필요';
+        if (msgEl) {
+          msgEl.style.color = 'var(--muted)';
+          msgEl.textContent = '저장 및 DB 수정 권한 확인 버튼을 눌러 권한과 Immich API 일치를 검증하세요.';
+        }
+      }
+    }
+
     function renderSettingsCards(d) {
       const c = d.config_summary || {};
       const conn = d.connections || {};
@@ -2741,9 +2911,15 @@
       if (!settingsFormInitialized) {
         document.getElementById('cfgEnableNextcloud').checked = Boolean(c.enable_nextcloud);
         toggleNextcloudFields();
+        const dbChk = document.getElementById('cfgEnableImmichDbRename');
+        if (dbChk) {
+          dbChk.checked = Boolean(c.enable_immich_db_rename);
+          toggleImmichDbFields();
+        }
       }
 
       renderCardBadge('badgeImmich', 'connMsgImmich', c.immich_configured, conn.immich, false);
+      renderImmichDbBadge(c, conn.immich_db);
       renderCardBadge('badgeNextcloud', 'connMsgNextcloud', c.nextcloud_configured, conn.nextcloud, !c.enable_nextcloud);
       renderCardBadge('badgeMybox', 'connMsgMybox', c.mybox_configured, conn.mybox, false);
       const takeoutCleanedCount = ((d.all_stats && d.all_stats.takeout && d.all_stats.takeout.deleted_files) || 0);
@@ -2762,6 +2938,22 @@
       document.getElementById('cfgImmichApiKey').placeholder = c.immich_configured
         ? '•••••••• (저장됨 — 변경 시에만 입력)'
         : 'Immich API Key 입력';
+      const immichDbInput = document.getElementById('cfgImmichDbUrl');
+      if (immichDbInput) {
+        immichDbInput.placeholder = c.immich_db_configured
+          ? '•••••••• (저장됨 — 변경 시에만 입력)'
+          : 'postgres://postgres:비밀번호@호스트:5432/immich?sslmode=disable';
+      }
+      const btnClearDb = document.getElementById('btnClearImmichDbUrl');
+      if (btnClearDb) {
+        btnClearDb.style.display = c.immich_db_configured ? 'inline-flex' : 'none';
+      }
+      const dbHintEl = document.getElementById('immichDbTargetHint');
+      if (dbHintEl) {
+        dbHintEl.textContent = (c.immich_db_configured && c.immich_db_target_hint)
+          ? `대상: ${c.immich_db_target_hint}`
+          : '';
+      }
       document.getElementById('cfgNextcloudPassword').placeholder = c.nextcloud_configured
         ? '•••••••• (저장됨 — 변경 시에만 입력)'
         : 'Nextcloud 앱 비밀번호 입력';
@@ -2825,6 +3017,8 @@
     function renderStatus(d) {
       const st = d.state || 'idle';
       currentJobState = st;
+      latestConfigSummary = d.config_summary || {};
+      latestConnections = d.connections || {};
 
       const dot = document.getElementById('jobStatusDot');
       const text = document.getElementById('jobStatusText');
@@ -2941,6 +3135,7 @@
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         appendLog(new Date(), `사후 보정 시작 실패: ${data.error || res.statusText}`, 'error');
+        fetchStatus(true);
         return;
       }
       fetchStatus();
@@ -3625,6 +3820,85 @@
       }
     }
 
+    function renderDupMergeDbIndicator() {
+      const el = document.getElementById('dupMergeDbIndicator');
+      if (!el) return;
+      const c = latestConfigSummary || {};
+      const conn = latestConnections || {};
+      if (!c.enable_immich_db_rename) {
+        el.style.display = 'none';
+        el.innerHTML = '';
+        return;
+      }
+      el.style.display = 'block';
+      const dbConn = conn.immich_db;
+      if (dbConn && dbConn.ok) {
+        const hint = c.immich_db_target_hint ? `[${c.immich_db_target_hint}] ` : '';
+        const msg = dbConn.message || 'DB 연결 및 UPDATE 권한 확인됨';
+        el.innerHTML = `
+          <div class="audit-summary-bar" style="margin-top:0; align-items:center; border-color:rgba(16,185,129,0.35); background:rgba(16,185,129,0.08);">
+            <span class="verified-chip" style="border-color:var(--ok); color:var(--ok);"><span class="dot ok"></span>비공식 DB 파일명 흡수: 수정 가능</span>
+            <span class="mono" style="font-size:11.5px; color:var(--muted);">${escapeHtml(hint + msg)}</span>
+          </div>
+        `;
+      } else {
+        const reason = (dbConn && dbConn.message)
+          ? dbConn.message
+          : (!c.immich_db_configured ? 'DB URL이 설정되지 않았습니다.' : '연결 및 권한 확인이 필요합니다.');
+        el.innerHTML = `
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:7px 10px; border-radius:6px; border:1px solid var(--warn); background:rgba(245,158,11,0.1); color:var(--warn); font-size:12px;">
+            <span><span class="dot err" style="margin-right:6px;"></span><strong>비공식 DB 파일명 흡수: DB 접근 불가</strong> — 연동 설정에서 DB 수정 권한을 확인하거나 옵션을 꺼 주세요. <span class="mono" style="opacity:0.9;">(${escapeHtml(reason)})</span></span>
+            <button type="button" class="link-btn" onclick="selectMainTab('settings')">연동 설정으로 이동</button>
+          </div>
+        `;
+      }
+    }
+
+    function renderDupMergeModalDbBanner() {
+      const banner = document.getElementById('dupMergeModalDbBanner');
+      if (!banner) return;
+      const c = latestConfigSummary || {};
+      const conn = latestConnections || {};
+      if (!c.enable_immich_db_rename) {
+        const entries = dupMergeReport && Array.isArray(dupMergeReport.entries) ? dupMergeReport.entries : [];
+        const hasPendingTargetNames = entries.some(e => e.target_file_name && !e.renamed_from && e.resolution !== 'merged' && e.resolution !== 'dismissed');
+        if (hasPendingTargetNames) {
+          banner.className = 'audit-modal-banner';
+          banner.style.borderColor = '';
+          banner.style.background = '';
+          banner.style.color = '';
+          banner.style.display = 'flex';
+          banner.innerHTML = '<span><span class="dot" style="margin-right:6px;"></span><strong>비공식 DB 파일명 흡수: 비활성</strong> — 현재 옵션이 꺼져 있어 단건 병합 시 DB 파일명은 변경되지 않습니다.</span>';
+        } else {
+          banner.style.display = 'none';
+          banner.innerHTML = '';
+        }
+        return;
+      }
+
+      const dbConn = conn.immich_db;
+      banner.style.display = 'flex';
+      if (dbConn && dbConn.ok) {
+        banner.className = 'audit-modal-banner';
+        banner.style.borderColor = 'rgba(16, 185, 129, 0.35)';
+        banner.style.background = 'rgba(16, 185, 129, 0.08)';
+        banner.style.color = 'var(--text)';
+        banner.innerHTML = `<span><span class="dot ok" style="margin-right:6px;"></span><strong>비공식 DB 파일명 흡수 활성: 수정 가능</strong> — <span class="mono">${escapeHtml(dbConn.message || '')}</span></span>`;
+      } else {
+        const reason = (dbConn && dbConn.message)
+          ? dbConn.message
+          : (!c.immich_db_configured ? 'DB URL이 설정되지 않았습니다.' : '연결 및 권한 확인이 필요합니다.');
+        banner.className = 'audit-modal-banner is-error';
+        banner.style.borderColor = '';
+        banner.style.background = '';
+        banner.style.color = '';
+        banner.innerHTML = `
+          <span><span class="dot err" style="margin-right:6px;"></span><strong>비공식 DB 파일명 흡수 활성: DB 접근 불가</strong> — 단건 병합이 차단됩니다. (${escapeHtml(reason)}) [중복 아님] 해제는 계속 가능합니다.</span>
+          <button type="button" class="btn" onclick="closeDupMergeModal(); selectMainTab('settings');">연동 설정으로 이동</button>
+        `;
+      }
+    }
+
     function syncDupMergeFromStatus(repairInfo, isIdle) {
       const s = repairInfo.duplicate_merge_summary || null;
       const genAt = repairInfo.duplicate_merge_generated_at || '';
@@ -3658,8 +3932,11 @@
       if (nextKey !== dupMergeLoadedSummaryKey && nextKey !== dupMergeFailedSummaryKey && !dupMergeLoading) {
         loadDupMergeReport(false);
       } else if (dupMergeReport) {
+        renderDupMergeModalDbBanner();
+        const dbRenameBlocked = isImmichDbRenameBlocked();
         document.querySelectorAll('.dup-single-action-btn').forEach(btn => {
-          btn.disabled = !isIdle || btn.dataset.busy === '1';
+          const isMergeBtn = btn.dataset.action === 'merge';
+          btn.disabled = !isIdle || btn.dataset.busy === '1' || (isMergeBtn && dbRenameBlocked);
         });
       }
     }
@@ -3823,6 +4100,8 @@
         summaryBar.innerHTML = '';
       }
 
+      renderDupMergeModalDbBanner();
+
       if (errBanner) {
         const bannerMsg = dupMergeActionError || (dupMergeLoadError && dupMergeReport ? `리포트 조회 오류: ${dupMergeLoadError}` : '');
         if (bannerMsg) {
@@ -3888,6 +4167,7 @@
 
       const slice = filtered.slice(0, dupMergeVisibleLimit);
       const isBusy = currentJobState !== 'idle';
+      const dbRenameBlocked = isImmichDbRenameBlocked();
 
       const formatLoserMetrics = (l) => {
         const parts = [];
@@ -3936,7 +4216,8 @@
         } else if (entry.resolution === 'dismissed') {
           actionHtml = '<span class="audit-pill muted">Immich 중복 해제됨</span>';
         } else {
-          const dis = isBusy ? 'disabled' : '';
+          const disDismiss = isBusy ? 'disabled' : '';
+          const disMerge = (isBusy || dbRenameBlocked) ? 'disabled' : '';
           const partialBadge = entry.resolution === 'partially_merged'
             ? '<span class="audit-pill warn" style="margin-right:auto;">통과 항목만 병합됨 · 잔여 보류 항목 처리 필요</span>'
             : '';
@@ -3947,9 +4228,22 @@
               : `수동 강제 병합 (${remainingCount}건)`);
           actionHtml = `
             ${partialBadge}
-            <button class="btn dup-single-action-btn" data-dup-id="${dupIdAttr}" data-verdict="${verdictAttr}" onclick="executeDupMergeSingleAction(this.dataset.dupId, 'dismiss', this.dataset.verdict)" ${dis}>중복 아님 (Immich 해제)</button>
-            <button class="btn btn-primary dup-single-action-btn" data-dup-id="${dupIdAttr}" data-verdict="${verdictAttr}" onclick="executeDupMergeSingleAction(this.dataset.dupId, 'merge', this.dataset.verdict)" ${dis}>${escapeHtml(mergeLabel)}</button>
+            <button class="btn dup-single-action-btn" data-action="dismiss" data-dup-id="${dupIdAttr}" data-verdict="${verdictAttr}" onclick="executeDupMergeSingleAction(this.dataset.dupId, 'dismiss', this.dataset.verdict)" ${disDismiss}>중복 아님 (Immich 해제)</button>
+            <button class="btn btn-primary dup-single-action-btn" data-action="merge" data-dup-id="${dupIdAttr}" data-verdict="${verdictAttr}" onclick="executeDupMergeSingleAction(this.dataset.dupId, 'merge', this.dataset.verdict)" ${disMerge}>${escapeHtml(mergeLabel)}</button>
           `;
+        }
+
+        let winnerRenameHtml = '';
+        if (entry.renamed_from) {
+          const newName = entry.target_file_name || (entry.winner && entry.winner.original_file_name) || '';
+          winnerRenameHtml = `<div class="audit-reason mono" style="margin-top:6px; border-color:rgba(16,185,129,0.35); color:var(--ok);">파일명 변경됨(비공식 DB): ${escapeHtml(entry.renamed_from)} → ${escapeHtml(newName)}</div>`;
+        } else if (entry.resolution !== 'merged' && entry.resolution !== 'dismissed' && entry.target_file_name) {
+          const curName = (entry.winner && entry.winner.original_file_name) || '';
+          if (isImmichDbRenameEnabled()) {
+            winnerRenameHtml = `<div class="audit-reason mono" style="margin-top:6px; border-color:rgba(245,158,11,0.35); color:var(--warn);">파일명 변경 예정(비공식 DB): ${escapeHtml(curName)} → ${escapeHtml(entry.target_file_name)}</div>`;
+          } else {
+            winnerRenameHtml = `<div class="audit-reason mono" style="margin-top:6px; color:var(--muted);">파일명 변경 예정(현재 옵션 비활성): ${escapeHtml(curName)} → ${escapeHtml(entry.target_file_name)}</div>`;
+          }
         }
 
         const losersStackHtml = sortedLosers.map((loser, idx) => {
@@ -3972,7 +4266,10 @@
         return `
           <div class="audit-card">
             <div class="audit-grid">
-              ${renderDupMergeAssetBox('유지 원본 (Winner)', entry.winner, immichUrl)}
+              <div>
+                ${renderDupMergeAssetBox('유지 원본 (Winner)', entry.winner, immichUrl)}
+                ${winnerRenameHtml}
+              </div>
               <div class="audit-center">
                 <div><span class="audit-pill ${verdictClass}">${escapeHtml(verdictLabel)}</span></div>
                 <div class="audit-metrics num">중복본 총 ${allLosers.length}건 (잔여 ${remainingCount}건)</div>
@@ -4035,6 +4332,7 @@
           const msg = `중복 단건 처리 실패: ${data.error || res.statusText}`;
           dupMergeActionError = msg;
           appendLog(new Date(), msg, 'error');
+          await fetchStatus(true);
           renderDupMergeModal();
           return;
         }
@@ -4053,11 +4351,12 @@
           renderDupMergeCardSummary();
           if (dupMergeModalOpen) renderDupMergeModal();
         }
-        fetchStatus();
+        await fetchStatus(true);
       } catch (err) {
         const msg = `중복 단건 처리 오류: ${err}`;
         dupMergeActionError = msg;
         appendLog(new Date(), msg, 'error');
+        await fetchStatus(true);
         renderDupMergeModal();
       }
     }

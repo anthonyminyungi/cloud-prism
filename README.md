@@ -51,6 +51,10 @@ TrueNAS SCALE 환경에 최적화된 **멀티 클라우드(네이버 MYBOX · Go
    - 포맷 등급(`RAW > HEIC > PNG > JPG`)과 해상도(5% 이내 동등) 기준으로 최적 원본(Winner)을 보호하고, 품질·EXIF가 동등하고 용량 차이가 5% 이내인 경우 아이폰 원본 파일명(`IMG_1234.*`)을 우선 유지합니다. 촬영일·앨범·GPS·태그·설명·라이브포토 메타데이터를 통합한 뒤 패자(Loser)를 휴지통으로 이동합니다.
    - **다중 시각·안전 가드**: 연사 메타데이터 가드(촬영시각·연번 파일명), 0-시프트 8×8 국소 패치(`128×128`), 상위 2% 미세 변화(`p98_luma_diff`), 2차 고해상도 프리뷰 정밀 비교, 동영상 재생시간/썸네일 Fail-Closed, 스택 보호 가드를 통과한 항목만 자동 병합합니다.
    - 보류된 그룹은 **비교 리포트 모달**(`/data/duplicate_merge_report.json`)에서 썸네일을 좌우 비교한 뒤 단건 수동 병합하거나 Immich 중복 해제할 수 있습니다.
+   - **비공식 Opt-in 아이폰 파일명 DB 직접 흡수 (`enable_immich_db_rename`)**: Immich 공식 API가 `originalFileName` 수정을 지원하지 않으므로, `[연동 설정]`의 Immich 카드 하단 **비공식 · 실험적** 섹션에서 PostgreSQL 연결 URL을 등록하고 권한·Immich API `(id, checksum)` 일치 검증을 통과한 경우에만 검증 통과 패자의 `IMG_<4~5자리>` stem을 Winner 확장자 그대로 DB `originalFileName`에 흡수합니다.
+     - DB가 미확인 또는 접근 불가 상태면 3단계 Dry-run/병합 실행 버튼이 사전 차단되며(DB를 쓰지 않는 단건 `Immich 중복 해제`는 항상 허용), 컨테이너 재시작 후에는 자동 검증 또는 `[저장 및 DB 수정 권한 확인]` 통과 시 재활성화됩니다.
+     - TrueNAS SCALE Docker 내부망 연결 시 보통 `?sslmode=disable`이 필요하며, CLI(`mybox-sync repair --merge-duplicates`)는 `ENABLE_IMMICH_DB_RENAME=true` 및 `IMMICH_DB_URL` 환경변수로 제어합니다.
+     - 디스크 원본(`originalPath`)과 Live Photo 동반 `.MOV`의 파일명은 직접 수정하지 않으며, 모든 변경 이력은 `/data/immich_filename_rollback.jsonl`에 기록됩니다. 디스크 물리 파일명까지 동기화하려면 병합 완료 후 Immich 관리자 메뉴(`Administration > Jobs > Storage Template Migration`)를 수동 실행하세요.
 4. **Immich 로딩 오류 자산 진단·복구 (`immich_broken_assets`) & 휴지통 `.MOV` 선별 복원 (`restore_trashed_movs`)**
    - 썸네일 로딩에 실패한 자산 중 `.heic`/`.jpg`로 위장된 MYBOX 라이브포토 ZIP을 추출·재업로드(또는 기존 정상본에 라이브포토 영상 연결)합니다. 정상 중복본이 없는 단독 깨진 파일은 삭제하지 않고 `broken-assets` 앨범에 격리합니다.
    - Immich 휴지통에 들어간 라이브포토 동반 `.MOV` 영상만 선별적으로 복원할 수 있습니다.
@@ -88,6 +92,7 @@ docker compose up -d --build
 | `/data/takeout/` | Google Takeout `.zip` 아카이브 기본 보관 경로 |
 | `/data/.tmp_sync/` | 256MB 이상 대용량 파일 또는 `tmpfs` 부족 시 디스크 임시 폴더 |
 | `/data/duplicate_merge_report.json` | Immich 중복 병합 Dry-Run/실행 비교 리포트 |
+| `/data/immich_filename_rollback.jsonl` | 비공식 Immich DB `originalFileName` 변경 롤백용 JSONL 로그 |
 | `/data/trash_audit_report.json` | Immich 휴지통 역검증 비교 리포트 |
 | `/data/takeout_reconcile_report.json` | Takeout 누락 점검·보충 리포트 |
 
@@ -104,6 +109,8 @@ docker compose up -d --build
 | `RATE_LIMIT_RPS` | `5.0` | 외부 클라우드 API 초당 요청 제한 |
 | `MAX_RETRIES` | `3` | 실패 항목 최대 재시도 횟수 |
 | `SYNC_INTERVAL_MINUTES` | `0` | 주기적 자동 증분 스캔·동기화 주기(분, `0`=수동 전용) |
+| `ENABLE_IMMICH_DB_RENAME` | `false` | (비공식 Opt-in) 3단계 중복 병합 시 Immich DB `originalFileName` 직접 흡수 활성화 |
+| `IMMICH_DB_URL` | `""` | (비공식 Opt-in) Immich PostgreSQL 연결 URL (예: `?sslmode=disable`) |
 
 ---
 

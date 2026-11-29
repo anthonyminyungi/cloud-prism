@@ -64,6 +64,42 @@ pub fn normalize_nextcloud_url(raw: &str) -> String {
     url
 }
 
+/// Extracts only `host[:port][/db]` from a PostgreSQL URL, stripping userinfo and query params.
+pub fn mask_postgres_url_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let rest = if let Some(r) = trimmed
+        .get(..13)
+        .filter(|p| p.eq_ignore_ascii_case("postgresql://"))
+        .map(|_| &trimmed[13..])
+    {
+        r
+    } else if let Some(r) = trimmed
+        .get(..11)
+        .filter(|p| p.eq_ignore_ascii_case("postgres://"))
+        .map(|_| &trimmed[11..])
+    {
+        r
+    } else {
+        return String::new();
+    };
+
+    // Strip userinfo via rightmost '@' before splitting '?' so '?' inside passwords cannot leak secrets.
+    let after_userinfo = rest.rsplit_once('@').map(|(_, tail)| tail).unwrap_or(rest);
+    let without_query = after_userinfo
+        .split_once('?')
+        .map(|(a, _)| a)
+        .unwrap_or(after_userinfo);
+    let (host_port, path) = match without_query.find('/') {
+        Some(idx) => (&without_query[..idx], &without_query[idx..]),
+        None => (without_query, ""),
+    };
+    let host_port = host_port.trim();
+    if host_port.is_empty() {
+        return String::new();
+    }
+    format!("{}{}", host_port, path)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
     pub port: u16,
@@ -78,6 +114,10 @@ pub struct AppConfig {
     pub takeout_auto_delete_zips: bool,
     pub immich_url: String,
     pub immich_api_key: String,
+    #[serde(default)]
+    pub enable_immich_db_rename: bool,
+    #[serde(default)]
+    pub immich_db_url: String,
     pub enable_nextcloud: bool,
     pub nextcloud_url: String,
     pub nextcloud_user: String,
@@ -100,6 +140,9 @@ pub struct RuntimeConfigSummary {
     pub takeout_auto_delete_zips: bool,
     pub immich_configured: bool,
     pub immich_url: String,
+    pub enable_immich_db_rename: bool,
+    pub immich_db_configured: bool,
+    pub immich_db_target_hint: String,
     pub enable_nextcloud: bool,
     pub nextcloud_configured: bool,
     pub nextcloud_url: String,
@@ -121,6 +164,12 @@ pub struct SettingsUpdateRequest {
     pub takeout_auto_delete_zips: Option<bool>,
     pub immich_url: Option<String>,
     pub immich_api_key: Option<String>,
+    #[serde(default)]
+    pub enable_immich_db_rename: Option<bool>,
+    #[serde(default)]
+    pub immich_db_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_immich_db_url: Option<bool>,
     pub enable_nextcloud: Option<bool>,
     pub nextcloud_url: Option<String>,
     pub nextcloud_user: Option<String>,
@@ -148,6 +197,8 @@ impl Default for AppConfig {
             takeout_auto_delete_zips: false,
             immich_url: String::new(),
             immich_api_key: String::new(),
+            enable_immich_db_rename: false,
+            immich_db_url: String::new(),
             enable_nextcloud: false,
             nextcloud_url: String::new(),
             nextcloud_user: String::new(),
@@ -242,6 +293,9 @@ impl AppConfig {
             takeout_auto_delete_zips: self.takeout_auto_delete_zips,
             immich_configured: !self.immich_url.is_empty() && !self.immich_api_key.is_empty(),
             immich_url: self.immich_url.clone(),
+            enable_immich_db_rename: self.enable_immich_db_rename,
+            immich_db_configured: !self.immich_db_url.trim().is_empty(),
+            immich_db_target_hint: mask_postgres_url_host(&self.immich_db_url),
             enable_nextcloud: self.enable_nextcloud,
             nextcloud_configured: self.enable_nextcloud
                 && !self.nextcloud_url.is_empty()
@@ -288,6 +342,14 @@ impl AppConfig {
             .join("takeout_reconcile_report.json")
     }
 
+    pub fn immich_filename_rollback_path(&self) -> PathBuf {
+        Path::new(&self.db_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("immich_filename_rollback.jsonl")
+    }
+
     pub fn disk_fallback_tmp_dir(&self) -> PathBuf {
         Path::new(&self.db_path)
             .parent()
@@ -322,6 +384,9 @@ impl AppConfig {
             takeout_auto_delete_zips: Some(self.takeout_auto_delete_zips),
             immich_url: Some(self.immich_url.clone()),
             immich_api_key: Some(self.immich_api_key.clone()),
+            enable_immich_db_rename: Some(self.enable_immich_db_rename),
+            immich_db_url: Some(self.immich_db_url.clone()),
+            clear_immich_db_url: None,
             enable_nextcloud: Some(self.enable_nextcloud),
             nextcloud_url: Some(self.nextcloud_url.clone()),
             nextcloud_user: Some(self.nextcloud_user.clone()),
@@ -384,6 +449,20 @@ impl AppConfig {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 self.immich_api_key = trimmed.to_string();
+            }
+        }
+        if req.clear_immich_db_url == Some(true) {
+            self.immich_db_url.clear();
+            self.enable_immich_db_rename = false;
+        } else {
+            if let Some(enable) = req.enable_immich_db_rename {
+                self.enable_immich_db_rename = enable;
+            }
+            if let Some(ref v) = req.immich_db_url {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    self.immich_db_url = trimmed.to_string();
+                }
             }
         }
         if let Some(enable) = req.enable_nextcloud {
