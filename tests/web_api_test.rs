@@ -1489,8 +1489,19 @@ async fn test_ui_html_workspace_reorganization_structure() {
             && db_rename_pos < console_dock_pos
     );
 
+    // Shared console lives inside consoleDock, single semantic <main> landmark, no removed duplicate progress IDs
+    let shared_viewer_pos = html.find("id=\"sharedViewerPanel\"").unwrap();
+    assert!(console_dock_pos < shared_viewer_pos);
+    assert!(html.contains("<main class=\"workspace-main\">"));
+    assert!(!html.contains("id=\"cleanupTaskLabel\""));
+    assert!(!html.contains("id=\"cleanupProgressBar\""));
+    assert!(!html.contains("id=\"cleanupProgressMeta\""));
+    assert!(html.contains("role=\"tabpanel\""));
+    assert!(html.contains("aria-controls=\"sharedViewerPanel\""));
+
     // 4. Key new JS handlers present
     assert!(html.contains("function selectSettingsSubtab("));
     assert!(html.contains("function openSettingsSubtab("));
     assert!(html.contains("function toggleConsoleDrawer("));
+    assert!(html.contains("function applyJobStateUi("));
 }

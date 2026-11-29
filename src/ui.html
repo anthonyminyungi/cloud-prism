@@ -217,21 +217,6 @@
       align-items: center;
     }
 
-    .sample-limit-select {
-      width: 100%;
-      justify-content: flex-start;
-      text-align: left;
-      background: var(--surface);
-      font-size: 12px;
-      padding: 6px 8px;
-    }
-
-    .sample-limit-select.is-limited {
-      border-color: var(--warn);
-      color: var(--warn);
-      background: rgba(245, 158, 11, 0.08);
-    }
-
     .status-badge {
       display: flex;
       align-items: center;
@@ -436,12 +421,6 @@
       color: var(--muted);
     }
 
-    .risk-tag.safe {
-      color: var(--ok);
-      border-color: rgba(16, 185, 129, 0.35);
-      background: rgba(16, 185, 129, 0.08);
-    }
-
     .risk-tag.warn {
       color: var(--warn);
       border-color: rgba(245, 158, 11, 0.35);
@@ -560,6 +539,29 @@
 
     .input-text:focus {
       border-color: var(--muted);
+    }
+
+    select.sample-limit-select {
+      appearance: auto;
+      width: 100%;
+      justify-content: flex-start;
+      text-align: left;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12px;
+      padding: 6px 8px;
+    }
+
+    select.sample-limit-select option {
+      background: var(--surface);
+      color: var(--text);
+    }
+
+    select.sample-limit-select.is-limited,
+    select.sample-limit-select.is-limited:hover:not(:disabled) {
+      border-color: var(--warn);
+      color: var(--warn);
+      background: rgba(245, 158, 11, 0.1);
     }
 
     .action-toolbar {
@@ -694,9 +696,30 @@
       color: var(--subtle);
       font-weight: 500;
       user-select: none;
+      list-style: none;
       display: inline-flex;
       align-items: center;
-      gap: 5px;
+      gap: 6px;
+    }
+
+    .detail-disclosure summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .detail-disclosure summary::before {
+      content: "";
+      display: inline-block;
+      width: 5px;
+      height: 5px;
+      border-right: 1.5px solid currentColor;
+      border-bottom: 1.5px solid currentColor;
+      transform: rotate(-45deg);
+      transition: transform 0.14s ease;
+      flex-shrink: 0;
+    }
+
+    .detail-disclosure[open] summary::before {
+      transform: rotate(45deg);
     }
 
     .detail-disclosure summary:hover {
@@ -1176,7 +1199,7 @@
     .workspace-column.activity-mode .viewer-body {
       flex: 1;
       height: auto;
-      min-height: 360px;
+      min-height: 0;
     }
 
     .viewer-header {
@@ -1224,10 +1247,20 @@
 
     .count-pill {
       font-size: 11px;
-      padding: 0 6px;
+      padding: 1px 7px;
       border-radius: 999px;
+      border: none;
       background: var(--surface-hover);
       color: var(--muted);
+    }
+
+    button.count-pill {
+      cursor: pointer;
+      font-family: inherit;
+    }
+
+    button.count-pill:hover {
+      opacity: 0.88;
     }
 
     .count-pill.has-error {
@@ -1491,6 +1524,7 @@
       }
 
       .workspace-column.activity-mode .viewer-body {
+        flex: none;
         height: 460px;
       }
 
@@ -1504,10 +1538,42 @@
         grid-template-columns: repeat(2, 1fr);
       }
 
+      .source-metrics .s-metric {
+        border-bottom: 1px solid var(--border);
+      }
+
+      .source-metrics .s-metric:nth-child(2n) {
+        border-right: none;
+      }
+
+      .source-metrics .s-metric:nth-last-child(-n+2) {
+        border-bottom: none;
+      }
+
       .source-metrics.cleanup-grid,
       .form-grid,
       .form-grid-3 {
         grid-template-columns: 1fr;
+      }
+
+      .source-metrics.cleanup-grid .s-metric {
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .source-metrics.cleanup-grid .s-metric:last-child {
+        border-bottom: none;
+      }
+    }
+
+    @media (max-width: 480px) {
+      .console-drawer-bar {
+        padding: 0 12px;
+        gap: 8px;
+      }
+
+      #consoleDrawerFullBtn {
+        display: none;
       }
     }
 
@@ -1930,7 +1996,7 @@
             <span>전역 처리 범위</span>
             <span id="sampleLimitHint" class="mono">전체</span>
           </div>
-          <select id="sampleLimitSelect" class="btn job-trigger sample-limit-select num" aria-label="처리 건수 제한"
+          <select id="sampleLimitSelect" class="btn sample-limit-select num" aria-label="처리 건수 제한"
             title="동기화·보정·역검증에 공통 적용되는 최대 처리 파일 수 제한" onchange="updateSampleLimitStyle()">
             <option value="0">범위: 전체 파일</option>
             <option value="1">테스트: 1개만</option>
@@ -1960,10 +2026,10 @@
       </div>
 
       <!-- 메인 스크롤 컨텐츠 영역 -->
-      <div class="workspace-main">
+      <main class="workspace-main">
         <div class="workspace-inner">
           <!-- 메뉴 1: 동기화 (순수 마이그레이션 전용) -->
-          <main id="syncView" class="tab-view">
+          <section id="syncView" class="tab-view">
             <div class="page-header">
               <div class="page-title-wrap">
                 <h1 class="page-title">동기화</h1>
@@ -1980,7 +2046,7 @@
               연결 확인을 통과한 소스만 표시됩니다. 다른 데이터 소스를 추가하거나 ZIP을 업로드하려면
               <button class="link-btn" onclick="openSettingsSubtab('sources')">연동 설정 &gt; 데이터 소스</button>로 이동하세요.
             </div>
-          </main>
+          </section>
 
           <!-- 메뉴 2: 보정 · 복구 (비파괴 보정·중복 병합·오류 복구 전용) -->
           <section id="repairView" class="tab-view">
@@ -2247,7 +2313,7 @@
             </div>
 
             <!-- 서브탭 1: 타겟 스토리지 (Immich + Nextcloud) -->
-            <div id="settingsPanelTargets" class="subtab-panel active">
+            <div id="settingsPanelTargets" class="subtab-panel active" role="tabpanel" aria-labelledby="settingsSubtabTargets">
               <!-- 카드: Immich (필수) -->
               <div class="integration-card">
                 <div class="integration-header">
@@ -2328,7 +2394,7 @@
             </div>
 
             <!-- 서브탭 2: 데이터 소스 (MYBOX + Google Takeout) -->
-            <div id="settingsPanelSources" class="subtab-panel">
+            <div id="settingsPanelSources" class="subtab-panel" role="tabpanel" aria-labelledby="settingsSubtabSources">
               <!-- 카드: 네이버 MYBOX -->
               <div class="integration-card">
                 <div class="integration-header">
@@ -2421,7 +2487,7 @@
             </div>
 
             <!-- 서브탭 3: 고급 · 엔진 (파이프라인 옵션 + 비공식 Immich DB 파일명 흡수) -->
-            <div id="settingsPanelAdvanced" class="subtab-panel">
+            <div id="settingsPanelAdvanced" class="subtab-panel" role="tabpanel" aria-labelledby="settingsSubtabAdvanced">
               <!-- 카드: 파이프라인 실행 엔진 옵션 -->
               <div class="integration-card">
                 <div class="integration-header">
@@ -2496,7 +2562,7 @@
             </div>
           </section>
         </div>
-      </div>
+      </main>
 
       <!-- 하단 도킹 콘솔 (일반 메뉴: 접이식 드로어 / 활동·로그 메뉴: 전체 화면 확장) -->
       <div id="consoleDock" class="console-dock">
@@ -2507,9 +2573,9 @@
             <span id="consoleLatestPreview" class="console-preview mono">대시보드 연결됨. 실시간 이벤트 스트림 수신 대기 중.</span>
           </div>
           <div class="console-drawer-actions">
-            <span id="consoleDrawerFailPill" class="count-pill num" style="display:none;" onclick="openConsoleTab('failures')">실패 0</span>
-            <button id="consoleDrawerToggleBtn" class="btn btn-ghost btn-sm" onclick="toggleConsoleDrawer()">콘솔 열기</button>
-            <button type="button" class="btn btn-ghost btn-sm" onclick="selectMainTab('activity')">전체 화면</button>
+            <button type="button" id="consoleDrawerFailPill" class="count-pill num" style="display:none;" onclick="openConsoleTab('failures')">실패 0</button>
+            <button type="button" id="consoleDrawerToggleBtn" class="btn btn-ghost btn-sm" aria-expanded="false" aria-controls="sharedViewerPanel" onclick="toggleConsoleDrawer()">콘솔 열기</button>
+            <button type="button" id="consoleDrawerFullBtn" class="btn btn-ghost btn-sm" onclick="selectMainTab('activity')">전체 화면</button>
           </div>
         </div>
 
@@ -2639,10 +2705,28 @@
   </div>
 
   <script>
+    function storageGet(key, fallback = null) {
+      try {
+        const val = localStorage.getItem(key);
+        return val === null ? fallback : val;
+      } catch (_) {
+        return fallback;
+      }
+    }
+
+    function storageSet(key, value) {
+      try {
+        localStorage.setItem(key, value);
+      } catch (_) { }
+    }
+
     let currentTab = 'settings';
-    let currentSettingsSubtab = localStorage.getItem('cp_settings_subtab') || 'targets';
-    let consoleDrawerOpen = localStorage.getItem('cp_console_open') === 'true';
+    let currentSettingsSubtab = storageGet('cp_settings_subtab', 'targets');
+    let consoleDrawerOpen = storageGet('cp_console_open', 'false') === 'true';
     let readinessNextStepTarget = null;
+    let takeoutReconcileDetailsOpen = false;
+    let lastVerifiedSyncCardsHtml = '';
+    let lastVerifiedCleanupCardsHtml = '';
     let initialRouteResolved = false;
     let settingsFormInitialized = false;
     let currentJobState = 'idle';
@@ -2726,7 +2810,7 @@
       updateThemeButtonLabel();
     }
 
-    function selectMainTab(tab) {
+    function selectMainTab(tab, fromAutoRoute = false) {
       const canOpenSync = Boolean(latestReadiness.sync_tab_enabled);
       const canOpenRepair = Boolean(latestReadiness.targets_ready);
       const canOpenCleanup = Boolean(latestReadiness.delete_tab_enabled || latestReadiness.targets_ready);
@@ -2735,6 +2819,9 @@
       if (tab === 'repair' && !canOpenRepair) return;
       if (tab === 'cleanup' && !canOpenCleanup) return;
 
+      if (!fromAutoRoute) {
+        initialRouteResolved = true;
+      }
       currentTab = tab;
       const navMap = [
         ['sync', 'navTabSync', 'syncView'],
@@ -2746,8 +2833,13 @@
       for (const [key, navId, viewId] of navMap) {
         const navEl = document.getElementById(navId);
         const viewEl = document.getElementById(viewId);
-        if (navEl) navEl.classList.toggle('active', tab === key);
-        if (viewEl) viewEl.classList.toggle('active', tab === key);
+        const isActive = tab === key;
+        if (navEl) {
+          navEl.classList.toggle('active', isActive);
+          if (isActive) navEl.setAttribute('aria-current', 'page');
+          else navEl.removeAttribute('aria-current');
+        }
+        if (viewEl) viewEl.classList.toggle('active', isActive);
       }
 
       const workspaceCol = document.getElementById('workspaceColumn');
@@ -2765,7 +2857,7 @@
     function selectSettingsSubtab(subtab) {
       const valid = (subtab === 'sources' || subtab === 'advanced') ? subtab : 'targets';
       currentSettingsSubtab = valid;
-      localStorage.setItem('cp_settings_subtab', valid);
+      storageSet('cp_settings_subtab', valid);
       const pairs = [
         ['targets', 'settingsSubtabTargets', 'settingsPanelTargets'],
         ['sources', 'settingsSubtabSources', 'settingsPanelSources'],
@@ -2800,13 +2892,47 @@
 
     function toggleConsoleDrawer(forceOpen) {
       consoleDrawerOpen = typeof forceOpen === 'boolean' ? forceOpen : !consoleDrawerOpen;
-      localStorage.setItem('cp_console_open', consoleDrawerOpen ? 'true' : 'false');
+      storageSet('cp_console_open', consoleDrawerOpen ? 'true' : 'false');
       const dock = document.getElementById('consoleDock');
       const btn = document.getElementById('consoleDrawerToggleBtn');
       if (dock) dock.classList.toggle('is-open', consoleDrawerOpen);
-      if (btn) btn.textContent = consoleDrawerOpen ? '콘솔 접기' : '콘솔 열기';
+      if (btn) {
+        btn.textContent = consoleDrawerOpen ? '콘솔 접기' : '콘솔 열기';
+        btn.setAttribute('aria-expanded', consoleDrawerOpen ? 'true' : 'false');
+      }
       if (consoleDrawerOpen && activeViewerTab === 'runs') {
         fetchJobRuns();
+      }
+    }
+
+    function applyJobStateUi(state, source) {
+      const st = state || 'idle';
+      const dot = document.getElementById('jobStatusDot');
+      const text = document.getElementById('jobStatusText');
+      if (dot && text) {
+        dot.className = 'dot';
+        const activeSrc = SOURCE_NAMES[source] || source || '';
+        if (st === 'idle') text.textContent = '대기 중';
+        else if (st === 'scanning') { dot.classList.add('ok'); text.textContent = `${activeSrc} · 스캔 중`; }
+        else if (st === 'syncing') { dot.classList.add('ok'); text.textContent = `${activeSrc} · 동기화 중`; }
+        else if (st === 'deleting') { dot.classList.add('warn'); text.textContent = `${activeSrc} · 정리 중`; }
+        else if (st === 'stopping') { dot.classList.add('warn'); text.textContent = '안전 정지 중'; }
+      }
+
+      const progressStrip = document.getElementById('globalProgressStrip');
+      if (progressStrip) {
+        progressStrip.classList.toggle('is-running', st !== 'idle');
+        progressStrip.classList.toggle('is-deleting', st === 'deleting' || st === 'stopping');
+      }
+
+      const stopBtnLabel = st === 'stopping' ? '정지 중...' : '작업 일시정지';
+      for (const stopBtnId of ['sidebarStopBtn', 'cleanupStopBtn']) {
+        const btn = document.getElementById(stopBtnId);
+        if (btn) {
+          btn.style.display = st === 'idle' ? 'none' : 'inline-flex';
+          btn.disabled = st === 'stopping';
+          btn.textContent = stopBtnLabel;
+        }
       }
     }
 
@@ -2922,6 +3048,10 @@
     function clearLogs() {
       const box = document.getElementById('logConsole');
       if (box) box.innerHTML = '';
+      const preview = document.getElementById('consoleLatestPreview');
+      if (preview) preview.textContent = '로그 화면을 비웠습니다.';
+      const dot = document.getElementById('consoleDrawerDot');
+      if (dot) dot.className = 'dot';
     }
 
     function formatLogTime(input) {
@@ -3630,11 +3760,11 @@
 
       if (!initialRouteResolved) {
         initialRouteResolved = true;
-        selectMainTab(canOpenSync ? 'sync' : (canOpenRepair ? 'repair' : 'settings'));
+        selectMainTab(canOpenSync ? 'sync' : (canOpenRepair ? 'repair' : 'settings'), true);
       } else {
-        if (currentTab === 'sync' && !canOpenSync) selectMainTab('settings');
-        if (currentTab === 'repair' && !canOpenRepair) selectMainTab('settings');
-        if (currentTab === 'cleanup' && !canOpenCleanup) selectMainTab('settings');
+        if (currentTab === 'sync' && !canOpenSync) selectMainTab('settings', true);
+        if (currentTab === 'repair' && !canOpenRepair) selectMainTab('settings', true);
+        if (currentTab === 'cleanup' && !canOpenCleanup) selectMainTab('settings', true);
       }
 
       const headline = document.getElementById('readinessHeadline');
@@ -3723,11 +3853,20 @@
       }
 
       if (sources.length === 0) {
-        container.innerHTML = '<div class="empty-state">연결 확인된 데이터 소스가 없습니다.</div>';
+        const emptyHtml = '<div class="empty-state">연결 확인된 데이터 소스가 없습니다.</div>';
+        if (lastVerifiedSyncCardsHtml !== emptyHtml) {
+          lastVerifiedSyncCardsHtml = emptyHtml;
+          container.innerHTML = emptyHtml;
+        }
         return;
       }
 
-      container.innerHTML = sources.map(src => {
+      const existingTakeoutDetails = document.getElementById('takeoutReconcileDetails');
+      if (existingTakeoutDetails) {
+        takeoutReconcileDetailsOpen = Boolean(existingTakeoutDetails.open);
+      }
+
+      const nextSyncHtml = sources.map(src => {
         const s = allStats[src] || {};
         const immichDone = (s.uploaded_immich_created || 0) + (s.uploaded_immich_duplicate || 0);
         const totalBackedBytes = (s.uploaded_bytes || 0) + (s.deleted_bytes || 0);
@@ -3763,7 +3902,7 @@
                 </div>
               ` : '<div style="font-size:11.5px;color:var(--subtle);">ZIP SHA-1과 Immich 활성/휴지통·Nextcloud를 직접 대조합니다.</div>'}
             </div>
-            <details class="detail-disclosure" style="margin-top:8px;">
+            <details id="takeoutReconcileDetails" class="detail-disclosure" style="margin-top:8px;" ${takeoutReconcileDetailsOpen ? 'open' : ''} ontoggle="takeoutReconcileDetailsOpen = this.open">
               <summary>순수 실물 SHA-1 대조 옵션 설명 보기</summary>
               <div class="detail-disclosure-body">
                 체크 시 과거 DB의 중복 승자 기록을 신뢰하지 않고, Immich 활성 사진첩에 동일 SHA-1 실물이 없을 때만 누락으로 판정·재업로드합니다 (Nextcloud는 경로·크기 및 서버 제공 시 SHA-1 대조).
@@ -3814,6 +3953,10 @@
           </div>
         `;
       }).join('');
+      if (lastVerifiedSyncCardsHtml !== nextSyncHtml) {
+        lastVerifiedSyncCardsHtml = nextSyncHtml;
+        container.innerHTML = nextSyncHtml;
+      }
       syncTakeoutReconcileFromStatus(d.takeout_info || {}, isIdle);
     }
 
@@ -3823,9 +3966,6 @@
       const allStats = d.all_stats || {};
       const isIdle = (d.state || 'idle') === 'idle';
       const disAttr = isIdle ? '' : 'disabled';
-
-      const stopBtn = document.getElementById('cleanupStopBtn');
-      if (stopBtn) stopBtn.style.display = isIdle ? 'none' : 'inline-flex';
 
       const t = d.takeout_info || {};
       const archives = t.archives || [];
@@ -3847,7 +3987,7 @@
       }
 
       if (cloudSources.length === 0) {
-        container.innerHTML = `
+        const emptyCleanupHtml = `
           <div class="tool-card">
             <div class="empty-state">
               연결 확인된 원격 클라우드 소스(MYBOX)가 없습니다.
@@ -3855,10 +3995,14 @@
             </div>
           </div>
         `;
+        if (lastVerifiedCleanupCardsHtml !== emptyCleanupHtml) {
+          lastVerifiedCleanupCardsHtml = emptyCleanupHtml;
+          container.innerHTML = emptyCleanupHtml;
+        }
         return;
       }
 
-      container.innerHTML = cloudSources.map(src => {
+      const nextCleanupHtml = cloudSources.map(src => {
         const s = allStats[src] || {};
         const backedUpCount = (s.uploaded_immich_created || 0) + (s.uploaded_immich_duplicate || 0) + (s.uploaded_nextcloud || 0);
 
@@ -3889,6 +4033,10 @@
           </div>
         `;
       }).join('');
+      if (lastVerifiedCleanupCardsHtml !== nextCleanupHtml) {
+        lastVerifiedCleanupCardsHtml = nextCleanupHtml;
+        container.innerHTML = nextCleanupHtml;
+      }
     }
 
     function renderImmichDbBadge(c, connObj) {
@@ -3963,8 +4111,15 @@
       const dotTargets = document.getElementById('subtabDotTargets');
       if (dotTargets) {
         dotTargets.className = 'dot';
-        if (conn.immich && conn.immich.ok) dotTargets.classList.add('ok');
-        else if (c.immich_configured) dotTargets.classList.add('warn');
+        const immichFailed = Boolean(conn.immich && conn.immich.verified && !conn.immich.ok);
+        const ncFailed = Boolean(c.enable_nextcloud && conn.nextcloud && conn.nextcloud.verified && !conn.nextcloud.ok);
+        if (d.readiness && d.readiness.targets_ready) {
+          dotTargets.classList.add('ok');
+        } else if (immichFailed || ncFailed) {
+          dotTargets.classList.add('err');
+        } else if (c.immich_configured || (c.enable_nextcloud && c.nextcloud_configured)) {
+          dotTargets.classList.add('warn');
+        }
       }
       const dotSources = document.getElementById('subtabDotSources');
       if (dotSources) {
@@ -4078,38 +4233,7 @@
       latestConfigSummary = d.config_summary || {};
       latestConnections = d.connections || {};
 
-      const dot = document.getElementById('jobStatusDot');
-      const text = document.getElementById('jobStatusText');
-      dot.className = 'dot';
-      const activeSrc = SOURCE_NAMES[d.active_source] || d.active_source || '';
-
-      if (st === 'idle') {
-        text.textContent = '대기 중';
-      } else if (st === 'scanning') {
-        dot.classList.add('ok');
-        text.textContent = `${activeSrc} · 스캔 중`;
-      } else if (st === 'syncing') {
-        dot.classList.add('ok');
-        text.textContent = `${activeSrc} · 동기화 중`;
-      } else if (st === 'deleting') {
-        dot.classList.add('warn');
-        text.textContent = `${activeSrc} · 정리 중`;
-      } else if (st === 'stopping') {
-        dot.classList.add('warn');
-        text.textContent = '안전 정지 중';
-      }
-
-      const sidebarStopBtn = document.getElementById('sidebarStopBtn');
-      if (sidebarStopBtn) {
-        sidebarStopBtn.style.display = st === 'idle' ? 'none' : 'inline-flex';
-        sidebarStopBtn.disabled = st === 'stopping';
-        sidebarStopBtn.textContent = st === 'stopping' ? '정지 중...' : '작업 일시정지';
-      }
-      const progressStrip = document.getElementById('globalProgressStrip');
-      if (progressStrip) {
-        progressStrip.classList.toggle('is-running', st !== 'idle');
-        progressStrip.classList.toggle('is-deleting', st === 'deleting' || st === 'stopping');
-      }
+      applyJobStateUi(st, d.active_source);
 
       renderNavigationAndReadiness(d);
       renderVerifiedSyncCards(d);
@@ -4324,20 +4448,21 @@
 
     function renderTrashAuditCardSummary(isIdle) {
       const summary = latestTrashAuditSummary;
+      const targetsReady = Boolean(latestReadiness && latestReadiness.targets_ready);
       const pendingSafe = summary ? Number(summary.pending_safe_duplicate || 0) : 0;
       const execLabel = pendingSafe > 0
-        ? `2단계: '중복 확인됨' ${pendingSafe.toLocaleString()}건 일괄 영구 삭제`
-        : `2단계: '중복 확인됨' 항목만 일괄 영구 삭제`;
+        ? `2. 중복 확인됨 ${pendingSafe.toLocaleString()}건 일괄 영구 삭제`
+        : `2. 중복 확인됨 일괄 영구 삭제`;
 
       const btnExec = document.getElementById('btnAuditTrashExecute');
       if (btnExec) {
         btnExec.textContent = execLabel;
-        btnExec.disabled = !isIdle;
+        btnExec.disabled = !isIdle || !targetsReady;
       }
       const btnModalExec = document.getElementById('btnModalAuditTrashExecute');
       if (btnModalExec) {
         btnModalExec.textContent = isIdle ? execLabel : '일괄 작업 진행 중...';
-        btnModalExec.disabled = !isIdle;
+        btnModalExec.disabled = !isIdle || !targetsReady;
       }
       if (trashAuditModalOpen) {
         renderTrashAuditModalJobBanner(isIdle);
@@ -5802,28 +5927,8 @@
               : `${pct}% · ${(ev.speed_fps || 0).toFixed(1)} 파일/초${eta}`;
           }
 
-          const dot = document.getElementById('jobStatusDot');
-          const text = document.getElementById('jobStatusText');
-          if (dot && text && ev.state) {
-            dot.className = 'dot';
-            const activeSrc = SOURCE_NAMES[ev.source] || ev.source || '';
-            if (ev.state === 'idle') text.textContent = '대기 중';
-            else if (ev.state === 'scanning') { dot.classList.add('ok'); text.textContent = `${activeSrc} · 스캔 중`; }
-            else if (ev.state === 'syncing') { dot.classList.add('ok'); text.textContent = `${activeSrc} · 동기화 중`; }
-            else if (ev.state === 'deleting') { dot.classList.add('warn'); text.textContent = `${activeSrc} · 정리 중`; }
-            else if (ev.state === 'stopping') { dot.classList.add('warn'); text.textContent = '안전 정지 중'; }
-
-            const strip = document.getElementById('globalProgressStrip');
-            if (strip) {
-              strip.classList.toggle('is-running', ev.state !== 'idle');
-              strip.classList.toggle('is-deleting', ev.state === 'deleting' || ev.state === 'stopping');
-            }
-            const stopBtn = document.getElementById('sidebarStopBtn');
-            if (stopBtn) {
-              stopBtn.style.display = ev.state === 'idle' ? 'none' : 'inline-flex';
-              stopBtn.disabled = ev.state === 'stopping';
-              stopBtn.textContent = ev.state === 'stopping' ? '정지 중...' : '작업 일시정지';
-            }
+          if (ev.state) {
+            applyJobStateUi(ev.state, ev.source);
           }
 
           const prevState = currentJobState;
