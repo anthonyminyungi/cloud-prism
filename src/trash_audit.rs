@@ -16,9 +16,8 @@ pub use crate::visual::{
     HighResPreviewOutcome, ImageSignature, VisualSimilarity,
 };
 use crate::visual::{
-    SAFE_MAX_ASPECT_RATIO_DIFF, SAFE_MAX_CHROMA_MAE, SAFE_MAX_DHASH_DISTANCE,
-    SAFE_MAX_PATCH_CHROMA_MAE, SAFE_MAX_PATCH_MAE, SAFE_MAX_P98_LUMA_DIFF,
-    SAFE_MIN_RGB_CORRELATION,
+    collect_secondary_visual_guard_violations, SecondaryVisualGuardViolation,
+    SAFE_MAX_DHASH_DISTANCE, SAFE_MIN_RGB_CORRELATION,
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -41,7 +40,7 @@ const REVIEW_MAX_DHASH_DISTANCE: u32 = 14;
 const REVIEW_MIN_RGB_CORRELATION: f32 = 0.85;
 const RESOLUTION_DOWNGRADE_RATIO: f64 = 1.15;
 
-pub const TRASH_AUDIT_POLICY_VERSION: u32 = 2;
+pub const TRASH_AUDIT_POLICY_VERSION: u32 = 3;
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,35 +339,28 @@ fn classify_candidate_match_detailed(
     if resolution_downgrade {
         downgrade_reasons.push("화질 역전 우려(휴지통 사진이 보관본보다 고해상도)".to_string());
     }
-    if sim.aspect_ratio_diff > SAFE_MAX_ASPECT_RATIO_DIFF {
-        downgrade_reasons.push(format!(
-            "종횡비 차이({:.1}%)로 크롭본 의심",
-            sim.aspect_ratio_diff * 100.0
-        ));
-    }
-    if sim.chroma_mae > SAFE_MAX_CHROMA_MAE {
-        downgrade_reasons.push(format!(
-            "색상·채도 차이({:.2})로 흑백 변환 또는 색보정본 의심",
-            sim.chroma_mae
-        ));
-    }
-    if sim.max_patch_chroma_mae > SAFE_MAX_PATCH_CHROMA_MAE {
-        downgrade_reasons.push(format!(
-            "국소 영역 색상·마킹 차이({:.2}) 감지",
-            sim.max_patch_chroma_mae
-        ));
-    }
-    if sim.max_patch_mae > SAFE_MAX_PATCH_MAE {
-        downgrade_reasons.push(format!(
-            "국소 영역 세부·텍스트 차이({:.1}%) 감지",
-            sim.max_patch_mae * 100.0
-        ));
-    }
-    if sim.p98_luma_diff > SAFE_MAX_P98_LUMA_DIFF {
-        downgrade_reasons.push(format!(
-            "미세 변화(상위2% {:.1}%) 감지",
-            sim.p98_luma_diff * 100.0
-        ));
+    for violation in collect_secondary_visual_guard_violations(&sim) {
+        let msg = match violation {
+            SecondaryVisualGuardViolation::AspectRatio(v) => {
+                format!("종횡비 차이({:.1}%)로 크롭본 의심", v * 100.0)
+            }
+            SecondaryVisualGuardViolation::ColorMae(v) => {
+                format!("밝기·노출 차이({:.3})로 노출 브라켓·밝기 보정본 의심", v)
+            }
+            SecondaryVisualGuardViolation::ChromaMae(v) => {
+                format!("색상·채도 차이({:.3})로 흑백 변환 또는 색보정본 의심", v)
+            }
+            SecondaryVisualGuardViolation::PatchChromaMae(v) => {
+                format!("국소 영역 색상·마킹 차이({:.2}) 감지", v)
+            }
+            SecondaryVisualGuardViolation::PatchLumaMae(v) => {
+                format!("국소 영역 세부·텍스트 차이({:.1}%) 감지", v * 100.0)
+            }
+            SecondaryVisualGuardViolation::P98LumaDiff(v) => {
+                format!("미세 변화(상위2% {:.1}%) 감지", v * 100.0)
+            }
+        };
+        downgrade_reasons.push(msg);
     }
     let non_burst_downgrades = downgrade_reasons.len();
     let burst_reason_opt = detect_burst_metadata_mismatch_with_exif(
@@ -608,6 +600,9 @@ fn is_better_candidate_match_with_burst_rank(
     }
     if cand_sim.dhash_distance != best_sim.dhash_distance {
         return cand_sim.dhash_distance < best_sim.dhash_distance;
+    }
+    if (cand_sim.color_mae - best_sim.color_mae).abs() > 1e-5 {
+        return cand_sim.color_mae < best_sim.color_mae;
     }
     if (cand_sim.chroma_mae - best_sim.chroma_mae).abs() > 1e-5 {
         return cand_sim.chroma_mae < best_sim.chroma_mae;
@@ -1640,6 +1635,9 @@ pub async fn execute_single_trash_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::visual::{
+        SAFE_MAX_ASPECT_RATIO_DIFF, SAFE_MAX_CHROMA_MAE, SAFE_MAX_COLOR_MAE, SAFE_MAX_PATCH_MAE,
+    };
     use image::{ImageFormat, Rgb, RgbImage};
     use std::io::Cursor;
     fn encode_rgb(img: &RgbImage, fmt: ImageFormat) -> Vec<u8> {
@@ -1756,6 +1754,136 @@ mod tests {
         assert_eq!(verdict, TrashAuditVerdict::SafeDuplicate);
     }
 
+    fn shift_channels(src: &RgbImage, dr: i16, dg: i16, db: i16) -> RgbImage {
+        let mut out = src.clone();
+        for px in out.pixels_mut() {
+            px[0] = (px[0] as i16 + dr).clamp(0, 255) as u8;
+            px[1] = (px[1] as i16 + dg).clamp(0, 255) as u8;
+            px[2] = (px[2] as i16 + db).clamp(0, 255) as u8;
+        }
+        out
+    }
+
+    #[test]
+    fn test_reverse_audit_exposure_shift_needs_review_like_smart_merge() {
+        // Same brightness guard as smart-merge `verify_visual_duplicate_pair` must apply to reverse audit.
+        let base = make_colorful_pattern(160, 120);
+        let brighter = shift_channels(&base, 12, 12, 12);
+        let sig_a = decode_image_signature(&encode_rgb(&base, ImageFormat::Png)).unwrap();
+        let sig_b = decode_image_signature(&encode_rgb(&brighter, ImageFormat::Png)).unwrap();
+        let sim = compare_signatures(&sig_a, &sig_b);
+
+        let trashed = dummy_summary("t1", "IMG_001.jpg", 4032, 3024);
+        let matched = dummy_summary("m1", "IMG_001.heic", 4032, 3024);
+        let (verdict, reason) = classify_candidate_match(&trashed, &matched, sim, false);
+        assert_eq!(verdict, TrashAuditVerdict::NeedsReview, "reason={}", reason);
+        assert!(reason.contains("밝기·노출 차이"), "reason={}", reason);
+        assert!(verify_visual_duplicate_pair(&sig_a, &sig_b).is_err());
+    }
+
+    #[test]
+    fn test_reverse_audit_white_balance_shift_needs_review_like_smart_merge() {
+        let base = make_colorful_pattern(160, 120);
+        let warmer = shift_channels(&base, 10, 0, -10);
+        let sig_a = decode_image_signature(&encode_rgb(&base, ImageFormat::Png)).unwrap();
+        let sig_b = decode_image_signature(&encode_rgb(&warmer, ImageFormat::Png)).unwrap();
+        let sim = compare_signatures(&sig_a, &sig_b);
+
+        let trashed = dummy_summary("t1", "IMG_001.jpg", 4032, 3024);
+        let matched = dummy_summary("m1", "IMG_001.heic", 4032, 3024);
+        let (verdict, reason) = classify_candidate_match(&trashed, &matched, sim, false);
+        assert_eq!(verdict, TrashAuditVerdict::NeedsReview, "reason={}", reason);
+        assert!(reason.contains("색상·채도 차이"), "reason={}", reason);
+        assert!(verify_visual_duplicate_pair(&sig_a, &sig_b).is_err());
+    }
+
+    #[test]
+    fn test_reverse_audit_exposure_or_chroma_with_burst_never_marks_burst_only() {
+        let base = make_colorful_pattern(160, 120);
+        let brighter = shift_channels(&base, 12, 12, 12);
+        let sig_a = decode_image_signature(&encode_rgb(&base, ImageFormat::Png)).unwrap();
+        let sig_b = decode_image_signature(&encode_rgb(&brighter, ImageFormat::Png)).unwrap();
+        let sim = compare_signatures(&sig_a, &sig_b);
+        assert!(sim.color_mae > SAFE_MAX_COLOR_MAE);
+
+        let trashed = dummy_summary("t1", "IMG_6369.HEIC", 4032, 3024);
+        let matched = dummy_summary("m1", "IMG_6370.HEIC", 4032, 3024);
+        let (verdict, reason, burst_only) = classify_candidate_match_detailed(
+            &trashed,
+            Some("2025-05-01T10:00:00Z"),
+            true,
+            &matched,
+            Some("2025-05-01T10:00:00Z"),
+            true,
+            sim,
+            false,
+        );
+        assert_eq!(verdict, TrashAuditVerdict::NeedsReview, "reason={}", reason);
+        assert!(reason.contains("밝기·노출 차이"), "reason={}", reason);
+        assert!(reason.contains("연번 파일명"), "reason={}", reason);
+        assert!(
+            burst_only.is_none(),
+            "color_mae failure alongside burst metadata must keep burst_only=None so 2nd-pass preview cannot auto-override"
+        );
+    }
+
+    #[test]
+    fn test_candidate_ranking_prefers_lower_color_mae_on_tie() {
+        let sim_closer_luma = VisualSimilarity {
+            dhash_distance: 0,
+            rgb_correlation: 0.998,
+            color_mae: 0.004,
+            chroma_mae: 0.005,
+            max_patch_chroma_mae: 0.01,
+            max_patch_mae: 0.005,
+            p98_luma_diff: 0.01,
+            aspect_ratio_diff: 0.0,
+            low_variance_warning: false,
+        };
+        let sim_shifted_luma = VisualSimilarity {
+            color_mae: 0.025,
+            ..sim_closer_luma
+        };
+        let meta_a = ActiveImageMeta {
+            id: "a".to_string(),
+            original_file_name: "IMG_1.heic".to_string(),
+            width: Some(4032),
+            height: Some(3024),
+            file_size: Some(1_000_000),
+            capture_time: None,
+            exif_capture_time: None,
+            has_camera_exif: true,
+            capture_epoch: None,
+            duplicate_id: None,
+            format_tier: 3,
+        };
+        let meta_b = ActiveImageMeta {
+            id: "b".to_string(),
+            ..meta_a.clone()
+        };
+
+        assert!(is_better_candidate_match_with_burst_rank(
+            TrashAuditVerdict::SafeDuplicate,
+            false,
+            &sim_closer_luma,
+            &meta_a,
+            TrashAuditVerdict::SafeDuplicate,
+            false,
+            &sim_shifted_luma,
+            &meta_b,
+        ));
+        assert!(!is_better_candidate_match_with_burst_rank(
+            TrashAuditVerdict::SafeDuplicate,
+            false,
+            &sim_shifted_luma,
+            &meta_b,
+            TrashAuditVerdict::SafeDuplicate,
+            false,
+            &sim_closer_luma,
+            &meta_a,
+        ));
+    }
+
     #[test]
     fn test_color_vs_grayscale_downgrades_to_needs_review() {
         let color = make_colorful_pattern(160, 120);
@@ -1767,7 +1895,8 @@ mod tests {
 
         assert!(
             sim.chroma_mae > SAFE_MAX_CHROMA_MAE,
-            "expected chroma_mae > 0.08, got {}",
+            "expected chroma_mae > {}, got {}",
+            SAFE_MAX_CHROMA_MAE,
             sim.chroma_mae
         );
 
@@ -2480,5 +2609,14 @@ mod tests {
         assert!(parsed.policy_version < TRASH_AUDIT_POLICY_VERSION);
         assert_eq!(parsed.entries[0].p98_luma_diff, None);
         assert_eq!(parsed.entries[0].max_patch_mae, None);
+
+        let v2_json = legacy_json.replacen(
+            "\"immich_url\": \"http://localhost:2283\",",
+            "\"immich_url\": \"http://localhost:2283\",\n            \"policy_version\": 2,",
+            1,
+        );
+        let parsed_v2: TrashAuditReport = serde_json::from_str(&v2_json).unwrap();
+        assert_eq!(parsed_v2.policy_version, 2);
+        assert!(parsed_v2.policy_version < TRASH_AUDIT_POLICY_VERSION);
     }
 }

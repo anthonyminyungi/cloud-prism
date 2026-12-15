@@ -504,7 +504,7 @@
           metricParts.push(`dHash ${entry.dhash_distance}/64`);
         }
         if (entry.chroma_mae !== null && entry.chroma_mae !== undefined) {
-          metricParts.push(`색상차 ${Number(entry.chroma_mae).toFixed(2)}`);
+          metricParts.push(`색상차 ${Number(entry.chroma_mae).toFixed(3)}`);
         }
         if (entry.max_patch_mae !== null && entry.max_patch_mae !== undefined) {
           metricParts.push(`국소차 ${(Number(entry.max_patch_mae) * 100).toFixed(1)}%`);
@@ -1075,7 +1075,7 @@
           parts.push(`dHash ${l.dhash_distance}/64`);
         }
         if (l.chroma_mae !== null && l.chroma_mae !== undefined) {
-          parts.push(`색상차 ${Number(l.chroma_mae).toFixed(2)}`);
+          parts.push(`색상차 ${Number(l.chroma_mae).toFixed(3)}`);
         }
         if (l.max_patch_chroma_mae !== null && l.max_patch_chroma_mae !== undefined) {
           parts.push(`국소색 ${Number(l.max_patch_chroma_mae).toFixed(2)}`);

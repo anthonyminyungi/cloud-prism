@@ -9,7 +9,10 @@ use std::collections::HashMap;
 pub(crate) const SAFE_MAX_DHASH_DISTANCE: u32 = 3;
 const DHASH_MIN_ACTIVE_BITS: u32 = 8;
 pub(crate) const SAFE_MIN_RGB_CORRELATION: f32 = 0.985;
-pub(crate) const SAFE_MAX_CHROMA_MAE: f32 = 0.08;
+// Global WB/filter tolerance: ~0.04 ≈ R/B ±8 luma shift (still 2x looser than the burst-override copy gate).
+pub(crate) const SAFE_MAX_CHROMA_MAE: f32 = 0.04;
+// Exposure/brightness tolerance on the 16x16 RGB grid (same calibrated copy gate as burst override).
+pub(crate) const SAFE_MAX_COLOR_MAE: f32 = 0.035;
 pub(crate) const SAFE_MAX_PATCH_CHROMA_MAE: f32 = 0.14;
 pub(crate) const SAFE_MAX_ASPECT_RATIO_DIFF: f64 = 0.05;
 pub(crate) const SAFE_MAX_PATCH_MAE: f32 = 0.035;
@@ -20,7 +23,7 @@ pub(crate) const SAFE_MAX_P98_LUMA_DIFF: f32 = 0.09;
 // Fail-closed: only applies when 2nd-pass high-res `size=preview` verification actually succeeds.
 const BURST_OVERRIDE_MAX_DHASH_DISTANCE: u32 = 1;
 const BURST_OVERRIDE_MIN_RGB_CORRELATION: f32 = 0.996;
-const BURST_OVERRIDE_MAX_COLOR_MAE: f32 = 0.035;
+const BURST_OVERRIDE_MAX_COLOR_MAE: f32 = SAFE_MAX_COLOR_MAE;
 const BURST_OVERRIDE_MAX_CHROMA_MAE: f32 = 0.02;
 const BURST_OVERRIDE_MAX_PATCH_CHROMA_MAE: f32 = 0.05;
 const BURST_OVERRIDE_MAX_ASPECT_RATIO_DIFF: f64 = 0.01;
@@ -607,15 +610,18 @@ pub fn detect_burst_metadata_mismatch(
 
 /// Detects burst/continuous-shot or retake metadata signals between two photos:
 ///
-/// - Fine EXIF capture-time delta (`2.0s..=600.0s`): skipped when both assets share the exact
-///   same unique camera/timestamped stem (e.g. `20190131_122747.jpg` original vs recompressed copy
-///   whose upload/filename timestamp differs by a few seconds, or `Notes_..._1.jpg` vs `...(1).jpg`),
-///   or when camera EXIF (`Make`/`Model`/`LensModel`) is asymmetric (one copy had EXIF stripped and
-///   Immich synthesized `dateTimeOriginal` from upload/save time).
+/// - Fine EXIF capture-time delta (`0.1s..=600.0s` when both timestamps carry non-zero
+///   millisecond precision `ms % 1000 != 0`, or `2.0s..=600.0s` otherwise): skipped when both
+///   assets share the exact same unique camera/timestamped stem (e.g. `20190131_122747.jpg`
+///   original vs recompressed copy whose upload/filename timestamp differs by a few seconds, or
+///   `Notes_..._1.jpg` vs `...(1).jpg`), or when camera EXIF (`Make`/`Model`/`LensModel`) is
+///   asymmetric (one copy had EXIF stripped and Immich synthesized `dateTimeOriginal` from
+///   upload/save time).
 /// - Embedded filename timestamps (`PYYYYMMDD_HHMMSSmmm_...`, `PXL_YYYYMMDD_HHMMSSmmm`,
-///   `YYYYMMDD_HHMMSS`) across midnight/minute rollovers, or sequential camera filenames with the
-///   same prefix and different trailing sequence number (`1..=20`, e.g. `IMG_6369.HEIC` vs
-///   `IMG_6370.HEIC`, `P1010001.JPG` vs `P1010002.JPG`).
+///   `YYYYMMDD_HHMMSS`) across midnight/minute rollovers; same-instant filename timestamps
+///   (`diff_ms == 0`) fall through to sequential trailing counter comparison (`_001` vs `_002`).
+/// - Sequential camera filenames with the same prefix and different trailing sequence number
+///   (`1..=20`, e.g. `IMG_6369.HEIC` vs `IMG_6370.HEIC`, `P1010001.JPG` vs `P1010002.JPG`).
 pub fn detect_burst_metadata_mismatch_with_exif(
     name_a: &str,
     exif_capture_iso_a: Option<&str>,
@@ -638,14 +644,30 @@ pub fn detect_burst_metadata_mismatch_with_exif(
                 parse_capture_iso_epoch_ms(iso_b),
             ) {
                 let diff_ms = (ms_a - ms_b).abs();
-                if (BURST_MIN_CAPTURE_DIFF_MS..=BURST_MAX_CAPTURE_DIFF_MS).contains(&diff_ms) {
-                    signals.push(format!("촬영시각 {}초 차이", diff_ms / 1000));
+                // When both EXIF timestamps carry real sub-second precision, rounding drift cannot
+                // explain a gap, so sub-2s bursts become detectable (>= 100ms).
+                let both_subsec = ms_a % 1000 != 0 && ms_b % 1000 != 0;
+                let min_diff_ms = if both_subsec {
+                    BURST_MIN_MS_TIMESTAMP_DIFF
+                } else {
+                    BURST_MIN_CAPTURE_DIFF_MS
+                };
+                if (min_diff_ms..=BURST_MAX_CAPTURE_DIFF_MS).contains(&diff_ms) {
+                    if diff_ms % 1000 == 0 {
+                        signals.push(format!("촬영시각 {}초 차이", diff_ms / 1000));
+                    } else {
+                        signals.push(format!(
+                            "촬영시각 {:.2}초 차이",
+                            diff_ms as f64 / 1000.0
+                        ));
+                    }
                 }
             }
         }
     }
 
     if !stem_a.is_empty() && !stem_b.is_empty() && stem_a != stem_b {
+        let mut check_counter = true;
         if let (Some((pref_a, ms_a, has_ms_a)), Some((pref_b, ms_b, has_ms_b))) = (
             parse_filename_capture_timestamp_ms(&stem_a),
             parse_filename_capture_timestamp_ms(&stem_b),
@@ -666,7 +688,11 @@ pub fn detect_burst_metadata_mismatch_with_exif(
                     name_b.trim()
                 ));
             }
-        } else if let (Some((pref_a, num_a, _)), Some((pref_b, num_b, _))) = (
+            // Same-instant timestamps still fall through to trailing burst counters (`_001` / `_002`).
+            check_counter = diff_ms == 0;
+        }
+        if let (true, Some((pref_a, num_a, _)), Some((pref_b, num_b, _))) = (
+            check_counter,
             split_trailing_counter(&stem_a),
             split_trailing_counter(&stem_b),
         ) {
@@ -953,6 +979,51 @@ pub fn evaluate_burst_sequence_candidate(
     ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SecondaryVisualGuardViolation {
+    AspectRatio(f64),
+    ColorMae(f32),
+    ChromaMae(f32),
+    PatchChromaMae(f32),
+    PatchLumaMae(f32),
+    P98LumaDiff(f32),
+}
+
+/// Evaluates the shared secondary visual safety guards beyond `dhash_distance` and
+/// `rgb_correlation` so duplicate smart-merge and trash reverse-audit enforce identical gates.
+pub(crate) fn collect_secondary_visual_guard_violations(
+    sim: &VisualSimilarity,
+) -> Vec<SecondaryVisualGuardViolation> {
+    let mut violations = Vec::new();
+    if sim.aspect_ratio_diff > SAFE_MAX_ASPECT_RATIO_DIFF {
+        violations.push(SecondaryVisualGuardViolation::AspectRatio(
+            sim.aspect_ratio_diff,
+        ));
+    }
+    if sim.color_mae > SAFE_MAX_COLOR_MAE {
+        violations.push(SecondaryVisualGuardViolation::ColorMae(sim.color_mae));
+    }
+    if sim.chroma_mae > SAFE_MAX_CHROMA_MAE {
+        violations.push(SecondaryVisualGuardViolation::ChromaMae(sim.chroma_mae));
+    }
+    if sim.max_patch_chroma_mae > SAFE_MAX_PATCH_CHROMA_MAE {
+        violations.push(SecondaryVisualGuardViolation::PatchChromaMae(
+            sim.max_patch_chroma_mae,
+        ));
+    }
+    if sim.max_patch_mae > SAFE_MAX_PATCH_MAE {
+        violations.push(SecondaryVisualGuardViolation::PatchLumaMae(
+            sim.max_patch_mae,
+        ));
+    }
+    if sim.p98_luma_diff > SAFE_MAX_P98_LUMA_DIFF {
+        violations.push(SecondaryVisualGuardViolation::P98LumaDiff(
+            sim.p98_luma_diff,
+        ));
+    }
+    violations
+}
+
 /// Shared visual safety verifier used by both trash reverse-audit and duplicate smart-merge (#3).
 /// Returns `Ok(sim)` only when two images pass every visual, aspect-ratio, chroma, 8x8 local-patch,
 /// and p98 micro-change guard; returns `Err((sim, reason))` so callers can report metrics without
@@ -973,9 +1044,6 @@ pub fn verify_visual_duplicate_pair(
     }
 
     let mut reasons: Vec<String> = Vec::new();
-    if sim.aspect_ratio_diff > SAFE_MAX_ASPECT_RATIO_DIFF {
-        reasons.push(format!("종횡비 차이 {:.1}%", sim.aspect_ratio_diff * 100.0));
-    }
     if sim.dhash_distance > SAFE_MAX_DHASH_DISTANCE {
         reasons.push(format!("dHash {}/64", sim.dhash_distance));
     }
@@ -985,26 +1053,24 @@ pub fn verify_visual_duplicate_pair(
             sim.rgb_correlation.clamp(0.0, 1.0) * 100.0
         ));
     }
-    if sim.chroma_mae > SAFE_MAX_CHROMA_MAE {
-        reasons.push(format!("색상·채도 차이 {:.2}", sim.chroma_mae));
-    }
-    if sim.max_patch_chroma_mae > SAFE_MAX_PATCH_CHROMA_MAE {
-        reasons.push(format!(
-            "국소 색상·마킹 차이 {:.2}",
-            sim.max_patch_chroma_mae
-        ));
-    }
-    if sim.max_patch_mae > SAFE_MAX_PATCH_MAE {
-        reasons.push(format!(
-            "국소 세부·텍스트 차이 {:.1}%",
-            sim.max_patch_mae * 100.0
-        ));
-    }
-    if sim.p98_luma_diff > SAFE_MAX_P98_LUMA_DIFF {
-        reasons.push(format!(
-            "미세 변화(상위2%) {:.1}%",
-            sim.p98_luma_diff * 100.0
-        ));
+    for violation in collect_secondary_visual_guard_violations(&sim) {
+        let msg = match violation {
+            SecondaryVisualGuardViolation::AspectRatio(v) => {
+                format!("종횡비 차이 {:.1}%", v * 100.0)
+            }
+            SecondaryVisualGuardViolation::ColorMae(v) => format!("밝기·노출 차이 {:.3}", v),
+            SecondaryVisualGuardViolation::ChromaMae(v) => format!("색상·채도 차이 {:.3}", v),
+            SecondaryVisualGuardViolation::PatchChromaMae(v) => {
+                format!("국소 색상·마킹 차이 {:.2}", v)
+            }
+            SecondaryVisualGuardViolation::PatchLumaMae(v) => {
+                format!("국소 세부·텍스트 차이 {:.1}%", v * 100.0)
+            }
+            SecondaryVisualGuardViolation::P98LumaDiff(v) => {
+                format!("미세 변화(상위2%) {:.1}%", v * 100.0)
+            }
+        };
+        reasons.push(msg);
     }
 
     if reasons.is_empty() {
@@ -1368,6 +1434,183 @@ mod tests {
         assert!(sim.rgb_correlation >= SAFE_MIN_RGB_CORRELATION);
         assert!(sim.max_patch_mae <= SAFE_MAX_PATCH_MAE);
         assert!(sim.p98_luma_diff <= SAFE_MAX_P98_LUMA_DIFF);
+    }
+
+    fn shift_channels(src: &RgbImage, dr: i16, dg: i16, db: i16) -> RgbImage {
+        let mut out = src.clone();
+        for px in out.pixels_mut() {
+            px[0] = (px[0] as i16 + dr).clamp(0, 255) as u8;
+            px[1] = (px[1] as i16 + dg).clamp(0, 255) as u8;
+            px[2] = (px[2] as i16 + db).clamp(0, 255) as u8;
+        }
+        out
+    }
+
+    #[test]
+    fn test_uniform_exposure_shift_is_rejected_by_brightness_guard() {
+        // Exposure-bracketed / brightness-edited frame: identical structure, +12 luma on every channel.
+        let base = make_colorful_pattern(320, 240);
+        let brighter = shift_channels(&base, 12, 12, 12);
+        let hi_a = decode_high_res_image_signature(&encode_rgb(&base, ImageFormat::Png)).unwrap();
+        let hi_b = decode_high_res_image_signature(&encode_rgb(&brighter, ImageFormat::Png)).unwrap();
+
+        let (sim, err) = verify_visual_duplicate_pair(&hi_a, &hi_b)
+            .expect_err("uniform exposure shift must not be treated as an identical duplicate");
+        assert!(err.contains("밝기·노출 차이"), "reason={} sim={:?}", err, sim);
+    }
+
+    #[test]
+    fn test_white_balance_shift_is_rejected_by_chroma_guard() {
+        // Warm white-balance / filter edit: R +10, B -10 (brightness change stays small).
+        let base = make_colorful_pattern(320, 240);
+        let warmer = shift_channels(&base, 10, 0, -10);
+        let hi_a = decode_high_res_image_signature(&encode_rgb(&base, ImageFormat::Png)).unwrap();
+        let hi_b = decode_high_res_image_signature(&encode_rgb(&warmer, ImageFormat::Png)).unwrap();
+
+        let (sim, err) = verify_visual_duplicate_pair(&hi_a, &hi_b)
+            .expect_err("white-balance shifted copy must not be treated as an identical duplicate");
+        assert!(err.contains("색상·채도 차이"), "reason={} sim={:?}", err, sim);
+    }
+
+    #[test]
+    fn test_minor_tone_drift_from_reencode_still_passes() {
+        // Small tone drift typical of re-encoding / colour-management rounding must keep passing.
+        let base = make_colorful_pattern(320, 240);
+        let drifted = shift_channels(&base, 4, 2, 1);
+        let hi_a = decode_high_res_image_signature(&encode_rgb(&base, ImageFormat::Png)).unwrap();
+        let hi_b = decode_high_res_image_signature(&encode_rgb(&drifted, ImageFormat::Jpeg)).unwrap();
+
+        verify_visual_duplicate_pair(&hi_a, &hi_b)
+            .expect("minor tone drift on a re-encoded copy must still pass");
+    }
+
+    #[test]
+    fn test_burst_metadata_detects_same_second_filename_counters() {
+        // Same-second camera timestamp with trailing burst counter (`_001` / `_002`)
+        let res = detect_burst_metadata_mismatch(
+            "20231007_130359_001.jpg",
+            None,
+            "20231007_130359_002.jpg",
+            None,
+        );
+        assert!(
+            res.as_deref().unwrap_or("").contains("연번 파일명"),
+            "got {:?}",
+            res
+        );
+
+        // 1-digit trailing counter (`_1` / `_2`) is ignored by `split_trailing_counter`
+        assert!(detect_burst_metadata_mismatch(
+            "20231007_130359_1.jpg",
+            None,
+            "20231007_130359_2.jpg",
+            None,
+        )
+        .is_none());
+
+        // Copy suffix `(1)` is stripped before comparison -> identical stems -> no signal
+        assert!(detect_burst_metadata_mismatch(
+            "20231007_130359_001(1).jpg",
+            None,
+            "20231007_130359_001.jpg",
+            None,
+        )
+        .is_none());
+
+        // Mismatched prefix (`20231007_130359` vs `20231007_130359_001`) -> no signal
+        assert!(detect_burst_metadata_mismatch(
+            "20231007_130359.jpg",
+            None,
+            "20231007_130359_001.jpg",
+            None,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_burst_metadata_detects_sub_second_exif_delta_when_both_have_subsec() {
+        // Both EXIF timestamps carry sub-second precision and differ by 0.4s -> burst signal
+        let res = detect_burst_metadata_mismatch_with_exif(
+            "holiday_a.jpg",
+            Some("2025-05-01T10:00:00.120Z"),
+            true,
+            "holiday_b.jpg",
+            Some("2025-05-01T10:00:00.520Z"),
+            true,
+        );
+        assert!(res.as_deref().unwrap_or("").contains("촬영시각"), "got {:?}", res);
+
+        // Sub-second boundary: 99ms -> None, 100ms -> Some("촬영시각 0.10초 차이")
+        assert!(detect_burst_metadata_mismatch_with_exif(
+            "holiday_a.jpg",
+            Some("2025-05-01T10:00:00.100Z"),
+            true,
+            "holiday_b.jpg",
+            Some("2025-05-01T10:00:00.199Z"),
+            true,
+        )
+        .is_none());
+        let edge_100ms = detect_burst_metadata_mismatch_with_exif(
+            "holiday_a.jpg",
+            Some("2025-05-01T10:00:00.100Z"),
+            true,
+            "holiday_b.jpg",
+            Some("2025-05-01T10:00:00.200Z"),
+            true,
+        );
+        assert!(
+            edge_100ms.as_deref().unwrap_or("").contains("촬영시각 0.10초 차이"),
+            "got {:?}",
+            edge_100ms
+        );
+
+        // Exact integer-second delta when both carry sub-second precision keeps integer formatting
+        let exact_1s = detect_burst_metadata_mismatch_with_exif(
+            "holiday_a.jpg",
+            Some("2025-05-01T10:00:00.250Z"),
+            true,
+            "holiday_b.jpg",
+            Some("2025-05-01T10:00:01.250Z"),
+            true,
+        );
+        assert!(
+            exact_1s.as_deref().unwrap_or("").contains("촬영시각 1초 차이"),
+            "got {:?}",
+            exact_1s
+        );
+
+        // Same unique camera stem skips sub-second EXIF delta
+        assert!(detect_burst_metadata_mismatch_with_exif(
+            "IMG_6369.heic",
+            Some("2025-05-01T10:00:00.120Z"),
+            true,
+            "IMG_6369.jpg",
+            Some("2025-05-01T10:00:00.520Z"),
+            true,
+        )
+        .is_none());
+
+        // One side lost sub-second precision (.000) -> keep the 2s tolerance (no signal)
+        assert!(detect_burst_metadata_mismatch_with_exif(
+            "holiday_a.jpg",
+            Some("2025-05-01T10:00:00.367Z"),
+            true,
+            "holiday_copy.jpg",
+            Some("2025-05-01T10:00:00.000Z"),
+            true,
+        )
+        .is_none());
+
+        // Identical sub-second timestamps on differently named copies -> no signal
+        assert!(detect_burst_metadata_mismatch_with_exif(
+            "holiday_a.jpg",
+            Some("2025-05-01T10:00:00.367Z"),
+            true,
+            "holiday_export.jpg",
+            Some("2025-05-01T10:00:00.367Z"),
+            true,
+        )
+        .is_none());
     }
 
     #[test]
