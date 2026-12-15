@@ -4659,7 +4659,7 @@ async fn test_strict_burst_guard_and_second_pass_high_res_preview_in_merge_and_t
     use mybox_immich_sync::pipeline::run_merge_immich_duplicates;
     use mybox_immich_sync::trash_audit::{run_audit_immich_trash_with_limit, TrashAuditVerdict};
     use std::io::Cursor;
-    use wiremock::matchers::{body_partial_json, query_param};
+    use wiremock::matchers::body_partial_json;
 
     fn encode(img: &RgbImage, fmt: ImageFormat) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());
@@ -7626,4 +7626,454 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
         .unwrap();
     assert_eq!(res_burst_audit.verdict, TrashAuditVerdict::NeedsReview);
     assert!(res_burst_audit.reason.contains("고해상도"));
+}
+
+#[tokio::test]
+async fn test_audit_immich_trash_ignores_offline_active_assets() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use mybox_immich_sync::trash_audit::{run_audit_immich_trash_with_limit, TrashAuditVerdict};
+    use std::io::Cursor;
+    use wiremock::matchers::body_partial_json;
+
+    let mut img = RgbImage::new(160, 120);
+    for y in 0..120u32 {
+        for x in 0..160u32 {
+            let r = if y < 40 { 40 } else { 200 };
+            let g = if x < 80 { 120 } else { 60 };
+            img.put_pixel(x, y, Rgb([r, g, ((x + y) % 255) as u8]));
+        }
+    }
+    let mut cur = Cursor::new(Vec::new());
+    img.write_to(&mut cur, ImageFormat::Png).unwrap();
+    let png_bytes = cur.into_inner();
+
+    let mock_server = MockServer::start().await;
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("trash_offline_guard.db");
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "withDeleted": true,
+            "visibility": "archive"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "withDeleted": true })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [{
+                    "id": "trashed-only-healthy",
+                    "originalFileName": "IMG_9001.jpg",
+                    "isTrashed": true,
+                    "type": "IMAGE",
+                    "duplicateId": "dup-offline",
+                    "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2000000 }
+                }],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "visibility": "archive" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // Active asset shares identical duplicateId/stem/size, but `isOffline: true`
+    let offline_active_meta = json!({
+        "id": "active-offline",
+        "originalFileName": "IMG_9001.jpg",
+        "isTrashed": false,
+        "isOffline": true,
+        "type": "IMAGE",
+        "duplicateId": "dup-offline",
+        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2000000 }
+    });
+    // Smart Search response intentionally OMITS `isOffline` so `ActiveImageIndex::offline_ids`
+    // cross-checking is proven to block the bypass!
+    let offline_active_smart_no_field = json!({
+        "id": "active-offline",
+        "originalFileName": "IMG_9001.jpg",
+        "isTrashed": false,
+        "type": "IMAGE",
+        "duplicateId": "dup-offline",
+        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2000000 }
+    });
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [offline_active_meta], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/smart"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [offline_active_smart_no_field], "nextPage": null }
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    // Cached thumbnails/previews exist for both so any `isOffline` filter regression would pass
+    // visual checks and attempt permanent deletion!
+    for aid in ["trashed-only-healthy", "active-offline"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(png_bytes.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+    }
+
+    // Permanent delete MUST never be invoked when the only active match is offline
+    Mock::given(method("DELETE"))
+        .and(path("/api/assets"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
+    let db = CheckpointDB::connect(db_path.to_str().unwrap()).await.unwrap();
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "test-key".to_string(),
+        rate_limit_rps: 200.0,
+        max_retries: 0,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    let safe_found = run_audit_immich_trash_with_limit(state.clone(), cfg, false, None)
+        .await
+        .unwrap();
+    assert_eq!(safe_found, 0);
+
+    let report = state.trash_audit_report.read().await.clone().unwrap();
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].verdict, TrashAuditVerdict::NoMatch);
+    assert!(report.entries[0].matched.is_none());
+    assert_eq!(report.summary.smart_search_hits, 0);
+    assert_eq!(report.summary.smart_search_fallback, 1);
+}
+
+#[tokio::test]
+async fn test_audit_immich_trash_execute_holds_when_matched_goes_offline_on_live_reverify() {
+    use mybox_immich_sync::trash_audit::{
+        load_report, run_audit_immich_trash_with_limit, save_report, TrashAuditAssetSummary,
+        TrashAuditEntry, TrashAuditReport, TrashAuditResolution, TrashAuditSummary,
+        TrashAuditVerdict, TRASH_AUDIT_POLICY_VERSION,
+    };
+
+    let mock_server = MockServer::start().await;
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("trash_live_reverify_offline.db");
+    let db = CheckpointDB::connect(db_path.to_str().unwrap()).await.unwrap();
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "test-key".to_string(),
+        rate_limit_rps: 200.0,
+        max_retries: 0,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    let seeded_report = TrashAuditReport {
+        generated_at: "2026-12-16T00:00:00Z".to_string(),
+        immich_url: cfg.immich_url.clone(),
+        policy_version: TRASH_AUDIT_POLICY_VERSION,
+        summary: TrashAuditSummary {
+            total_trashed_images: 1,
+            safe_duplicate: 1,
+            pending_safe_duplicate: 1,
+            ..Default::default()
+        },
+        entries: vec![TrashAuditEntry {
+            trashed: TrashAuditAssetSummary {
+                id: "t-live-offline".to_string(),
+                original_file_name: "IMG_7777.jpg".to_string(),
+                width: Some(4032),
+                height: Some(3024),
+                file_size: Some(2_000_000),
+                capture_time: None,
+                duplicate_id: None,
+            },
+            matched: Some(TrashAuditAssetSummary {
+                id: "a-went-offline".to_string(),
+                original_file_name: "IMG_7777.heic".to_string(),
+                width: Some(4032),
+                height: Some(3024),
+                file_size: Some(2_500_000),
+                capture_time: None,
+                duplicate_id: None,
+            }),
+            verdict: TrashAuditVerdict::SafeDuplicate,
+            resolution: TrashAuditResolution::Pending,
+            match_source: Some("duplicate_id".to_string()),
+            dhash_distance: Some(0),
+            similarity_score: Some(0.999),
+            chroma_mae: Some(0.002),
+            max_patch_mae: Some(0.004),
+            p98_luma_diff: Some(0.008),
+            aspect_ratio_diff: Some(0.0),
+            reason: "cached".to_string(),
+        }],
+    };
+    save_report(&cfg.trash_audit_report_path(), &seeded_report).unwrap();
+    *state.trash_audit_report.write().await = Some(seeded_report);
+
+    Mock::given(method("GET"))
+        .and(path("/api/assets/t-live-offline"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "t-live-offline",
+            "originalFileName": "IMG_7777.jpg",
+            "isTrashed": true,
+            "isOffline": false,
+            "type": "IMAGE"
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/assets/a-went-offline"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "a-went-offline",
+            "originalFileName": "IMG_7777.heic",
+            "isTrashed": false,
+            "isOffline": true,
+            "type": "IMAGE"
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/api/assets"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
+    let deleted = run_audit_immich_trash_with_limit(state.clone(), cfg.clone(), false, None)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 0);
+
+    let updated = load_report(&cfg.trash_audit_report_path()).unwrap();
+    assert_eq!(updated.entries.len(), 1);
+    assert_eq!(updated.entries[0].verdict, TrashAuditVerdict::NeedsReview);
+    assert!(updated.entries[0].reason.contains("오프라인"));
+    assert_eq!(updated.summary.safe_duplicate, 0);
+    assert_eq!(updated.summary.needs_review, 1);
+}
+
+#[tokio::test]
+async fn test_audit_immich_trash_large_duplicate_group_does_not_starve_stem_or_smart_search() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use mybox_immich_sync::trash_audit::{run_audit_immich_trash_with_limit, TrashAuditVerdict};
+    use std::io::Cursor;
+    use wiremock::matchers::body_partial_json;
+
+    fn encode_png(img: &RgbImage) -> Vec<u8> {
+        let mut cur = Cursor::new(Vec::new());
+        img.write_to(&mut cur, ImageFormat::Png).unwrap();
+        cur.into_inner()
+    }
+
+    let mut target_img = RgbImage::new(160, 120);
+    let mut noise_img = RgbImage::new(160, 120);
+    for y in 0..120u32 {
+        for x in 0..160u32 {
+            let r = if y < 40 { 35 } else { 210 };
+            let g = if x < 80 { 140 } else { 55 };
+            target_img.put_pixel(x, y, Rgb([r, g, ((x * 2 + y) % 255) as u8]));
+            let checker = ((x / 12) + (y / 12)) % 2 == 0;
+            noise_img.put_pixel(
+                x,
+                y,
+                if checker { Rgb([250, 20, 210]) } else { Rgb([10, 25, 35]) },
+            );
+        }
+    }
+    let target_png = encode_png(&target_img);
+    let noise_png = encode_png(&noise_img);
+
+    let mock_server = MockServer::start().await;
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("trash_mega_dup.db");
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "withDeleted": true,
+            "visibility": "archive"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "withDeleted": true })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [{
+                    "id": "t-mega",
+                    "originalFileName": "KakaoTalk_20250501_120000.jpg",
+                    "isTrashed": true,
+                    "type": "IMAGE",
+                    "duplicateId": "dup-mega",
+                    "exifInfo": {
+                        "exifImageWidth": 1080,
+                        "exifImageHeight": 1920,
+                        "fileSizeInByte": 400000,
+                        "dateTimeOriginal": "2025-05-01T12:00:00Z"
+                    }
+                }],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "visibility": "archive" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // 5 unrelated active members in `dup-mega`, 5 unrelated SmartSearch hits, and the real stem match
+    let mut active_items = Vec::new();
+    for i in 0..5 {
+        active_items.push(json!({
+            "id": format!("dup-noise-{}", i),
+            "originalFileName": format!("SMS_other_{}.png", i),
+            "isTrashed": false,
+            "isOffline": false,
+            "type": "IMAGE",
+            "duplicateId": "dup-mega",
+            "exifInfo": {
+                "exifImageWidth": 1080,
+                "exifImageHeight": 2340,
+                "fileSizeInByte": 300000,
+                "dateTimeOriginal": format!("2024-01-0{}T09:00:00Z", i + 1)
+            }
+        }));
+    }
+    let mut smart_items = Vec::new();
+    for i in 0..5 {
+        let item = json!({
+            "id": format!("smart-noise-{}", i),
+            "originalFileName": format!("Random_chat_{}.png", i),
+            "isTrashed": false,
+            "isOffline": false,
+            "type": "IMAGE",
+            "exifInfo": {
+                "exifImageWidth": 1080,
+                "exifImageHeight": 2340,
+                "fileSizeInByte": 310000,
+                "dateTimeOriginal": format!("2024-02-0{}T09:00:00Z", i + 1)
+            }
+        });
+        active_items.push(item.clone());
+        smart_items.push(item);
+    }
+    active_items.push(json!({
+        "id": "a-real-stem",
+        "originalFileName": "KakaoTalk_20250501_120000.png",
+        "isTrashed": false,
+        "isOffline": false,
+        "type": "IMAGE",
+        "exifInfo": {
+            "exifImageWidth": 1080,
+            "exifImageHeight": 1920,
+            "fileSizeInByte": 450000,
+            "dateTimeOriginal": "2025-05-01T12:00:00Z"
+        }
+    }));
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": active_items, "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/smart"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": smart_items, "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    for aid in ["t-mega", "a-real-stem"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "thumbnail"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(target_png.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "preview"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(target_png.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+    }
+    for i in 0..5 {
+        for aid in [format!("dup-noise-{}", i), format!("smart-noise-{}", i)] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/assets/{}/thumbnail", aid)))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(noise_png.clone(), "image/png"))
+                .mount(&mock_server)
+                .await;
+        }
+    }
+
+    let db = CheckpointDB::connect(db_path.to_str().unwrap()).await.unwrap();
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "test-key".to_string(),
+        rate_limit_rps: 200.0,
+        max_retries: 0,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    let safe_found = run_audit_immich_trash_with_limit(state.clone(), cfg, true, None)
+        .await
+        .unwrap();
+    assert_eq!(safe_found, 1);
+
+    let report = state.trash_audit_report.read().await.clone().unwrap();
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].verdict, TrashAuditVerdict::SafeDuplicate);
+    assert_eq!(
+        report.entries[0].matched.as_ref().map(|m| m.id.as_str()),
+        Some("a-real-stem")
+    );
 }

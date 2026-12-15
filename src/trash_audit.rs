@@ -31,16 +31,20 @@ use tokio::sync::RwLock;
 
 const SEARCH_PAGE_SIZE: u32 = 500;
 const SMART_SEARCH_TOP_K: u32 = 5;
-const MAX_CANDIDATES_PER_TRASHED: usize = 5;
+const MAX_CANDIDATES_PER_TRASHED: usize = 8;
+const MAX_DUPLICATE_ID_INITIAL_CANDIDATES: usize = 3;
+const MAX_SMART_SEARCH_INITIAL_CANDIDATES: usize = 3;
 const VERIFY_CHUNK_SIZE: usize = 16;
 const VERIFY_CONCURRENCY: usize = 4;
 const DELETE_CHUNK_SIZE: usize = 100;
 
 const REVIEW_MAX_DHASH_DISTANCE: u32 = 14;
 const REVIEW_MIN_RGB_CORRELATION: f32 = 0.85;
+const DUP_ID_REVIEW_MAX_DHASH_DISTANCE: u32 = 16;
+const DUP_ID_REVIEW_MIN_RGB_CORRELATION: f32 = 0.70;
 const RESOLUTION_DOWNGRADE_RATIO: f64 = 1.15;
 
-pub const TRASH_AUDIT_POLICY_VERSION: u32 = 3;
+pub const TRASH_AUDIT_POLICY_VERSION: u32 = 4;
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,7 +432,10 @@ fn classify_candidate_match_detailed(
         );
     }
 
-    if has_duplicate_id_candidate {
+    if has_duplicate_id_candidate
+        && (sim.dhash_distance <= DUP_ID_REVIEW_MAX_DHASH_DISTANCE
+            || sim.rgb_correlation >= DUP_ID_REVIEW_MIN_RGB_CORRELATION)
+    {
         return (
             TrashAuditVerdict::NeedsReview,
             format!(
@@ -482,6 +489,7 @@ struct ActiveImageIndex {
     by_duplicate_id: HashMap<String, Vec<String>>,
     by_stem: HashMap<String, Vec<String>>,
     by_time_bucket: HashMap<i64, Vec<String>>,
+    offline_ids: HashSet<String>,
 }
 
 impl ActiveImageIndex {
@@ -491,6 +499,14 @@ impl ActiveImageIndex {
             by_duplicate_id: HashMap::new(),
             by_stem: HashMap::new(),
             by_time_bucket: HashMap::new(),
+            offline_ids: HashSet::new(),
+        }
+    }
+
+    fn record_offline(&mut self, id: String) {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            self.offline_ids.insert(trimmed.to_string());
         }
     }
 
@@ -621,6 +637,56 @@ fn is_better_candidate_match_with_burst_rank(
     cand_meta.format_tier > best_meta.format_tier
 }
 
+fn asset_aspect_ratio_opt(width: Option<i64>, height: Option<i64>) -> Option<f64> {
+    match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as f64) / (h as f64)),
+        _ => None,
+    }
+}
+
+/// Orders `duplicateId` group members so matching filename stems, closest capture times, and
+/// matching aspect ratios are evaluated before arbitrary members of a large chained group.
+fn prioritize_duplicate_id_candidates<'a>(
+    ids: &[String],
+    active_index: &'a ActiveImageIndex,
+    trashed_id: &str,
+    trashed_stem: &str,
+    trashed_epoch: Option<i64>,
+    trashed_aspect_ratio: Option<f64>,
+) -> Vec<&'a ActiveImageMeta> {
+    let mut metas: Vec<&'a ActiveImageMeta> = ids
+        .iter()
+        .filter(|cid| cid.as_str() != trashed_id)
+        .filter_map(|cid| active_index.by_id.get(cid))
+        .collect();
+
+    metas.sort_by_cached_key(|m| {
+        let stem_rank = if trashed_stem.len() >= 4
+            && normalize_filename_stem(&m.original_file_name) == trashed_stem
+        {
+            0u8
+        } else {
+            1u8
+        };
+        let time_diff = match (trashed_epoch, m.capture_epoch) {
+            (Some(t), Some(c)) => t.abs_diff(c),
+            _ => u64::MAX,
+        };
+        let ar_diff_milli = match (
+            trashed_aspect_ratio,
+            asset_aspect_ratio_opt(m.width, m.height),
+        ) {
+            (Some(ta), Some(ca)) if ta.is_finite() && ta > 0.0 && ca.is_finite() && ca > 0.0 => {
+                (((ta - ca).abs() / ta.max(ca).max(1e-9)) * 1000.0).round() as u32
+            }
+            _ => u32::MAX,
+        };
+        (stem_rank, time_diff, ar_diff_milli, m.id.clone())
+    });
+
+    metas
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn evaluate_single_trashed_image(
     immich_target: &ImmichTarget,
@@ -633,52 +699,76 @@ async fn evaluate_single_trashed_image(
     let trashed_summary = TrashAuditAssetSummary::from_dto(trashed);
     let trashed_epoch = asset_capture_epoch_secs(trashed);
     let trashed_stem = normalize_filename_stem(&trashed.original_file_name);
+    let trashed_aspect_ratio = asset_aspect_ratio_opt(trashed_summary.width, trashed_summary.height);
 
     let mut candidates: Vec<(ActiveImageMeta, CandidateSource)> = Vec::new();
     let mut seen_cand_ids: HashSet<String> = HashSet::new();
     seen_cand_ids.insert(trashed.id.clone());
+    let mut overflow_dup_candidates: Vec<&ActiveImageMeta> = Vec::new();
+    let mut overflow_smart_candidates: Vec<ActiveImageMeta> = Vec::new();
 
-    // 1. Immich duplicateId match
+    // 1. Immich duplicateId match (capped initially so SmartSearch / Stem / Time still get slots)
     if let Some(ref dup_id) = trashed_summary.duplicate_id {
         if let Some(ids) = active_index.by_duplicate_id.get(dup_id) {
-            for cid in ids {
-                if candidates.len() >= MAX_CANDIDATES_PER_TRASHED {
-                    break;
-                }
-                if seen_cand_ids.insert(cid.clone()) {
-                    if let Some(meta) = active_index.by_id.get(cid) {
+            let prioritized = prioritize_duplicate_id_candidates(
+                ids,
+                active_index,
+                &trashed.id,
+                &trashed_stem,
+                trashed_epoch,
+                trashed_aspect_ratio,
+            );
+            let mut dup_added = 0usize;
+            for meta in prioritized {
+                if dup_added < MAX_DUPLICATE_ID_INITIAL_CANDIDATES
+                    && candidates.len() < MAX_CANDIDATES_PER_TRASHED
+                {
+                    if seen_cand_ids.insert(meta.id.clone()) {
                         candidates.push((meta.clone(), CandidateSource::DuplicateId));
+                        dup_added += 1;
                     }
+                } else {
+                    overflow_dup_candidates.push(meta);
                 }
             }
         }
     }
 
-    // 2. Immich Smart Search reverse lookup (CLIP embedding)
+    // 2. Immich Smart Search reverse lookup (CLIP embedding, capped initially so Stem / Time keep slots)
     match immich_target
         .search_smart_by_asset_id(&trashed.id, SMART_SEARCH_TOP_K)
         .await
     {
         Ok(SmartSearchOutcome::Hits(items)) => {
             let mut valid_hits = 0usize;
+            let mut smart_added = 0usize;
             for item in items {
                 let item_id = item.id.trim();
                 if item_id.is_empty() || item_id == trashed.id.trim() {
                     continue;
                 }
-                if item.is_trashed || normalized_asset_media_kind(&item) != "IMAGE" {
+                if item.is_trashed
+                    || item.is_offline
+                    || active_index.offline_ids.contains(item_id)
+                    || normalized_asset_media_kind(&item) != "IMAGE"
+                {
                     continue;
                 }
                 valid_hits += 1;
-                if candidates.len() < MAX_CANDIDATES_PER_TRASHED
-                    && seen_cand_ids.insert(item_id.to_string())
+                let meta = active_index
+                    .by_id
+                    .get(item_id)
+                    .cloned()
+                    .unwrap_or_else(|| ActiveImageMeta::from_dto(&item));
+                if smart_added < MAX_SMART_SEARCH_INITIAL_CANDIDATES
+                    && candidates.len() < MAX_CANDIDATES_PER_TRASHED
                 {
-                    let meta = active_index
-                        .by_id
-                        .get(item_id)
-                        .cloned()
-                        .unwrap_or_else(|| ActiveImageMeta::from_dto(&item));
-                    candidates.push((meta, CandidateSource::SmartSearch));
+                    if seen_cand_ids.insert(item_id.to_string()) {
+                        candidates.push((meta, CandidateSource::SmartSearch));
+                        smart_added += 1;
+                    }
+                } else if !seen_cand_ids.contains(item_id) {
+                    overflow_smart_candidates.push(meta);
                 }
             }
             if valid_hits > 0 {
@@ -737,6 +827,24 @@ async fn evaluate_single_trashed_image(
                     }
                 }
             }
+        }
+    }
+
+    // 5. Backfill remaining candidate slots with overflow SmartSearch then duplicateId members
+    for meta in overflow_smart_candidates {
+        if candidates.len() >= MAX_CANDIDATES_PER_TRASHED {
+            break;
+        }
+        if seen_cand_ids.insert(meta.id.clone()) {
+            candidates.push((meta, CandidateSource::SmartSearch));
+        }
+    }
+    for meta in overflow_dup_candidates {
+        if candidates.len() >= MAX_CANDIDATES_PER_TRASHED {
+            break;
+        }
+        if seen_cand_ids.insert(meta.id.clone()) {
+            candidates.push((meta.clone(), CandidateSource::DuplicateId));
         }
     }
 
@@ -805,7 +913,9 @@ async fn evaluate_single_trashed_image(
         if let Some(c_sig) = get_or_fetch_signature(immich_target, &cand_meta.id, sig_cache).await {
             let sim = compare_signatures(&t_sig, &c_sig);
             let cand_summary = TrashAuditAssetSummary::from_active_meta(cand_meta);
-            let is_dup_id_cand = *source == CandidateSource::DuplicateId;
+            let is_dup_id_cand = *source == CandidateSource::DuplicateId
+                || (trashed_summary.duplicate_id.is_some()
+                    && trashed_summary.duplicate_id == cand_meta.duplicate_id);
             let (cand_verdict, cand_reason, cand_burst_only) = classify_candidate_match_detailed(
                 &trashed_summary,
                 trashed_exif_capture.as_deref(),
@@ -1073,7 +1183,12 @@ async fn scan_and_build_trash_audit_report(
                 .search_active_images_page(page, SEARCH_PAGE_SIZE, vis)
                 .await?;
             for asset in items {
-                if asset.is_trashed || asset.id.trim().is_empty() {
+                let clean_id = asset.id.trim();
+                if asset.is_trashed || clean_id.is_empty() {
+                    continue;
+                }
+                if asset.is_offline {
+                    active_index.record_offline(clean_id.to_string());
                     continue;
                 }
                 if normalized_asset_media_kind(&asset) != "IMAGE" {
@@ -1412,11 +1527,19 @@ pub async fn run_audit_immich_trash_with_limit(
                 }
             }
 
-            // 2. Verify matched surviving asset is still active (exists && !is_trashed)
+            // 2. Verify matched surviving asset is still active and online (exists && !is_trashed && !is_offline)
             match immich_target.get_asset_detail(&matched_id).await {
-                Ok(Some(detail)) if !detail.is_trashed => {
+                Ok(Some(detail)) if !detail.is_trashed && !detail.is_offline => {
                     verified_indices.push(entry_idx);
                     verified_ids.push(trashed_id);
+                }
+                Ok(Some(detail)) if detail.is_offline => {
+                    skipped_reverify += 1;
+                    report.entries[entry_idx].verdict = TrashAuditVerdict::NeedsReview;
+                    report.entries[entry_idx].reason =
+                        "삭제 직전 재조회 결과 매칭 보관본이 오프라인(손상) 상태여서 자동 삭제를 보류했습니다"
+                            .to_string();
+                    state.processed_files.fetch_add(1, Ordering::SeqCst);
                 }
                 Ok(_) => {
                     skipped_reverify += 1;
@@ -2118,14 +2241,25 @@ mod tests {
         };
 
         let dup_sim = VisualSimilarity {
-            dhash_distance: 22,
-            rgb_correlation: 0.50,
-            color_mae: 0.25,
-            chroma_mae: 0.20,
-            max_patch_chroma_mae: 0.25,
-            max_patch_mae: 0.30,
-            p98_luma_diff: 0.50,
+            dhash_distance: 16,
+            rgb_correlation: 0.75,
+            color_mae: 0.08,
+            chroma_mae: 0.08,
+            max_patch_chroma_mae: 0.15,
+            max_patch_mae: 0.15,
+            p98_luma_diff: 0.25,
             aspect_ratio_diff: 0.0,
+            low_variance_warning: false,
+        };
+        let unrelated_dup_sim = VisualSimilarity {
+            dhash_distance: 18,
+            rgb_correlation: 0.457,
+            color_mae: 0.20,
+            chroma_mae: 0.055,
+            max_patch_chroma_mae: 0.25,
+            max_patch_mae: 0.566,
+            p98_luma_diff: 0.698,
+            aspect_ratio_diff: 0.052,
             low_variance_warning: false,
         };
         let smart_sim = VisualSimilarity {
@@ -2146,6 +2280,12 @@ mod tests {
             dup_sim,
             true,
         );
+        let (v_unrelated_dup, reason_unrelated) = classify_candidate_match(
+            &trashed,
+            &TrashAuditAssetSummary::from_active_meta(&dup_meta),
+            unrelated_dup_sim,
+            true,
+        );
         let (v_smart, _) = classify_candidate_match(
             &trashed,
             &TrashAuditAssetSummary::from_active_meta(&smart_meta),
@@ -2154,6 +2294,12 @@ mod tests {
         );
         assert_eq!(v_dup, TrashAuditVerdict::NeedsReview);
         assert!(reason_dup.contains("duplicateId"));
+        assert_eq!(
+            v_unrelated_dup,
+            TrashAuditVerdict::NoMatch,
+            "visually unrelated duplicateId member must fall through to NoMatch, got {}",
+            reason_unrelated
+        );
         assert_eq!(v_smart, TrashAuditVerdict::NoMatch);
         assert!(is_better_candidate_match(
             v_dup,
@@ -2163,6 +2309,138 @@ mod tests {
             &smart_sim,
             &smart_meta
         ));
+
+        // Independent boundary checks for DUP_ID_REVIEW_MAX_DHASH_DISTANCE (16) and
+        // DUP_ID_REVIEW_MIN_RGB_CORRELATION (0.70):
+        // 1. dHash == 16 alone passes even with low correlation (0.60)
+        let dhash_edge_pass = VisualSimilarity {
+            dhash_distance: 16,
+            rgb_correlation: 0.60,
+            ..unrelated_dup_sim
+        };
+        assert_eq!(
+            classify_candidate_match(
+                &trashed,
+                &TrashAuditAssetSummary::from_active_meta(&dup_meta),
+                dhash_edge_pass,
+                true,
+            )
+            .0,
+            TrashAuditVerdict::NeedsReview
+        );
+        // 2. rgb_correlation == 0.70 alone passes even with dHash == 18
+        let corr_edge_pass = VisualSimilarity {
+            dhash_distance: 18,
+            rgb_correlation: 0.70,
+            ..unrelated_dup_sim
+        };
+        assert_eq!(
+            classify_candidate_match(
+                &trashed,
+                &TrashAuditAssetSummary::from_active_meta(&dup_meta),
+                corr_edge_pass,
+                true,
+            )
+            .0,
+            TrashAuditVerdict::NeedsReview
+        );
+        // 3. Just outside both bounds (dHash == 17, corr == 0.69) -> NoMatch
+        let both_just_outside = VisualSimilarity {
+            dhash_distance: 17,
+            rgb_correlation: 0.69,
+            ..unrelated_dup_sim
+        };
+        assert_eq!(
+            classify_candidate_match(
+                &trashed,
+                &TrashAuditAssetSummary::from_active_meta(&dup_meta),
+                both_just_outside,
+                true,
+            )
+            .0,
+            TrashAuditVerdict::NoMatch
+        );
+    }
+
+    #[test]
+    fn test_prioritize_duplicate_id_candidates_ranks_stem_and_time_first() {
+        let mut active_index = ActiveImageIndex::new();
+        let make_meta = |id: &str, name: &str, epoch: Option<i64>, w: i64, h: i64| ActiveImageMeta {
+            id: id.to_string(),
+            original_file_name: name.to_string(),
+            width: Some(w),
+            height: Some(h),
+            file_size: Some(1_000_000),
+            capture_time: None,
+            exif_capture_time: None,
+            has_camera_exif: false,
+            capture_epoch: epoch,
+            duplicate_id: Some("mega-dup".to_string()),
+            format_tier: 1,
+        };
+
+        // Insert 8 unrelated earlier members into the same mega-group
+        for i in 0..8 {
+            active_index.insert(make_meta(
+                &format!("noise-{}", i),
+                &format!("SMS_capture_{}.png", i),
+                Some(1_700_000_000 + (i as i64) * 3600),
+                1080,
+                2340,
+            ));
+        }
+        // Insert a closer-time different-stem member and an exact-stem member near the end
+        active_index.insert(make_meta(
+            "close-time",
+            "Screenshot_other.png",
+            Some(1_710_000_005),
+            1080,
+            1920,
+        ));
+        active_index.insert(make_meta(
+            "exact-stem",
+            "KakaoTalk_20240301_120000.jpg",
+            Some(1_710_000_000),
+            1080,
+            1920,
+        ));
+
+        let ids = active_index.by_duplicate_id.get("mega-dup").unwrap();
+        let prioritized = prioritize_duplicate_id_candidates(
+            ids,
+            &active_index,
+            "trashed-target",
+            "kakaotalk_20240301_120000",
+            Some(1_710_000_000),
+            Some(1080.0 / 1920.0),
+        );
+
+        assert_eq!(prioritized.len(), 10);
+        assert_eq!(prioritized[0].id, "exact-stem");
+        assert_eq!(prioritized[1].id, "close-time");
+        let initial_dup_slots = prioritized.len().min(MAX_DUPLICATE_ID_INITIAL_CANDIDATES);
+        assert_eq!(initial_dup_slots, 3);
+        assert!(MAX_CANDIDATES_PER_TRASHED - initial_dup_slots >= 5);
+
+        // Extreme epochs (i64::MIN / i64::MAX) and NaN aspect ratio must never panic or outrank valid matches
+        active_index.insert(make_meta(
+            "extreme-epoch",
+            "Extreme.png",
+            Some(i64::MIN),
+            1080,
+            1920,
+        ));
+        let ids_extreme = active_index.by_duplicate_id.get("mega-dup").unwrap();
+        let prioritized_extreme = prioritize_duplicate_id_candidates(
+            ids_extreme,
+            &active_index,
+            "trashed-target",
+            "kakaotalk_20240301_120000",
+            Some(i64::MAX),
+            Some(f64::NAN),
+        );
+        assert_eq!(prioritized_extreme.len(), 11);
+        assert_eq!(prioritized_extreme[0].id, "exact-stem");
     }
 
     fn make_text_screenshot(w: u32, h: u32, variant_line_text: bool) -> RgbImage {
@@ -2618,5 +2896,14 @@ mod tests {
         let parsed_v2: TrashAuditReport = serde_json::from_str(&v2_json).unwrap();
         assert_eq!(parsed_v2.policy_version, 2);
         assert!(parsed_v2.policy_version < TRASH_AUDIT_POLICY_VERSION);
+
+        let v3_json = legacy_json.replacen(
+            "\"immich_url\": \"http://localhost:2283\",",
+            "\"immich_url\": \"http://localhost:2283\",\n            \"policy_version\": 3,",
+            1,
+        );
+        let parsed_v3: TrashAuditReport = serde_json::from_str(&v3_json).unwrap();
+        assert_eq!(parsed_v3.policy_version, 3);
+        assert!(parsed_v3.policy_version < TRASH_AUDIT_POLICY_VERSION);
     }
 }
