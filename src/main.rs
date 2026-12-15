@@ -5,7 +5,8 @@ use mybox_immich_sync::config::AppConfig;
 use mybox_immich_sync::db::CheckpointDB;
 use mybox_immich_sync::pipeline::{
     run_merge_immich_duplicates_with_limit, run_move_immich_album_to_nextcloud_with_limit,
-    run_repair_nextcloud_anomalies_with_limit, spawn_auto_sync_scheduler, SyncPipeline,
+    run_repair_nextcloud_anomalies_with_limit, run_stack_immich_bursts_with_limit,
+    spawn_auto_sync_scheduler, SyncPipeline,
 };
 use mybox_immich_sync::state::AppState;
 use mybox_immich_sync::takeout_reconcile::run_takeout_reconcile_with_options;
@@ -69,11 +70,13 @@ enum Commands {
     Repair {
         #[arg(long, default_value = "to-nextcloud")]
         album: String,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, group = "repair_mode")]
         merge_duplicates: bool,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, group = "repair_mode")]
+        stack_bursts: bool,
+        #[arg(long, default_value_t = false, group = "repair_mode")]
         audit_trash: bool,
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, group = "repair_mode")]
         reconcile_takeout: bool,
         #[arg(long, default_value_t = false, requires = "reconcile_takeout")]
         ignore_merged_winners: bool,
@@ -217,6 +220,7 @@ async fn main() -> Result<()> {
         Commands::Repair {
             album,
             merge_duplicates,
+            stack_bursts,
             audit_trash,
             reconcile_takeout,
             ignore_merged_winners,
@@ -227,6 +231,8 @@ async fn main() -> Result<()> {
                 ("repair:takeout_reconcile", "takeout")
             } else if audit_trash {
                 ("repair:audit_trash", "repair")
+            } else if stack_bursts {
+                ("repair:immich_burst_stack", "repair")
             } else if merge_duplicates {
                 ("repair:immich_duplicates", "repair")
             } else {
@@ -263,6 +269,18 @@ async fn main() -> Result<()> {
                             format!(
                                 "Immich trash reverse-audit (dry_run={}) completed: count={}",
                                 dry_run, count
+                            ),
+                        )
+                    })
+            } else if stack_bursts {
+                run_stack_immich_bursts_with_limit(state.clone(), cfg, dry_run, limit)
+                    .await
+                    .map(|stacked| {
+                        (
+                            stacked,
+                            format!(
+                                "Burst auto-stack (dry_run={}) completed: count={}",
+                                dry_run, stacked
                             ),
                         )
                     })
@@ -324,4 +342,37 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_repair_mode_flags_are_mutually_exclusive() {
+        let conflict = Cli::try_parse_from([
+            "mybox-sync",
+            "repair",
+            "--merge-duplicates",
+            "--stack-bursts",
+        ]);
+        assert!(
+            conflict.is_err(),
+            "mutually exclusive repair mode flags must be rejected"
+        );
+
+        let valid = Cli::try_parse_from(["mybox-sync", "repair", "--stack-bursts", "--dry-run"])
+            .expect("--stack-bursts --dry-run should parse");
+        match valid.command {
+            Some(Commands::Repair {
+                stack_bursts,
+                dry_run,
+                ..
+            }) => {
+                assert!(stack_bursts);
+                assert!(dry_run);
+            }
+            other => panic!("unexpected command: {:?}", other),
+        }
+    }
 }

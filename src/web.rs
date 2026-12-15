@@ -8,7 +8,7 @@ use crate::pipeline::{
     build_source_provider, build_target_providers, run_merge_immich_duplicates_with_limit,
     run_move_immich_album_to_nextcloud_with_limit, run_repair_immich_broken_assets_with_limit,
     run_repair_nextcloud_anomalies_with_limit, run_restore_immich_trashed_movs_with_limit,
-    run_stage_gdrive_to_immich_album_with_limit, SyncPipeline,
+    run_stack_immich_bursts_with_limit, run_stage_gdrive_to_immich_album_with_limit, SyncPipeline,
 };
 use crate::router::{SourceType, TargetType};
 use crate::sources::sanitize_filename;
@@ -1491,6 +1491,7 @@ pub enum RepairMode {
     StageGdriveToAlbum,
     AlbumToNextcloud,
     ImmichDuplicates,
+    ImmichBurstStack,
     ImmichBrokenAssets,
     RestoreTrashedMovs,
     AuditImmichTrash,
@@ -1505,6 +1506,7 @@ impl RepairMode {
             RepairMode::StageGdriveToAlbum => "stage_gdrive_to_album",
             RepairMode::AlbumToNextcloud => "album_to_nextcloud",
             RepairMode::ImmichDuplicates => "immich_duplicates",
+            RepairMode::ImmichBurstStack => "immich_burst_stack",
             RepairMode::ImmichBrokenAssets => "immich_broken_assets",
             RepairMode::RestoreTrashedMovs => "restore_trashed_movs",
             RepairMode::AuditImmichTrash => "audit_trash",
@@ -1554,6 +1556,7 @@ async fn start_repair_job(
         req.mode,
         RepairMode::StageGdriveToAlbum
             | RepairMode::ImmichDuplicates
+            | RepairMode::ImmichBurstStack
             | RepairMode::ImmichBrokenAssets
             | RepairMode::RestoreTrashedMovs
             | RepairMode::AuditImmichTrash
@@ -1652,6 +1655,9 @@ async fn start_repair_job(
             RepairMode::ImmichDuplicates => {
                 run_merge_immich_duplicates_with_limit(state_clone.clone(), cfg, dry_run, limit)
                     .await
+            }
+            RepairMode::ImmichBurstStack => {
+                run_stack_immich_bursts_with_limit(state_clone.clone(), cfg, dry_run, limit).await
             }
             RepairMode::ImmichBrokenAssets => {
                 run_repair_immich_broken_assets_with_limit(state_clone.clone(), cfg, dry_run, limit)
@@ -2194,6 +2200,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp6.status(), StatusCode::BAD_REQUEST);
+
+        // 6b. Check POST /api/jobs/repair rejects immich_burst_stack when Immich is unconfigured
+        let resp6b = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/jobs/repair")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "mode": "immich_burst_stack",
+                            "dry_run": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp6b.status(), StatusCode::BAD_REQUEST);
 
         // 7. Check GET /api/trash-audit/report returns null when no report exists
         let resp7 = app

@@ -62,6 +62,14 @@ const BURST_MIN_SAME_PREFIX_SEC_DIFF_MS: i64 = 1_000;
 const BURST_MAX_MS_TIMESTAMP_DIFF: i64 = 600_000;
 const PLAUSIBLE_MIN_EPOCH_MS: i64 = 315_532_800_000; // 1980-01-01T00:00:00Z
 
+const BURST_STACK_MAX_CAPTURE_DIFF_MS: i64 = 15_000;
+const BURST_STACK_MIN_EXIF_DIFF_MS: i64 = 100;
+const BURST_STACK_MAX_ASPECT_RATIO_DIFF: f64 = 0.03;
+const BURST_STACK_MIN_RGB_CORRELATION: f32 = 0.78;
+const BURST_STACK_MAX_DHASH_DISTANCE: u32 = 18;
+const BURST_STACK_MAX_CHROMA_MAE: f32 = 0.12;
+const BURST_STACK_MAX_COLOR_MAE: f32 = 0.15;
+
 const VIDEO_SAFE_MAX_DHASH_DISTANCE: u32 = 10;
 const VIDEO_SAFE_MIN_RGB_CORRELATION: f32 = 0.90;
 const VIDEO_SAFE_MAX_CHROMA_MAE: f32 = 0.10;
@@ -907,6 +915,269 @@ pub fn detect_burst_metadata_mismatch_with_exif(
     } else {
         Some(format!("연속 촬영(연사) 의심 — {}", signals.join(", ")))
     }
+}
+
+/// Deterministic chronological sort key for burst frame sequencing and stack asset ordering.
+/// Prefers EXIF capture timestamp, then embedded filename capture timestamp, then fallback capture time.
+pub fn burst_frame_sort_key(
+    file_name: &str,
+    exif_capture_iso: Option<&str>,
+    fallback_capture_iso: Option<&str>,
+    asset_id: &str,
+) -> (u8, i64, String, String) {
+    let stem = normalize_filename_stem(file_name);
+    let epoch_ms = exif_capture_iso
+        .and_then(parse_capture_iso_epoch_ms)
+        .or_else(|| parse_filename_capture_timestamp_ms(&stem).map(|(_, ms, _)| ms))
+        .or_else(|| fallback_capture_iso.and_then(parse_capture_iso_epoch_ms));
+
+    let name_lower = file_name.trim().to_ascii_lowercase();
+    let id_trimmed = asset_id.trim().to_string();
+    match epoch_ms {
+        Some(ms) => (0, ms, name_lower, id_trimmed),
+        None => (1, i64::MAX, name_lower, id_trimmed),
+    }
+}
+
+/// Builds the ordered `assetIds` payload for `POST /api/stacks`.
+/// Keeps `winner.id` at index `0` (Immich primary/cover asset) and orders remaining assets
+/// chronologically by capture timestamp, then lowercase filename, then asset ID.
+pub fn build_ordered_stack_asset_ids(
+    winner: &ImmichDuplicateAssetDto,
+    losers: &[ImmichDuplicateAssetDto],
+) -> Vec<String> {
+    let mut ordered_losers: Vec<&ImmichDuplicateAssetDto> = losers.iter().collect();
+    ordered_losers.sort_by_key(|l| {
+        burst_frame_sort_key(
+            &l.original_file_name,
+            asset_exif_capture_iso(l).as_deref(),
+            asset_capture_iso(l).as_deref(),
+            &l.id,
+        )
+    });
+
+    let mut ids = Vec::with_capacity(1 + ordered_losers.len());
+    ids.push(winner.id.trim().to_string());
+    for loser in ordered_losers {
+        let clean = loser.id.trim();
+        if !clean.is_empty() && !ids.iter().any(|existing| existing == clean) {
+            ids.push(clean.to_string());
+        }
+    }
+    ids
+}
+
+/// Tighter metadata continuity check used specifically for classifying burst sequences.
+/// Enforces a hard 15s upper bound on comparable EXIF capture deltas so shots taken minutes apart
+/// are never auto-grouped into a burst stack even if filenames happen to be sequential.
+fn detect_tight_burst_pair_metadata(
+    name_a: &str,
+    exif_capture_iso_a: Option<&str>,
+    has_camera_exif_a: bool,
+    name_b: &str,
+    exif_capture_iso_b: Option<&str>,
+    has_camera_exif_b: bool,
+) -> Option<String> {
+    let stem_a = normalize_filename_stem(name_a);
+    let stem_b = normalize_filename_stem(name_b);
+    let same_unique_stem = !stem_a.is_empty() && stem_a == stem_b && is_unique_asset_stem(&stem_a);
+    if same_unique_stem {
+        return None;
+    }
+
+    let exif_diff_ms = if has_camera_exif_a == has_camera_exif_b {
+        if let (Some(iso_a), Some(iso_b)) = (exif_capture_iso_a, exif_capture_iso_b) {
+            if let (Some(ms_a), Some(ms_b)) = (
+                parse_capture_iso_epoch_ms(iso_a),
+                parse_capture_iso_epoch_ms(iso_b),
+            ) {
+                Some((ms_a - ms_b).abs())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if exif_diff_ms.is_some_and(|d| d > BURST_STACK_MAX_CAPTURE_DIFF_MS) {
+        return None;
+    }
+
+    let mut signals: Vec<String> = Vec::new();
+    if let Some(diff_ms) = exif_diff_ms {
+        if (BURST_STACK_MIN_EXIF_DIFF_MS..=BURST_STACK_MAX_CAPTURE_DIFF_MS).contains(&diff_ms) {
+            signals.push(format!("촬영시각 {:.1}초 간격", diff_ms as f64 / 1000.0));
+        }
+    }
+
+    if !stem_a.is_empty() && !stem_b.is_empty() && stem_a != stem_b {
+        let mut pushed_filename_ts = false;
+        if let (Some((pref_a, ms_a, has_ms_a)), Some((pref_b, ms_b, has_ms_b))) = (
+            parse_filename_capture_timestamp_ms(&stem_a),
+            parse_filename_capture_timestamp_ms(&stem_b),
+        ) {
+            let diff_ms = (ms_a - ms_b).abs();
+            // Hard upper bound on filename capture timestamps as well so BURST tokens cannot
+            // bypass the 15s limit when EXIF is absent or asymmetric.
+            if diff_ms > BURST_STACK_MAX_CAPTURE_DIFF_MS {
+                return None;
+            }
+            let min_diff_ms = if has_ms_a && has_ms_b {
+                BURST_MIN_MS_TIMESTAMP_DIFF
+            } else if pref_a == pref_b {
+                BURST_MIN_SAME_PREFIX_SEC_DIFF_MS
+            } else {
+                BURST_STACK_MIN_EXIF_DIFF_MS
+            };
+            if (min_diff_ms..=BURST_STACK_MAX_CAPTURE_DIFF_MS).contains(&diff_ms) {
+                signals.push(format!(
+                    "파일명 촬영시각 {:.2}초 간격 ({} ↔ {})",
+                    diff_ms as f64 / 1000.0,
+                    name_a.trim(),
+                    name_b.trim()
+                ));
+                pushed_filename_ts = true;
+            }
+        }
+
+        if !pushed_filename_ts {
+            if let (Some((pref_a, num_a, _)), Some((pref_b, num_b, _))) = (
+                split_trailing_counter(&stem_a),
+                split_trailing_counter(&stem_b),
+            ) {
+                if pref_a == pref_b {
+                    let delta = num_a.abs_diff(num_b);
+                    if (1..=BURST_MAX_FILENAME_SEQ_DELTA).contains(&delta) {
+                        signals.push(format!(
+                            "연번 파일명 ({} ↔ {})",
+                            name_a.trim(),
+                            name_b.trim()
+                        ));
+                    }
+                }
+            }
+        }
+
+        if name_a.to_ascii_lowercase().contains("burst")
+            && name_b.to_ascii_lowercase().contains("burst")
+        {
+            signals.push("BURST 연사 파일명".to_string());
+        }
+    }
+
+    if signals.is_empty() {
+        None
+    } else {
+        Some(signals.join(", "))
+    }
+}
+
+pub struct BurstFrameInput<'a> {
+    pub asset_id: &'a str,
+    pub file_name: &'a str,
+    pub exif_capture_iso: Option<&'a str>,
+    pub fallback_capture_iso: Option<&'a str>,
+    pub has_camera_exif: bool,
+    pub sig: &'a ImageSignature,
+}
+
+/// Evaluates a chronologically ordered sequence of candidate images to determine whether they form
+/// a genuine continuous-shooting (burst) sequence rather than identical copies, cropped/filtered
+/// edits, or unrelated scenes.
+///
+/// Requires ALL adjacent frame pairs `(F[i], F[i+1])` to satisfy:
+/// 1. Tight burst metadata continuity (`<= 15s`, distinct non-copy stems)
+/// 2. Visual non-identity (fails `verify_ultra_strict_burst_override`)
+/// 3. Adjacent-frame scene continuity (`aspect_ratio`, `rgb_correlation`, `dHash`, `chroma_mae`, `color_mae`)
+pub fn evaluate_burst_sequence_candidate(
+    frames: &[BurstFrameInput<'_>],
+    precomputed_hires_sims: &HashMap<(String, String), VisualSimilarity>,
+) -> Option<String> {
+    if frames.len() < 2 {
+        return None;
+    }
+
+    let mut ordered_indices: Vec<usize> = (0..frames.len()).collect();
+    ordered_indices.sort_by_key(|&idx| {
+        let f = &frames[idx];
+        burst_frame_sort_key(
+            f.file_name,
+            f.exif_capture_iso,
+            f.fallback_capture_iso,
+            f.asset_id,
+        )
+    });
+
+    let mut first_meta_signal: Option<String> = None;
+    let mut min_rgb_corr = f32::INFINITY;
+    let mut max_dhash_dist = 0u32;
+    let mut max_p98_diff = 0.0f32;
+    let mut pair_count = 0usize;
+
+    for pair in ordered_indices.windows(2) {
+        let a = &frames[pair[0]];
+        let b = &frames[pair[1]];
+
+        let meta_signal = detect_tight_burst_pair_metadata(
+            a.file_name,
+            a.exif_capture_iso,
+            a.has_camera_exif,
+            b.file_name,
+            b.exif_capture_iso,
+            b.has_camera_exif,
+        )?;
+
+        // Use high-res preview similarity when available (winner<->loser pairs); non-winner
+        // adjacent pairs in 3+ frame bursts evaluate against chunk signatures.
+        let sim = precomputed_hires_sims
+            .get(&(a.asset_id.to_string(), b.asset_id.to_string()))
+            .or_else(|| precomputed_hires_sims.get(&(b.asset_id.to_string(), a.asset_id.to_string())))
+            .cloned()
+            .unwrap_or_else(|| compare_signatures(a.sig, b.sig));
+
+        // Reject if adjacent frames are visually identical copies (should be merged, not stacked)
+        if verify_ultra_strict_burst_override(&sim).is_ok() {
+            return None;
+        }
+
+        // Adjacent-frame scene continuity gate
+        if sim.low_variance_warning
+            || sim.aspect_ratio_diff > BURST_STACK_MAX_ASPECT_RATIO_DIFF
+            || sim.rgb_correlation < BURST_STACK_MIN_RGB_CORRELATION
+            || sim.dhash_distance > BURST_STACK_MAX_DHASH_DISTANCE
+            || sim.chroma_mae > BURST_STACK_MAX_CHROMA_MAE
+            || sim.color_mae > BURST_STACK_MAX_COLOR_MAE
+        {
+            return None;
+        }
+
+        if first_meta_signal.is_none() {
+            first_meta_signal = Some(meta_signal);
+        }
+        if sim.rgb_correlation < min_rgb_corr {
+            min_rgb_corr = sim.rgb_correlation;
+        }
+        if sim.dhash_distance > max_dhash_dist {
+            max_dhash_dist = sim.dhash_distance;
+        }
+        if sim.p98_luma_diff > max_p98_diff {
+            max_p98_diff = sim.p98_luma_diff;
+        }
+        pair_count += 1;
+    }
+
+    let meta_summary = first_meta_signal?;
+    Some(format!(
+        "연속 촬영(연사) 판별 — {} · 인접 {}쌍 연속 유사(최소 유사도 {:.1}%, 최대 dHash {}/64, 최대 상위2%차 {:.1}%)",
+        meta_summary,
+        pair_count,
+        min_rgb_corr.clamp(0.0, 1.0) * 100.0,
+        max_dhash_dist,
+        max_p98_diff * 100.0
+    ))
 }
 
 /// Shared visual safety verifier used by both trash reverse-audit and duplicate smart-merge (#3).
@@ -3714,5 +3985,313 @@ mod tests {
             .expect("boundary aspect ratio identical photo must pass (a -> b)");
         verify_visual_duplicate_pair(&sig_b, &sig_a)
             .expect("boundary aspect ratio identical photo must pass (b -> a)");
+    }
+
+    fn shift_image_horizontal(img: &RgbImage, shift_x: u32) -> RgbImage {
+        let (w, h) = img.dimensions();
+        let mut out = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let src_x = (x + shift_x) % w;
+                out.put_pixel(x, y, *img.get_pixel(src_x, y));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_evaluate_burst_sequence_candidate_accepts_continuous_burst_and_rejects_copies_or_non_bursts() {
+        let frame1 = make_colorful_pattern(160, 120);
+        let frame2 = shift_image_horizontal(&frame1, 3);
+        let frame3 = shift_image_horizontal(&frame1, 6);
+
+        let sig1 = decode_image_signature(&encode_rgb(&frame1, ImageFormat::Png)).unwrap();
+        let sig2 = decode_image_signature(&encode_rgb(&frame2, ImageFormat::Png)).unwrap();
+        let sig3 = decode_image_signature(&encode_rgb(&frame3, ImageFormat::Png)).unwrap();
+
+        // 1. 3-frame continuous burst (chronologically out-of-order input -> sorted internally)
+        let frames_3 = vec![
+            BurstFrameInput {
+                asset_id: "id-3",
+                file_name: "IMG_6371.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:04Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig3,
+            },
+            BurstFrameInput {
+                asset_id: "id-1",
+                file_name: "IMG_6369.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "id-2",
+                file_name: "IMG_6370.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:02Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig2,
+            },
+        ];
+        let verdict = evaluate_burst_sequence_candidate(&frames_3, &HashMap::new())
+            .expect("3-frame continuous burst should be detected");
+        assert!(verdict.contains("연속 촬영(연사) 판별"));
+        assert!(verdict.contains("인접 2쌍"));
+
+        // 2. Identical copy with sequential filename -> MUST be rejected (not a burst)
+        let frames_identical = vec![
+            BurstFrameInput {
+                asset_id: "dup-1",
+                file_name: "IMG_6369.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "dup-2",
+                file_name: "IMG_6370.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:02Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+        ];
+        assert!(
+            evaluate_burst_sequence_candidate(&frames_identical, &HashMap::new()).is_none(),
+            "identical images must not be classified as burst"
+        );
+
+        // 3. Unrelated scene with sequential filename -> rejected
+        let mut inverted = RgbImage::new(160, 120);
+        for (x, y, p) in frame1.enumerate_pixels() {
+            inverted.put_pixel(x, y, Rgb([255 - p[0], 255 - p[1], 255 - p[2]]));
+        }
+        let sig_inv = decode_image_signature(&encode_rgb(&inverted, ImageFormat::Png)).unwrap();
+        let frames_unrelated = vec![
+            BurstFrameInput {
+                asset_id: "unrel-1",
+                file_name: "IMG_6369.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "unrel-2",
+                file_name: "IMG_6370.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:02Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_inv,
+            },
+        ];
+        assert!(
+            evaluate_burst_sequence_candidate(&frames_unrelated, &HashMap::new()).is_none(),
+            "unrelated scenes must not be classified as burst"
+        );
+
+        // 4. Cropped edit (aspect ratio differs > 3%) -> rejected
+        let cropped = make_colorful_pattern(160, 100);
+        let sig_crop = decode_image_signature(&encode_rgb(&cropped, ImageFormat::Png)).unwrap();
+        let frames_crop = vec![
+            BurstFrameInput {
+                asset_id: "crop-1",
+                file_name: "IMG_6369.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "crop-2",
+                file_name: "IMG_6370.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:02Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_crop,
+            },
+        ];
+        assert!(
+            evaluate_burst_sequence_candidate(&frames_crop, &HashMap::new()).is_none(),
+            "aspect-ratio-mismatched edit must not be classified as burst"
+        );
+
+        // 5. Same scene taken > 15s apart (2 minutes) -> rejected even with sequential filenames
+        let frames_far_apart = vec![
+            BurstFrameInput {
+                asset_id: "far-1",
+                file_name: "IMG_6369.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "far-2",
+                file_name: "IMG_6370.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:02:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig2,
+            },
+        ];
+        assert!(
+            evaluate_burst_sequence_candidate(&frames_far_apart, &HashMap::new()).is_none(),
+            "shots taken >15s apart must not be classified as burst"
+        );
+
+        // 6. Subtle burst recognized via precomputed high-res preview similarity
+        let mut hires_sims = HashMap::new();
+        hires_sims.insert(
+            ("hires-1".to_string(), "hires-2".to_string()),
+            VisualSimilarity {
+                dhash_distance: 2,
+                rgb_correlation: 0.991,
+                color_mae: 0.02,
+                chroma_mae: 0.015,
+                max_patch_chroma_mae: 0.03,
+                max_patch_mae: 0.05,
+                p98_luma_diff: 0.11,
+                aspect_ratio_diff: 0.0,
+                low_variance_warning: false,
+            },
+        );
+        let frames_hires = vec![
+            BurstFrameInput {
+                asset_id: "hires-1",
+                file_name: "IMG_6369.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "hires-2",
+                file_name: "IMG_6370.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:01Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+        ];
+        assert!(
+            evaluate_burst_sequence_candidate(&frames_hires, &hires_sims).is_some(),
+            "subtle burst failing ultra-strict hi-res check should be accepted via precomputed_hires_sims"
+        );
+    }
+
+    #[test]
+    fn test_build_ordered_stack_asset_ids_keeps_winner_first_and_sorts_losers_chronologically() {
+        use crate::targets::immich::ImmichExifInfoDto;
+
+        let make = |id: &str, name: &str, iso: Option<&str>| ImmichDuplicateAssetDto {
+            id: id.to_string(),
+            original_file_name: name.to_string(),
+            exif_info: iso.map(|s| ImmichExifInfoDto {
+                date_time_original: Some(s.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let winner = make("winner-best", "IMG_6370.DNG", Some("2025-05-01T10:00:02Z"));
+        let losers = vec![
+            make("loser-late", "IMG_6372.JPG", Some("2025-05-01T10:00:04Z")),
+            make("loser-early", "IMG_6369.JPG", Some("2025-05-01T10:00:00Z")),
+            make("loser-mid", "IMG_6371.JPG", Some("2025-05-01T10:00:03Z")),
+        ];
+
+        let ordered = build_ordered_stack_asset_ids(&winner, &losers);
+        assert_eq!(
+            ordered,
+            vec![
+                "winner-best".to_string(),
+                "loser-early".to_string(),
+                "loser-mid".to_string(),
+                "loser-late".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_burst_metadata_edge_cases_same_second_subsecond_and_burst_token_cap() {
+        let frame1 = make_colorful_pattern(160, 120);
+        let frame2 = shift_image_horizontal(&frame1, 3);
+        let sig1 = decode_image_signature(&encode_rgb(&frame1, ImageFormat::Png)).unwrap();
+        let sig2 = decode_image_signature(&encode_rgb(&frame2, ImageFormat::Png)).unwrap();
+
+        // 1. Same-second timestamped burst with trailing counter (`20250501_100000_001` vs `_002`)
+        let same_sec = vec![
+            BurstFrameInput {
+                asset_id: "ss-1",
+                file_name: "20250501_100000_001.jpg",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "ss-2",
+                file_name: "20250501_100000_002.jpg",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig2,
+            },
+        ];
+        let res_same_sec = evaluate_burst_sequence_candidate(&same_sec, &HashMap::new())
+            .expect("same-second sequential burst should be detected");
+        assert!(res_same_sec.contains("연번 파일명"));
+
+        // 2. Sub-second EXIF burst (`100ms..999ms`) with non-sequential UUID filenames
+        let subsec = vec![
+            BurstFrameInput {
+                asset_id: "sub-1",
+                file_name: "a3f0c8d2-1111-4000-8000-000000000001.jpg",
+                exif_capture_iso: Some("2025-05-01T10:00:00.100Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "sub-2",
+                file_name: "b4e1d9e3-2222-4000-8000-000000000002.jpg",
+                exif_capture_iso: Some("2025-05-01T10:00:00.400Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig2,
+            },
+        ];
+        let res_subsec = evaluate_burst_sequence_candidate(&subsec, &HashMap::new())
+            .expect("sub-second EXIF burst should be detected");
+        assert!(res_subsec.contains("촬영시각 0.3초 간격"));
+
+        // 3. `BURST` filename pair 5 minutes apart without EXIF must still be rejected by 15s filename timestamp cap
+        let burst_far = vec![
+            BurstFrameInput {
+                asset_id: "bf-1",
+                file_name: "20250501_100000_BURST01.jpg",
+                exif_capture_iso: None,
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "bf-2",
+                file_name: "20250501_100500_BURST01.jpg",
+                exif_capture_iso: None,
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig2,
+            },
+        ];
+        assert!(
+            evaluate_burst_sequence_candidate(&burst_far, &HashMap::new()).is_none(),
+            "BURST token must not bypass 15s filename timestamp cap"
+        );
     }
 }

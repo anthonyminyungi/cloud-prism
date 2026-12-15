@@ -50,7 +50,8 @@ TrueNAS SCALE 환경에 최적화된 **멀티 클라우드(네이버 MYBOX · Go
 3. **Immich 중복 사진 스마트 병합 (`immich_duplicates`) + 비교 리포트 모달**
    - 포맷 등급(`RAW > HEIC > PNG > JPG`)과 해상도(5% 이내 동등) 기준으로 최적 원본(Winner)을 보호하고, 품질·EXIF가 동등하고 용량 차이가 5% 이내인 경우 아이폰 원본 파일명(`IMG_1234.*`)을 우선 유지합니다. 촬영일·앨범·GPS·태그·설명·라이브포토 메타데이터를 통합한 뒤 패자(Loser)를 휴지통으로 이동합니다.
    - **다중 시각·안전 가드**: 연사 메타데이터 가드(촬영시각·연번 파일명), 0-시프트 8×8 국소 패치(`128×128`), 상위 2% 미세 변화(`p98_luma_diff`), 2차 고해상도 프리뷰 정밀 비교, 동영상 재생시간/썸네일 Fail-Closed, 스택 보호 가드를 통과한 항목만 자동 병합합니다.
-   - 보류된 그룹은 **비교 리포트 모달**(`/data/duplicate_merge_report.json`)에서 썸네일을 좌우 비교한 뒤 단건 수동 병합하거나 Immich 중복 해제할 수 있습니다.
+   - 보류된 그룹은 **비교 리포트 모달**(`/data/duplicate_merge_report.json`)에서 썸네일을 좌우 비교한 뒤 단건 수동 병합·스택 묶기하거나 Immich 중복 해제할 수 있습니다.
+   - **연사(연속 촬영) 자동 판별 및 Immich 스택 묶기 (`immich_burst_stack`)**: 촬영시각·연번 연속성(15초 이내), 비동일성(미세 변화), 인접 프레임 시각 유사성을 모두 만족하는 연속 촬영 그룹은 `연사 후보`로 분류됩니다. 비교 모달에서 단건 **`[스택으로 묶기]`** 또는 **`[연사 일괄 스택]`** 실행 시 기존 Winner를 대표(커버)로 하고 시간순 정렬해 `POST /api/stacks`로 묶은 뒤 Immich 중복 목록에서 해제합니다.
    - **비공식 Opt-in 아이폰 파일명 DB 직접 흡수 (`enable_immich_db_rename`)**: Immich 공식 API가 `originalFileName` 수정을 지원하지 않으므로, `[연동 설정]`의 Immich 카드 하단 **비공식 · 실험적** 섹션에서 PostgreSQL 연결 URL을 등록하고 권한·Immich API `(id, checksum)` 일치 검증을 통과한 경우에만 검증 통과 패자의 `IMG_<4~5자리>` stem을 Winner 확장자 그대로 DB `originalFileName`에 흡수합니다.
      - DB가 미확인 또는 접근 불가 상태면 3단계 Dry-run/병합 실행 버튼이 사전 차단되며(DB를 쓰지 않는 단건 `Immich 중복 해제`는 항상 허용), 컨테이너 재시작 후에는 자동 검증 또는 `[저장 및 DB 수정 권한 확인]` 통과 시 재활성화됩니다.
      - TrueNAS SCALE Docker 내부망 연결 시 보통 `?sslmode=disable`이 필요하며, CLI(`mybox-sync repair --merge-duplicates`)는 `ENABLE_IMMICH_DB_RENAME=true` 및 `IMMICH_DB_URL` 환경변수로 제어합니다.
@@ -137,6 +138,8 @@ mybox-sync status --source mybox
 # 사후 보정 및 역검증 작업
 mybox-sync repair --album to-nextcloud                      # Nextcloud 이상 파일 복구 + 앨범 핀포인트 이동
 mybox-sync repair --merge-duplicates --dry-run              # Immich 중복 스마트 병합 미리보기
+mybox-sync repair --stack-bursts --dry-run                  # Immich 연사 후보 분석 미리보기
+mybox-sync repair --stack-bursts                            # Immich 연사 후보 일괄 스택 및 중복 해제
 mybox-sync repair --audit-trash --dry-run                   # Immich 휴지통 중복 패자 역검증 스캔
 mybox-sync repair --reconcile-takeout --dry-run             # Takeout ZIP 누락 점검 미리보기
 ```
@@ -153,7 +156,7 @@ mybox-sync repair --reconcile-takeout --dry-run             # Takeout ZIP 누락
 | `GET /api/logs`, `GET /api/job-runs` | 영구 저장된 이벤트 로그(레벨·run_id 필터) 및 작업 실행 이력 조회 |
 | `POST /api/settings`, `POST /api/connections/test` | 설정 영구 저장 및 서비스 연결 테스트 |
 | `POST /api/jobs/start`, `POST /api/jobs/stop`, `POST /api/jobs/retry-failed` | 스캔/동기화/삭제 작업 제어 및 실패 항목 재시도 |
-| `POST /api/jobs/repair` | 사후 보정 작업 실행 (`anomalies`, `stage_gdrive_to_album`, `album_to_nextcloud`, `immich_duplicates`, `immich_broken_assets`, `restore_trashed_movs`, `audit_immich_trash`, `takeout_reconcile`, `all`) |
+| `POST /api/jobs/repair` | 사후 보정 작업 실행 (`anomalies`, `stage_gdrive_to_album`, `album_to_nextcloud`, `immich_duplicates`, `immich_burst_stack`, `immich_broken_assets`, `restore_trashed_movs`, `audit_immich_trash`, `takeout_reconcile`, `all`) |
 | `GET /api/duplicate-merge/report`, `POST /api/duplicate-merge/action` | Immich 중복 병합 비교 리포트 조회 및 단건 병합/중복 해제 |
 | `GET /api/trash-audit/report`, `POST /api/trash-audit/action` | Immich 휴지통 역검증 리포트 조회 및 단건 영구 삭제/복원 |
 | `GET /api/immich/thumbnail/:asset_id` | 비교 모달용 Immich 썸네일 보안 프록시 |

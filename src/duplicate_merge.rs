@@ -8,8 +8,10 @@ use crate::pipeline::{
 use crate::state::{AppState, JobState, LogLevel};
 use crate::targets::immich::{
     asset_capture_iso, asset_stack_id, evaluate_duplicate_group, normalized_asset_media_kind,
-    parse_immich_duration_secs, DuplicateGroupEvaluation, ImmichDuplicateAssetDto, ImmichTarget,
+    parse_immich_duration_secs, DuplicateGroupEvaluation, ImmichCreatedStackDto,
+    ImmichDuplicateAssetDto, ImmichDuplicateGroupDto, ImmichTarget,
 };
+use crate::trash_audit::build_ordered_stack_asset_ids;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -30,6 +32,7 @@ pub enum DuplicateMergeResolution {
     Pending,
     PartiallyMerged,
     Merged,
+    Stacked,
     Dismissed,
 }
 
@@ -96,6 +99,14 @@ pub struct DuplicateMergeGroupEntry {
     pub target_file_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renamed_from: Option<String>,
+    #[serde(default)]
+    pub burst_candidate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stacked_id: Option<String>,
+    #[serde(default)]
+    pub stack_dismiss_failed: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,6 +120,12 @@ pub struct DuplicateMergeSummary {
     pub dismissed_groups: u64,
     pub trashed_assets: u64,
     pub held_back_losers: u64,
+    #[serde(default)]
+    pub burst_candidate_groups: u64,
+    #[serde(default)]
+    pub pending_burst_groups: u64,
+    #[serde(default)]
+    pub stacked_groups: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,12 +147,24 @@ impl DuplicateMergeReport {
         let mut dismissed_groups = 0u64;
         let mut trashed_assets = 0u64;
         let mut held_back_losers = 0u64;
+        let mut burst_candidate_groups = 0u64;
+        let mut pending_burst_groups = 0u64;
+        let mut stacked_groups = 0u64;
 
         for entry in &self.entries {
             match entry.verdict {
                 DuplicateMergeVerdict::ReadyToMerge => ready_groups += 1,
                 DuplicateMergeVerdict::PartialHold => partial_hold_groups += 1,
                 DuplicateMergeVerdict::HeldBack => held_back_groups += 1,
+            }
+            if entry.burst_candidate {
+                burst_candidate_groups += 1;
+                if matches!(
+                    entry.resolution,
+                    DuplicateMergeResolution::Pending | DuplicateMergeResolution::PartiallyMerged
+                ) {
+                    pending_burst_groups += 1;
+                }
             }
             match entry.resolution {
                 DuplicateMergeResolution::Pending => pending_groups += 1,
@@ -152,9 +181,19 @@ impl DuplicateMergeReport {
                         entry.losers.iter().filter(|l| l.verified).count() as u64
                     };
                 }
-                DuplicateMergeResolution::Dismissed => dismissed_groups += 1,
+                DuplicateMergeResolution::Stacked => {
+                    stacked_groups += 1;
+                    trashed_assets += entry.losers.iter().filter(|l| l.trashed).count() as u64;
+                }
+                DuplicateMergeResolution::Dismissed => {
+                    dismissed_groups += 1;
+                    trashed_assets += entry.losers.iter().filter(|l| l.trashed).count() as u64;
+                }
             }
-            if entry.resolution != DuplicateMergeResolution::Dismissed {
+            if !matches!(
+                entry.resolution,
+                DuplicateMergeResolution::Dismissed | DuplicateMergeResolution::Stacked
+            ) {
                 held_back_losers += entry
                     .losers
                     .iter()
@@ -173,6 +212,9 @@ impl DuplicateMergeReport {
             dismissed_groups,
             trashed_assets,
             held_back_losers,
+            burst_candidate_groups,
+            pending_burst_groups,
+            stacked_groups,
         };
     }
 }
@@ -200,6 +242,7 @@ pub fn save_duplicate_merge_report(path: &Path, report: &DuplicateMergeReport) -
 #[serde(rename_all = "snake_case")]
 pub enum DuplicateMergeSingleAction {
     Merge,
+    Stack,
     Dismiss,
 }
 
@@ -239,8 +282,8 @@ pub async fn execute_single_duplicate_merge_action(
     let immich_target = build_immich_target(state, &cfg)?;
 
     let db_client = match action {
-        // Dismiss never touches Immich PostgreSQL; allow even if unofficial DB is unavailable.
-        DuplicateMergeSingleAction::Dismiss => None,
+        // Dismiss and Stack never touch Immich PostgreSQL; allow even if unofficial DB is unavailable.
+        DuplicateMergeSingleAction::Dismiss | DuplicateMergeSingleAction::Stack => None,
         DuplicateMergeSingleAction::Merge => {
             preflight_immich_db_client(state, &cfg, &immich_target).await?
         }
@@ -286,6 +329,100 @@ pub async fn execute_single_duplicate_merge_action_with_updater(
     .await
 }
 
+/// Validates safety preconditions (active count, optimistic lock, online status, media kind,
+/// existing stack membership) and groups the group's remaining assets into an Immich stack,
+/// then dismisses the Immich duplicate group.
+pub(crate) async fn stack_verified_duplicate_group(
+    immich_target: &ImmichTarget,
+    group: &ImmichDuplicateGroupDto,
+    expected_winner_id: Option<&str>,
+    expected_loser_ids: Option<&[String]>,
+) -> Result<(ImmichCreatedStackDto, Option<String>)> {
+    let clean_id = group.duplicate_id.trim();
+    let DuplicateGroupEvaluation::Merge(plan) = evaluate_duplicate_group(group) else {
+        return Err(anyhow!(
+            "해당 중복 그룹({})에 스택으로 묶을 활성 자산이 2개 미만입니다.",
+            clean_id
+        ));
+    };
+
+    if let Some(exp_w) = expected_winner_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if plan.winner.id != exp_w {
+            return Err(anyhow!(
+                "리포트 생성 이후 Immich 중복 그룹({})의 대표(Winner)가 변경되어 안전을 위해 중단했습니다. 리포트를 새로고침하세요.",
+                clean_id
+            ));
+        }
+    }
+
+    if let Some(exp_losers) = expected_loser_ids {
+        let expected_set: HashSet<&str> = exp_losers
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let actual_set: HashSet<&str> = plan.losers.iter().map(|l| l.id.trim()).collect();
+        if expected_set != actual_set {
+            return Err(anyhow!(
+                "리포트 생성 이후 Immich 중복 그룹({})의 구성 자산이 변경되어 안전을 위해 중단했습니다. 리포트를 새로고침하세요.",
+                clean_id
+            ));
+        }
+    }
+
+    if plan.winner.is_offline {
+        return Err(anyhow!(
+            "대표 자산({})이 오프라인(손상) 상태여서 스택 생성을 차단했습니다.",
+            plan.winner.original_file_name
+        ));
+    }
+    if let Some(offline_loser) = plan.losers.iter().find(|l| l.is_offline) {
+        return Err(anyhow!(
+            "구성 자산({})이 오프라인(손상) 상태여서 스택 생성을 차단했습니다.",
+            offline_loser.original_file_name
+        ));
+    }
+
+    let winner_kind = normalized_asset_media_kind(&plan.winner);
+    if let Some(mismatch_loser) = plan
+        .losers
+        .iter()
+        .find(|l| normalized_asset_media_kind(l) != winner_kind)
+    {
+        return Err(anyhow!(
+            "미디어 타입 불일치({} vs {})로 스택 생성을 차단했습니다.",
+            plan.winner.original_file_name,
+            mismatch_loser.original_file_name
+        ));
+    }
+
+    if let Some(existing_stack) = asset_stack_id(&plan.winner) {
+        return Err(anyhow!(
+            "대표 자산({})이 이미 다른 Immich 스택({})에 소속되어 있어 기존 스택 보호를 위해 차단했습니다.",
+            plan.winner.original_file_name,
+            existing_stack
+        ));
+    }
+    if let Some(stacked_loser) = plan.losers.iter().find(|l| asset_stack_id(l).is_some()) {
+        return Err(anyhow!(
+            "자산({})이 이미 다른 Immich 스택({})에 소속되어 있어 기존 스택 보호를 위해 차단했습니다.",
+            stacked_loser.original_file_name,
+            asset_stack_id(stacked_loser).unwrap_or("-")
+        ));
+    }
+
+    let asset_ids = build_ordered_stack_asset_ids(&plan.winner, &plan.losers);
+    let created = immich_target.create_stack(&asset_ids).await?;
+    let dismiss_warn = match immich_target.dismiss_duplicate_group(clean_id).await {
+        Ok(()) => None,
+        Err(err) => Some(format!(
+            "스택은 생성되었으나({}) Immich 중복 해제 실패: {}",
+            created.id, err
+        )),
+    };
+    Ok((created, dismiss_warn))
+}
+
 async fn execute_single_duplicate_merge_action_with_target(
     state: &Arc<AppState>,
     cfg: &AppConfig,
@@ -297,10 +434,47 @@ async fn execute_single_duplicate_merge_action_with_target(
     filename_updater: Option<&dyn ImmichFilenameUpdater>,
 ) -> Result<DuplicateMergeSingleActionResult> {
     let clean_id = duplicate_id.trim();
-    let (new_resolution, renamed_to) = match action {
+    let (new_resolution, renamed_to, created_stack_id, stack_dismiss_warn) = match action {
         DuplicateMergeSingleAction::Dismiss => {
             immich_target.dismiss_duplicate_group(clean_id).await?;
-            (DuplicateMergeResolution::Dismissed, None)
+            (DuplicateMergeResolution::Dismissed, None, None, None)
+        }
+        DuplicateMergeSingleAction::Stack => {
+            let groups = immich_target.get_duplicates().await?;
+            let group = groups
+                .into_iter()
+                .find(|g| g.duplicate_id.trim() == clean_id)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Immich에서 해당 중복 그룹({})을 찾을 수 없습니다 (이미 병합·스택 또는 해제되었을 수 있습니다).",
+                        clean_id
+                    )
+                })?;
+
+            let (created, dismiss_warn) = stack_verified_duplicate_group(
+                immich_target,
+                &group,
+                expected_winner_id,
+                expected_loser_ids,
+            )
+            .await?;
+
+            if let Some(ref warn_msg) = dismiss_warn {
+                state
+                    .emit_warn(
+                        "repair",
+                        JobState::Idle,
+                        Some(clean_id.to_string()),
+                        format!("[중복 단건 스택] {}", warn_msg),
+                    )
+                    .await;
+            }
+            (
+                DuplicateMergeResolution::Stacked,
+                None,
+                Some(created.id),
+                dismiss_warn,
+            )
         }
         DuplicateMergeSingleAction::Merge => {
             let groups = immich_target.get_duplicates().await?;
@@ -343,8 +517,7 @@ async fn execute_single_duplicate_merge_action_with_target(
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty())
                     .collect();
-                let actual_set: HashSet<&str> =
-                    plan.losers.iter().map(|l| l.id.trim()).collect();
+                let actual_set: HashSet<&str> = plan.losers.iter().map(|l| l.id.trim()).collect();
                 if expected_set != actual_set {
                     return Err(anyhow!(
                         "리포트 생성 이후 Immich 중복 그룹({})의 구성 자산이 변경되어 안전을 위해 중단했습니다. 리포트를 새로고침하세요.",
@@ -395,10 +568,11 @@ async fn execute_single_duplicate_merge_action_with_target(
                 }
             };
 
-            (DuplicateMergeResolution::Merged, renamed_to)
+            (DuplicateMergeResolution::Merged, renamed_to, None, None)
         }
     };
 
+    let mut final_resolution = new_resolution;
     let mut updated_entry: Option<DuplicateMergeGroupEntry> = None;
     let mut updated_summary: Option<DuplicateMergeSummary> = None;
     let mut report_snapshot: Option<DuplicateMergeReport> = None;
@@ -411,18 +585,43 @@ async fn execute_single_duplicate_merge_action_with_target(
                 .iter_mut()
                 .find(|e| e.duplicate_id.trim() == clean_id)
             {
-                entry.resolution = new_resolution;
-                if new_resolution == DuplicateMergeResolution::Merged {
-                    for loser in &mut entry.losers {
-                        loser.verified = true;
-                        loser.trashed = true;
-                    }
-                    if let Some(ref new_name) = renamed_to {
-                        entry.renamed_from = Some(entry.winner.original_file_name.clone());
-                        entry.winner.original_file_name = new_name.clone();
-                        entry.target_file_name = Some(new_name.clone());
-                    } else if !cfg.enable_immich_db_rename && entry.renamed_from.is_none() {
-                        entry.target_file_name = None;
+                let is_stack_dismiss_retry = action == DuplicateMergeSingleAction::Dismiss
+                    && entry.resolution == DuplicateMergeResolution::Stacked
+                    && entry.stack_dismiss_failed;
+                if is_stack_dismiss_retry {
+                    final_resolution = DuplicateMergeResolution::Stacked;
+                    entry.stack_dismiss_failed = false;
+                    entry.reason = "Immich 스택 생성 및 중복 해제 완료".to_string();
+                } else {
+                    entry.resolution = new_resolution;
+                    if new_resolution == DuplicateMergeResolution::Merged {
+                        entry.stack_dismiss_failed = false;
+                        for loser in &mut entry.losers {
+                            loser.verified = true;
+                            loser.trashed = true;
+                        }
+                        if let Some(ref new_name) = renamed_to {
+                            entry.renamed_from = Some(entry.winner.original_file_name.clone());
+                            entry.winner.original_file_name = new_name.clone();
+                            entry.target_file_name = Some(new_name.clone());
+                        } else if !cfg.enable_immich_db_rename && entry.renamed_from.is_none() {
+                            entry.target_file_name = None;
+                        }
+                    } else if new_resolution == DuplicateMergeResolution::Stacked {
+                        if let Some(ref sid) = created_stack_id {
+                            entry.stacked_id = Some(sid.clone());
+                        }
+                        if entry.renamed_from.is_none() {
+                            entry.target_file_name = None;
+                        }
+                        entry.stack_dismiss_failed = stack_dismiss_warn.is_some();
+                        if let Some(ref warn_msg) = stack_dismiss_warn {
+                            entry.reason = warn_msg.clone();
+                        } else {
+                            entry.reason = "Immich 스택 생성 및 중복 해제 완료".to_string();
+                        }
+                    } else if new_resolution == DuplicateMergeResolution::Dismissed {
+                        entry.stack_dismiss_failed = false;
                     }
                 }
                 updated_entry = Some(entry.clone());
@@ -434,8 +633,7 @@ async fn execute_single_duplicate_merge_action_with_target(
     }
 
     if let Some(ref snapshot) = report_snapshot {
-        if let Err(err) =
-            save_duplicate_merge_report(&cfg.duplicate_merge_report_path(), snapshot)
+        if let Err(err) = save_duplicate_merge_report(&cfg.duplicate_merge_report_path(), snapshot)
         {
             state
                 .emit_detached_log(
@@ -451,6 +649,7 @@ async fn execute_single_duplicate_merge_action_with_target(
 
     let action_label = match action {
         DuplicateMergeSingleAction::Merge => "수동 병합 완료",
+        DuplicateMergeSingleAction::Stack => "스택 묶음 완료",
         DuplicateMergeSingleAction::Dismiss => "Immich 중복 해제 완료",
     };
     state
@@ -466,8 +665,473 @@ async fn execute_single_duplicate_merge_action_with_target(
     Ok(DuplicateMergeSingleActionResult {
         duplicate_id: clean_id.to_string(),
         action,
-        resolution: new_resolution,
+        resolution: final_resolution,
         entry: updated_entry,
         summary: updated_summary,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::CheckpointDB;
+    use serde_json::json;
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn test_legacy_report_deserializes_with_default_burst_fields() {
+        let legacy_json = json!({
+            "generated_at": "2026-01-01T00:00:00Z",
+            "immich_url": "http://localhost:2283",
+            "dry_run": true,
+            "summary": {
+                "total_groups": 1,
+                "ready_groups": 0,
+                "partial_hold_groups": 0,
+                "held_back_groups": 1,
+                "pending_groups": 1,
+                "merged_groups": 0,
+                "dismissed_groups": 0,
+                "trashed_assets": 0,
+                "held_back_losers": 1
+            },
+            "entries": [{
+                "duplicate_id": "dup-legacy",
+                "winner": {
+                    "id": "w1",
+                    "original_file_name": "IMG_0001.HEIC",
+                    "media_kind": "IMAGE",
+                    "width": 4000,
+                    "height": 3000,
+                    "file_size": 1000,
+                    "capture_time": null,
+                    "duration_secs": null,
+                    "is_offline": false,
+                    "stack_id": null
+                },
+                "losers": [{
+                    "asset": {
+                        "id": "l1",
+                        "original_file_name": "IMG_0002.HEIC",
+                        "media_kind": "IMAGE",
+                        "width": 4000,
+                        "height": 3000,
+                        "file_size": 900,
+                        "capture_time": null,
+                        "duration_secs": null,
+                        "is_offline": false,
+                        "stack_id": null
+                    },
+                    "verified": false,
+                    "trashed": false,
+                    "dhash_distance": 5,
+                    "similarity_score": 0.95,
+                    "chroma_mae": 0.02,
+                    "max_patch_chroma_mae": 0.03,
+                    "max_patch_mae": 0.05,
+                    "p98_luma_diff": 0.12,
+                    "aspect_ratio_diff": 0.0,
+                    "reason": "hold"
+                }],
+                "verdict": "held_back",
+                "resolution": "pending",
+                "absorbed_summary": "보류됨",
+                "reason": "hold"
+            }]
+        });
+
+        let mut report: DuplicateMergeReport = serde_json::from_value(legacy_json).unwrap();
+        assert!(!report.entries[0].burst_candidate);
+        assert_eq!(report.entries[0].burst_reason, None);
+        assert_eq!(report.entries[0].stacked_id, None);
+        assert_eq!(report.summary.burst_candidate_groups, 0);
+        assert_eq!(report.summary.pending_burst_groups, 0);
+        assert_eq!(report.summary.stacked_groups, 0);
+        report.recompute_summary();
+        assert_eq!(report.summary.held_back_losers, 1);
+    }
+
+    #[tokio::test]
+    async fn test_single_stack_action_creates_stack_dismisses_dup_and_rejects_existing_stack() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = CheckpointDB::connect(":memory:").await.unwrap();
+        let cfg = AppConfig {
+            db_path: tmp
+                .path()
+                .join("dup_stack.db")
+                .to_str()
+                .unwrap()
+                .to_string(),
+            immich_url: server.uri(),
+            immich_api_key: "test-key".to_string(),
+            enable_immich_db_rename: true,
+            immich_db_url: "postgres://invalid:5432/immich".to_string(),
+            rate_limit_rps: 200.0,
+            ..Default::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+
+        let duplicates_payload = json!([
+            {
+                "duplicateId": "dup-burst-1",
+                "assets": [
+                    {
+                        "id": "asset-early",
+                        "originalFileName": "IMG_6369.JPG",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 4000,
+                            "exifImageHeight": 3000,
+                            "fileSizeInByte": 2000000,
+                            "dateTimeOriginal": "2025-05-01T10:00:00Z"
+                        }
+                    },
+                    {
+                        "id": "asset-winner-dng",
+                        "originalFileName": "IMG_6370.DNG",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 4000,
+                            "exifImageHeight": 3000,
+                            "fileSizeInByte": 15000000,
+                            "dateTimeOriginal": "2025-05-01T10:00:02Z"
+                        }
+                    },
+                    {
+                        "id": "asset-late",
+                        "originalFileName": "IMG_6371.JPG",
+                        "type": "IMAGE",
+                        "exifInfo": {
+                            "exifImageWidth": 4000,
+                            "exifImageHeight": 3000,
+                            "fileSizeInByte": 2100000,
+                            "dateTimeOriginal": "2025-05-01T10:00:04Z"
+                        }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-already-stacked",
+                "assets": [
+                    {
+                        "id": "stacked-w",
+                        "originalFileName": "IMG_7001.JPG",
+                        "type": "IMAGE",
+                        "stack": { "id": "existing-stack-1", "assetCount": 2 },
+                        "exifInfo": { "exifImageWidth": 4000, "exifImageHeight": 3000, "fileSizeInByte": 2000000 }
+                    },
+                    {
+                        "id": "stacked-l",
+                        "originalFileName": "IMG_7002.JPG",
+                        "type": "IMAGE",
+                        "exifInfo": { "exifImageWidth": 4000, "exifImageHeight": 3000, "fileSizeInByte": 1800000 }
+                    }
+                ]
+            }
+        ]);
+
+        Mock::given(method("GET"))
+            .and(path("/api/duplicates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(duplicates_payload))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/stacks"))
+            .and(body_json(json!({
+                "assetIds": ["asset-winner-dng", "asset-early", "asset-late"]
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "new-stack-123",
+                "primaryAssetId": "asset-winner-dng"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/api/duplicates/dup-burst-1"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Seed report so summary recomputes on single action
+        let seeded_report = DuplicateMergeReport {
+            generated_at: "2026-01-01T00:00:00Z".to_string(),
+            immich_url: server.uri(),
+            dry_run: true,
+            summary: DuplicateMergeSummary::default(),
+            entries: vec![DuplicateMergeGroupEntry {
+                duplicate_id: "dup-burst-1".to_string(),
+                winner: DuplicateMergeAssetSummary {
+                    id: "asset-winner-dng".to_string(),
+                    original_file_name: "IMG_6370.DNG".to_string(),
+                    media_kind: "IMAGE".to_string(),
+                    width: Some(4000),
+                    height: Some(3000),
+                    file_size: Some(15_000_000),
+                    capture_time: Some("2025-05-01T10:00:02Z".to_string()),
+                    duration_secs: None,
+                    is_offline: false,
+                    stack_id: None,
+                },
+                losers: vec![],
+                verdict: DuplicateMergeVerdict::HeldBack,
+                resolution: DuplicateMergeResolution::Pending,
+                absorbed_summary: "보류됨".to_string(),
+                reason: "burst".to_string(),
+                target_file_name: None,
+                renamed_from: None,
+                burst_candidate: true,
+                burst_reason: Some("연속 촬영".to_string()),
+                stacked_id: None,
+                stack_dismiss_failed: false,
+            }],
+        };
+        *state.duplicate_merge_report.write().await = Some(seeded_report);
+
+        // Even with enable_immich_db_rename = true and unreachable DB URL, Stack succeeds via official REST API
+        let expected_losers = vec!["asset-early".to_string(), "asset-late".to_string()];
+        let res = execute_single_duplicate_merge_action(
+            &state,
+            "dup-burst-1",
+            DuplicateMergeSingleAction::Stack,
+            Some("asset-winner-dng"),
+            Some(&expected_losers),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.resolution, DuplicateMergeResolution::Stacked);
+        let entry = res.entry.unwrap();
+        assert_eq!(entry.stacked_id.as_deref(), Some("new-stack-123"));
+        let summary = res.summary.unwrap();
+        assert_eq!(summary.stacked_groups, 1);
+        assert_eq!(summary.pending_burst_groups, 0);
+
+        // Existing stack protection must reject dup-already-stacked
+        let err = execute_single_duplicate_merge_action(
+            &state,
+            "dup-already-stacked",
+            DuplicateMergeSingleAction::Stack,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("기존 스택 보호"));
+    }
+
+    #[tokio::test]
+    async fn test_single_stack_partial_dismiss_failure_and_retry_dismiss_preserves_stacked() {
+        let server = MockServer::start().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = CheckpointDB::connect(":memory:").await.unwrap();
+        let cfg = AppConfig {
+            db_path: tmp
+                .path()
+                .join("partial_dismiss.db")
+                .to_str()
+                .unwrap()
+                .to_string(),
+            immich_url: server.uri(),
+            immich_api_key: "test-key".to_string(),
+            rate_limit_rps: 200.0,
+            ..Default::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+
+        Mock::given(method("GET"))
+            .and(path("/api/duplicates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "duplicateId": "dup-partial-dismiss",
+                "assets": [
+                    { "id": "w1", "originalFileName": "IMG_1001.DNG", "type": "IMAGE", "exifInfo": { "fileSizeInByte": 10000000 } },
+                    { "id": "l1", "originalFileName": "IMG_1002.JPG", "type": "IMAGE", "exifInfo": { "fileSizeInByte": 2000000 } }
+                ]
+            }])))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/stacks"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "stack-partial-1",
+                "primaryAssetId": "w1"
+            })))
+            .mount(&server)
+            .await;
+
+        // First DELETE fails with 500
+        Mock::given(method("DELETE"))
+            .and(path("/api/duplicates/dup-partial-dismiss"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("transient db error"))
+            .mount(&server)
+            .await;
+
+        let seeded = DuplicateMergeReport {
+            generated_at: "2026-01-01T00:00:00Z".to_string(),
+            immich_url: server.uri(),
+            dry_run: true,
+            summary: DuplicateMergeSummary::default(),
+            entries: vec![DuplicateMergeGroupEntry {
+                duplicate_id: "dup-partial-dismiss".to_string(),
+                winner: DuplicateMergeAssetSummary {
+                    id: "w1".to_string(),
+                    original_file_name: "IMG_1001.DNG".to_string(),
+                    media_kind: "IMAGE".to_string(),
+                    width: None,
+                    height: None,
+                    file_size: Some(10_000_000),
+                    capture_time: None,
+                    duration_secs: None,
+                    is_offline: false,
+                    stack_id: None,
+                },
+                losers: vec![],
+                verdict: DuplicateMergeVerdict::HeldBack,
+                resolution: DuplicateMergeResolution::Pending,
+                absorbed_summary: "보류됨".to_string(),
+                reason: "burst".to_string(),
+                target_file_name: Some("IMG_1001.DNG".to_string()),
+                renamed_from: None,
+                burst_candidate: true,
+                burst_reason: Some("연속 촬영".to_string()),
+                stacked_id: None,
+                stack_dismiss_failed: false,
+            }],
+        };
+        *state.duplicate_merge_report.write().await = Some(seeded);
+
+        let first = execute_single_duplicate_merge_action(
+            &state,
+            "dup-partial-dismiss",
+            DuplicateMergeSingleAction::Stack,
+            Some("w1"),
+            Some(&["l1".to_string()]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.resolution, DuplicateMergeResolution::Stacked);
+        let e1 = first.entry.unwrap();
+        assert!(e1.stack_dismiss_failed);
+        assert_eq!(e1.stacked_id.as_deref(), Some("stack-partial-1"));
+        assert_eq!(e1.target_file_name, None);
+
+        // Retry Dismiss with 204 -> keeps Stacked resolution and clears stack_dismiss_failed
+        server.reset().await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/duplicates/dup-partial-dismiss"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let retry = execute_single_duplicate_merge_action(
+            &state,
+            "dup-partial-dismiss",
+            DuplicateMergeSingleAction::Dismiss,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(retry.resolution, DuplicateMergeResolution::Stacked);
+        let e2 = retry.entry.unwrap();
+        assert_eq!(e2.resolution, DuplicateMergeResolution::Stacked);
+        assert!(!e2.stack_dismiss_failed);
+        assert_eq!(retry.summary.unwrap().stacked_groups, 1);
+    }
+
+    #[tokio::test]
+    async fn test_stack_verified_duplicate_group_guards_offline_mixed_media_and_optimistic_lock() {
+        let target = ImmichTarget::new(
+            "http://127.0.0.1:9999".to_string(),
+            "test-key".to_string(),
+            RateLimiter::new(50.0, 0),
+        );
+
+        // 1. Offline asset blocked
+        let offline_group = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-offline".to_string(),
+            assets: vec![
+                ImmichDuplicateAssetDto {
+                    id: "w1".to_string(),
+                    original_file_name: "IMG_1.JPG".to_string(),
+                    asset_type: Some("IMAGE".to_string()),
+                    is_offline: true,
+                    ..Default::default()
+                },
+                ImmichDuplicateAssetDto {
+                    id: "l1".to_string(),
+                    original_file_name: "IMG_2.JPG".to_string(),
+                    asset_type: Some("IMAGE".to_string()),
+                    ..Default::default()
+                },
+            ],
+        };
+        let err_off = stack_verified_duplicate_group(&target, &offline_group, None, None)
+            .await
+            .unwrap_err();
+        assert!(err_off.to_string().contains("오프라인"));
+
+        // 2. Mixed media kind (IMAGE + VIDEO) blocked
+        let mixed_group = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-mixed".to_string(),
+            assets: vec![
+                ImmichDuplicateAssetDto {
+                    id: "w1".to_string(),
+                    original_file_name: "IMG_1.JPG".to_string(),
+                    asset_type: Some("IMAGE".to_string()),
+                    ..Default::default()
+                },
+                ImmichDuplicateAssetDto {
+                    id: "v1".to_string(),
+                    original_file_name: "VID_1.MP4".to_string(),
+                    asset_type: Some("VIDEO".to_string()),
+                    ..Default::default()
+                },
+            ],
+        };
+        let err_mix = stack_verified_duplicate_group(&target, &mixed_group, None, None)
+            .await
+            .unwrap_err();
+        assert!(err_mix.to_string().contains("미디어 타입 불일치"));
+
+        // 3. Optimistic lock mismatch on expected_winner_id and expected_loser_ids
+        let normal_group = ImmichDuplicateGroupDto {
+            duplicate_id: "dup-lock".to_string(),
+            assets: vec![
+                ImmichDuplicateAssetDto {
+                    id: "w1".to_string(),
+                    original_file_name: "IMG_1.DNG".to_string(),
+                    asset_type: Some("IMAGE".to_string()),
+                    ..Default::default()
+                },
+                ImmichDuplicateAssetDto {
+                    id: "l1".to_string(),
+                    original_file_name: "IMG_2.JPG".to_string(),
+                    asset_type: Some("IMAGE".to_string()),
+                    ..Default::default()
+                },
+            ],
+        };
+        let err_w = stack_verified_duplicate_group(&target, &normal_group, Some("w-other"), None)
+            .await
+            .unwrap_err();
+        assert!(err_w.to_string().contains("대표(Winner)가 변경"));
+
+        let err_l = stack_verified_duplicate_group(
+            &target,
+            &normal_group,
+            Some("w1"),
+            Some(&["l-other".to_string()]),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_l.to_string().contains("구성 자산이 변경"));
+    }
 }

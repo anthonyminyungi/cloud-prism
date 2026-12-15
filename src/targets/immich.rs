@@ -26,6 +26,7 @@ const ENDPOINT_BULK_CHECK: &str = "/api/assets/bulk-upload-check";
 const ENDPOINT_ASSETS: &str = "/api/assets";
 const ENDPOINT_ALBUMS: &str = "/api/albums";
 const ENDPOINT_DUPLICATES: &str = "/api/duplicates";
+const ENDPOINT_STACKS: &str = "/api/stacks";
 const ENDPOINT_TAGS: &str = "/api/tags";
 const ENDPOINT_SEARCH_METADATA: &str = "/api/search/metadata";
 const ENDPOINT_SEARCH_SMART: &str = "/api/search/smart";
@@ -51,11 +52,7 @@ where
     D: serde::Deserializer<'de>,
 {
     let opt = Option::<Vec<Option<T>>>::deserialize(deserializer)?;
-    Ok(opt
-        .unwrap_or_default()
-        .into_iter()
-        .flatten()
-        .collect())
+    Ok(opt.unwrap_or_default().into_iter().flatten().collect())
 }
 
 fn deserialize_opt_i64_lossy<'de, D>(deserializer: D) -> std::result::Result<Option<i64>, D::Error>
@@ -97,11 +94,7 @@ where
     let v = serde_json::Value::deserialize(deserializer)?;
     Ok(match v {
         serde_json::Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
-        serde_json::Value::String(s) => s
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|f| f.is_finite()),
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
         _ => None,
     })
 }
@@ -391,6 +384,15 @@ pub struct ImmichTagDto {
     pub id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImmichCreatedStackDto {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default)]
+    pub primary_asset_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -911,10 +913,7 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
         .assets
         .iter()
         .filter(|a| {
-            !a.is_trashed
-                && !a.id.trim().is_empty()
-                && !is_hidden_asset(a)
-                && !is_locked_asset(a)
+            !a.is_trashed && !a.id.trim().is_empty() && !is_hidden_asset(a) && !is_locked_asset(a)
         })
         .cloned()
         .collect();
@@ -998,7 +997,8 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
         .map(|(a, qk)| {
             let size = asset_file_size(a);
             let has_thumb = has_non_empty_thumbhash(a);
-            let (peer_max_size, peer_has_thumb) = peer_stats.get(&qk).copied().unwrap_or((0, false));
+            let (peer_max_size, peer_has_thumb) =
+                peer_stats.get(&qk).copied().unwrap_or((0, false));
             // Among peer assets tied on quality/format/EXIF, treat file sizes within 5% of the peer
             // maximum as equivalent so canonical iPhone filenames (`IMG_1234.HEIC`) win over renamed
             // copies with minor metadata-only size drift, without letting heavily recompressed or
@@ -1787,8 +1787,8 @@ impl ImmichTarget {
                 let reader_stream =
                     tokio_util::io::ReaderStream::with_capacity(async_file, IO_STREAM_BUFFER_SIZE);
                 let body = reqwest::Body::wrap_stream(reader_stream);
-                let mut part = Part::stream_with_length(body, file_len)
-                    .file_name(effective_filename.clone());
+                let mut part =
+                    Part::stream_with_length(body, file_len).file_name(effective_filename.clone());
                 if let Some(mime_str) = detected_mime {
                     part = part
                         .mime_str(mime_str)
@@ -2051,10 +2051,7 @@ impl ImmichTarget {
         Ok(album_assets)
     }
 
-    async fn fetch_album_assets_via_search(
-        &self,
-        album_id: &str,
-    ) -> Result<Vec<ImmichAlbumAsset>> {
+    async fn fetch_album_assets_via_search(&self, album_id: &str) -> Result<Vec<ImmichAlbumAsset>> {
         let url = self.endpoint(ENDPOINT_SEARCH_METADATA);
         let mut all_items = Vec::new();
         let mut page: u32 = 1;
@@ -2553,11 +2550,8 @@ impl ImmichTarget {
             ));
         }
 
-        let dto: ImmichFullSearchMetadataResponse = decode_json_response(
-            resp,
-            &format!("Immich Smart Search({})", query_asset_id),
-        )
-        .await?;
+        let dto: ImmichFullSearchMetadataResponse =
+            decode_json_response(resp, &format!("Immich Smart Search({})", query_asset_id)).await?;
         if dto.assets.items.is_empty() {
             Ok(SmartSearchOutcome::UnsupportedOrEmpty)
         } else {
@@ -2738,11 +2732,7 @@ impl ImmichTarget {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "Immich 자산 삭제 실패 (HTTP {}): {}",
-                status,
-                text
-            ));
+            return Err(anyhow!("Immich 자산 삭제 실패 (HTTP {}): {}", status, text));
         }
         Ok(())
     }
@@ -2861,6 +2851,44 @@ impl ImmichTarget {
             ));
         }
         Ok(())
+    }
+
+    /// Creates an Immich asset stack via `POST /api/stacks`.
+    /// The first asset ID in `asset_ids` becomes the stack's primary (cover) asset.
+    pub async fn create_stack(&self, asset_ids: &[String]) -> Result<ImmichCreatedStackDto> {
+        let mut deduped: Vec<String> = Vec::with_capacity(asset_ids.len());
+        let mut seen: HashSet<String> = HashSet::with_capacity(asset_ids.len());
+        for raw_id in asset_ids {
+            let clean = raw_id.trim();
+            if !clean.is_empty() && seen.insert(clean.to_string()) {
+                deduped.push(clean.to_string());
+            }
+        }
+        if deduped.len() < 2 {
+            return Err(anyhow!(
+                "스택으로 묶으려면 최소 2개 이상의 고유 자산 ID가 필요합니다."
+            ));
+        }
+
+        let url = self.endpoint(ENDPOINT_STACKS);
+        let payload = json!({ "assetIds": deduped });
+        let resp = self
+            .limiter
+            .send_with_retry(|| {
+                self.client
+                    .post(&url)
+                    .header(HEADER_API_KEY, &self.api_key)
+                    .json(&payload)
+            })
+            .await?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("Immich 스택 생성 실패 (HTTP {}): {}", status, text));
+        }
+
+        decode_json_response(resp, "Immich 스택 생성").await
     }
 
     pub async fn get_albums_for_asset(&self, asset_id: &str) -> Result<Vec<ImmichAlbumSummaryDto>> {
@@ -3001,7 +3029,9 @@ impl ImmichTarget {
     pub async fn ensure_album_by_name(&self, album_name: &str) -> Result<String> {
         let clean_name = album_name.trim();
         if clean_name.is_empty() {
-            return Err(anyhow!("생성하거나 조회할 Immich 앨범 이름이 비어 있습니다."));
+            return Err(anyhow!(
+                "생성하거나 조회할 Immich 앨범 이름이 비어 있습니다."
+            ));
         }
 
         let target_lower = clean_name.to_lowercase();
@@ -3150,15 +3180,14 @@ impl ImmichTarget {
         for vis in [None, Some("archive")] {
             let mut page: u32 = 1;
             loop {
-                let (items, next_page) = self
-                    .search_trashed_assets_page(page, 500, vis)
-                    .await?;
+                let (items, next_page) = self.search_trashed_assets_page(page, 500, vis).await?;
                 for item in items {
                     if !item.is_trashed || item.id.trim().is_empty() {
                         continue;
                     }
                     if index.ids.insert(item.id.clone()) {
-                        if let Some(sha1) = decode_immich_checksum_to_hex(item.checksum.as_deref()) {
+                        if let Some(sha1) = decode_immich_checksum_to_hex(item.checksum.as_deref())
+                        {
                             index.by_sha1.entry(sha1).or_insert(item);
                         }
                     }
@@ -3700,21 +3729,22 @@ mod tests {
 
     #[test]
     fn test_evaluate_duplicate_group_prefers_iphone_filename_when_identical_or_near_size() {
-        let make_heic = |id: &str, name: &str, size: Option<i64>, thumb: Option<&str>, cam: bool| {
-            ImmichDuplicateAssetDto {
-                id: id.to_string(),
-                original_file_name: name.to_string(),
-                thumbhash: thumb.map(str::to_string),
-                exif_info: Some(ImmichExifInfoDto {
-                    exif_image_width: Some(4032),
-                    exif_image_height: Some(3024),
-                    file_size_in_byte: size,
-                    make: cam.then(|| "Apple".to_string()),
+        let make_heic =
+            |id: &str, name: &str, size: Option<i64>, thumb: Option<&str>, cam: bool| {
+                ImmichDuplicateAssetDto {
+                    id: id.to_string(),
+                    original_file_name: name.to_string(),
+                    thumbhash: thumb.map(str::to_string),
+                    exif_info: Some(ImmichExifInfoDto {
+                        exif_image_width: Some(4032),
+                        exif_image_height: Some(3024),
+                        file_size_in_byte: size,
+                        make: cam.then(|| "Apple".to_string()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            }
-        };
+                }
+            };
 
         // 1. Identical size & quality: iPhone filename wins and absorbs favorite + older timestamp
         let exact_same = ImmichDuplicateGroupDto {
@@ -3776,12 +3806,23 @@ mod tests {
                     }),
                     ..Default::default()
                 },
-                make_heic("renamed-heic", "IMG_9112+1.HEIC", Some(2_000_000), None, false),
-                make_heic("clean-iphone-heic", "IMG_9112.HEIC", Some(1_920_000), None, false),
+                make_heic(
+                    "renamed-heic",
+                    "IMG_9112+1.HEIC",
+                    Some(2_000_000),
+                    None,
+                    false,
+                ),
+                make_heic(
+                    "clean-iphone-heic",
+                    "IMG_9112.HEIC",
+                    Some(1_920_000),
+                    None,
+                    false,
+                ),
             ],
         };
-        let DuplicateGroupEvaluation::Merge(plan_jpg) =
-            evaluate_duplicate_group(&with_bloated_jpg)
+        let DuplicateGroupEvaluation::Merge(plan_jpg) = evaluate_duplicate_group(&with_bloated_jpg)
         else {
             panic!("Expected Merge plan");
         };
@@ -3792,8 +3833,20 @@ mod tests {
         let exact_95 = ImmichDuplicateGroupDto {
             duplicate_id: "dup-iphone-95pct".to_string(),
             assets: vec![
-                make_heic("renamed-2m", "20231025_141230.HEIC", Some(2_000_000), Some("t1"), false),
-                make_heic("iphone-1900k", "IMG_9112.HEIC", Some(1_900_000), Some("t2"), false),
+                make_heic(
+                    "renamed-2m",
+                    "20231025_141230.HEIC",
+                    Some(2_000_000),
+                    Some("t1"),
+                    false,
+                ),
+                make_heic(
+                    "iphone-1900k",
+                    "IMG_9112.HEIC",
+                    Some(1_900_000),
+                    Some("t2"),
+                    false,
+                ),
             ],
         };
         let DuplicateGroupEvaluation::Merge(plan_95) = evaluate_duplicate_group(&exact_95) else {
@@ -3804,8 +3857,20 @@ mod tests {
         let just_below_95 = ImmichDuplicateGroupDto {
             duplicate_id: "dup-iphone-below-95pct".to_string(),
             assets: vec![
-                make_heic("renamed-2m", "20231025_141230.HEIC", Some(2_000_000), Some("t1"), false),
-                make_heic("iphone-below", "IMG_9112.HEIC", Some(1_899_999), Some("t2"), false),
+                make_heic(
+                    "renamed-2m",
+                    "20231025_141230.HEIC",
+                    Some(2_000_000),
+                    Some("t1"),
+                    false,
+                ),
+                make_heic(
+                    "iphone-below",
+                    "IMG_9112.HEIC",
+                    Some(1_899_999),
+                    Some("t2"),
+                    false,
+                ),
             ],
         };
         let DuplicateGroupEvaluation::Merge(plan_below) = evaluate_duplicate_group(&just_below_95)
@@ -3819,7 +3884,13 @@ mod tests {
         let both_missing_size = ImmichDuplicateGroupDto {
             duplicate_id: "dup-iphone-zero-both".to_string(),
             assets: vec![
-                make_heic("aaa-renamed", "20231025_141230.HEIC", None, Some("t1"), false),
+                make_heic(
+                    "aaa-renamed",
+                    "20231025_141230.HEIC",
+                    None,
+                    Some("t1"),
+                    false,
+                ),
                 make_heic("zzz-iphone", "IMG_9112.HEIC", Some(0), Some("t2"), false),
             ],
         };
@@ -3833,7 +3904,13 @@ mod tests {
         let only_iphone_missing_size = ImmichDuplicateGroupDto {
             duplicate_id: "dup-iphone-zero-one".to_string(),
             assets: vec![
-                make_heic("renamed-2m", "20231025_141230.HEIC", Some(2_000_000), Some("t1"), false),
+                make_heic(
+                    "renamed-2m",
+                    "20231025_141230.HEIC",
+                    Some(2_000_000),
+                    Some("t1"),
+                    false,
+                ),
                 make_heic("iphone-missing", "IMG_9112.HEIC", None, Some("t2"), false),
             ],
         };
@@ -3848,8 +3925,20 @@ mod tests {
         let broken_thumb_iphone = ImmichDuplicateGroupDto {
             duplicate_id: "dup-iphone-broken-thumb".to_string(),
             assets: vec![
-                make_heic("healthy-renamed", "20231025_141230.HEIC", Some(2_000_000), Some("valid"), false),
-                make_heic("broken-iphone", "IMG_9112.HEIC", Some(2_000_000), None, false),
+                make_heic(
+                    "healthy-renamed",
+                    "20231025_141230.HEIC",
+                    Some(2_000_000),
+                    Some("valid"),
+                    false,
+                ),
+                make_heic(
+                    "broken-iphone",
+                    "IMG_9112.HEIC",
+                    Some(2_000_000),
+                    None,
+                    false,
+                ),
             ],
         };
         let DuplicateGroupEvaluation::Merge(plan_thumb) =
@@ -3863,8 +3952,20 @@ mod tests {
         let cam_exif_precedence = ImmichDuplicateGroupDto {
             duplicate_id: "dup-iphone-cam-exif".to_string(),
             assets: vec![
-                make_heic("renamed-with-cam", "20231025_141230.HEIC", Some(2_000_000), Some("t1"), true),
-                make_heic("iphone-no-cam", "IMG_9112.HEIC", Some(2_000_000), Some("t2"), false),
+                make_heic(
+                    "renamed-with-cam",
+                    "20231025_141230.HEIC",
+                    Some(2_000_000),
+                    Some("t1"),
+                    true,
+                ),
+                make_heic(
+                    "iphone-no-cam",
+                    "IMG_9112.HEIC",
+                    Some(2_000_000),
+                    Some("t2"),
+                    false,
+                ),
             ],
         };
         let DuplicateGroupEvaluation::Merge(plan_cam) =
@@ -4538,14 +4639,20 @@ mod tests {
         assert_eq!(asset_stack_id(&assets[0]), Some("stack-1"));
         assert_eq!(assets[0].stack.as_ref().unwrap().asset_count, 2);
 
-        assert_eq!(parse_immich_duration_secs(assets[1].duration.as_deref()), None);
+        assert_eq!(
+            parse_immich_duration_secs(assets[1].duration.as_deref()),
+            None
+        );
         assert_eq!(asset_stack_id(&assets[1]), None);
 
         let d_v2 = parse_immich_duration_secs(assets[2].duration.as_deref()).unwrap();
         assert!((d_v2 - 83.5).abs() < 1e-6);
         assert_eq!(asset_stack_id(&assets[2]), Some("legacy-primary"));
 
-        assert_eq!(parse_immich_duration_secs(assets[3].duration.as_deref()), None);
+        assert_eq!(
+            parse_immich_duration_secs(assets[3].duration.as_deref()),
+            None
+        );
         assert_eq!(asset_stack_id(&assets[3]), None);
 
         // Round-trip serialization/deserialization must preserve duration (seconds) and stack
@@ -4555,7 +4662,10 @@ mod tests {
         let d_rt =
             parse_immich_duration_secs(roundtrip_groups[0].assets[0].duration.as_deref()).unwrap();
         assert!((d_rt - 83.5).abs() < 1e-6);
-        assert_eq!(asset_stack_id(&roundtrip_groups[0].assets[0]), Some("stack-1"));
+        assert_eq!(
+            asset_stack_id(&roundtrip_groups[0].assets[0]),
+            Some("stack-1")
+        );
 
         // Nullable bools, float/string EXIF fields, null array items, and v3 album detail omitting assets
         let messy_dup = r#"[
@@ -4639,23 +4749,29 @@ mod tests {
         // 3. Already iPhone Winner -> None
         let w_iphone = make_asset("w3", "IMG_9112.HEIC", Some("/upload/library/w3.HEIC"));
         let l_other = make_asset("l3", "IMG_9113.JPG", None);
-        assert_eq!(resolve_absorbed_iphone_filename(&w_iphone, &[l_other]), None);
+        assert_eq!(
+            resolve_absorbed_iphone_filename(&w_iphone, &[l_other]),
+            None
+        );
 
         // 4. Non-extension dot token (.2) must NOT produce IMG_0208.2
         let w_dot = make_asset("w4", "P20190422_foo_v1.2", None);
         let l_ok = make_asset("l4", "IMG_0208.jpg", None);
-        assert_eq!(resolve_absorbed_iphone_filename(&w_dot, &[l_ok.clone()]), None);
+        assert_eq!(
+            resolve_absorbed_iphone_filename(&w_dot, &[l_ok.clone()]),
+            None
+        );
 
         // 5. Path extension mismatch rejects suspicious filename extension
-        let w_mismatch = make_asset(
-            "w5",
-            "P20190422_foo.v1",
-            Some("/upload/library/w5.PNG"),
-        );
+        let w_mismatch = make_asset("w5", "P20190422_foo.v1", Some("/upload/library/w5.PNG"));
         assert_eq!(resolve_absorbed_iphone_filename(&w_mismatch, &[l_ok]), None);
 
         // 6. Stem-only legacy API response (no dot on Winner or Loser)
-        let w_stem = make_asset("w6", "P20251222_155528312_UUID", Some("/upload/library/w6.JPG"));
+        let w_stem = make_asset(
+            "w6",
+            "P20251222_155528312_UUID",
+            Some("/upload/library/w6.JPG"),
+        );
         let l_stem = make_asset("l6", "img_3434", Some("/upload/library/l6.JPG"));
         assert_eq!(
             resolve_absorbed_iphone_filename(&w_stem, &[l_stem]).as_deref(),
@@ -4664,7 +4780,10 @@ mod tests {
 
         // 7. No canonical iPhone loser -> None
         let l_suffixed = make_asset("l7", "IMG_3434+1.JPG", None);
-        assert_eq!(resolve_absorbed_iphone_filename(&w_jpg, &[l_suffixed]), None);
+        assert_eq!(
+            resolve_absorbed_iphone_filename(&w_jpg, &[l_suffixed]),
+            None
+        );
 
         // 8. Partial-hold integration: build_duplicate_merge_plan_with_winner only absorbs verified losers
         let DuplicateGroupEvaluation::Merge(plan) = build_duplicate_merge_plan_with_winner(
@@ -4674,7 +4793,10 @@ mod tests {
         ) else {
             panic!("Expected Merge plan");
         };
-        assert_eq!(plan.merged_original_file_name.as_deref(), Some("IMG_0208.PNG"));
+        assert_eq!(
+            plan.merged_original_file_name.as_deref(),
+            Some("IMG_0208.PNG")
+        );
     }
 
     #[tokio::test]
@@ -4713,7 +4835,10 @@ mod tests {
             .await;
 
         let sample = target.fetch_single_active_asset_sample().await.unwrap();
-        assert_eq!(sample, Some(("asset-uuid-1".to_string(), Some(expected_hex))));
+        assert_eq!(
+            sample,
+            Some(("asset-uuid-1".to_string(), Some(expected_hex)))
+        );
 
         server.reset().await;
         Mock::given(method("POST"))
@@ -4736,7 +4861,10 @@ mod tests {
                 "size": 1,
                 "withArchived": true
             })))
-            .respond_with(ResponseTemplate::new(400).set_body_string("property withArchived should not exist"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string("property withArchived should not exist"),
+            )
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -4767,5 +4895,60 @@ mod tests {
             .await;
 
         assert!(target.fetch_single_active_asset_sample().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_create_stack_preserves_primary_order_and_deduplicates() {
+        use wiremock::matchers::{body_json, header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/stacks"))
+            .and(header("x-api-key", "test-key"))
+            .and(body_json(json!({
+                "assetIds": ["winner-1", "burst-2", "burst-3"]
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "stack-uuid-99",
+                "primaryAssetId": "winner-1",
+                "assets": []
+            })))
+            .mount(&server)
+            .await;
+
+        let target = ImmichTarget::new(
+            server.uri(),
+            "test-key".to_string(),
+            RateLimiter::new(50.0, 1),
+        );
+        let input = vec![
+            " winner-1 ".to_string(),
+            "burst-2".to_string(),
+            "winner-1".to_string(),
+            "   ".to_string(),
+            "burst-3".to_string(),
+            "burst-2".to_string(),
+        ];
+        let created = target.create_stack(&input).await.unwrap();
+        assert_eq!(created.id, "stack-uuid-99");
+        assert_eq!(created.primary_asset_id.as_deref(), Some("winner-1"));
+    }
+
+    #[tokio::test]
+    async fn test_create_stack_rejects_fewer_than_two_assets() {
+        let target = ImmichTarget::new(
+            "http://127.0.0.1:9999".to_string(),
+            "test-key".to_string(),
+            RateLimiter::new(50.0, 0),
+        );
+        let err_empty = target.create_stack(&[]).await.unwrap_err();
+        assert!(err_empty.to_string().contains("최소 2개 이상"));
+
+        let err_dup = target
+            .create_stack(&["same-id".to_string(), " same-id ".to_string()])
+            .await
+            .unwrap_err();
+        assert!(err_dup.to_string().contains("최소 2개 이상"));
     }
 }
