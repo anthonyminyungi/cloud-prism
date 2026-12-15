@@ -7,6 +7,7 @@ TrueNAS SCALE 환경에 최적화된 **멀티 클라우드(네이버 MYBOX · Go
 ## 주요 기능
 
 ### 1. 내장형 3단계 안전 워크플로우 웹 대시보드 (`:3080`)
+
 - 별도의 프론트엔드 컨테이너 없이 단일 Rust 바이너리에 반응형 한국어 대시보드(다크/라이트 테마)를 내장했습니다.
 - 컨테이너 기동 시 **`Idle`(대기 상태)** 로 시작하며, **`[연동 설정]` → `[동기화]` → `[클라우드 정리]`** 순으로 필수 타겟(`Immich`)과 데이터 소스 연결이 확인된 경우에만 작업 탭이 활성화됩니다.
 - **테스트 범위 제한**: 대량 이주 전 `1개`, `5개`, `20개`, `100개`, `전체` 단위로 샘플 스캔·동기화를 실행해 안전하게 동작을 검증할 수 있습니다.
@@ -16,6 +17,7 @@ TrueNAS SCALE 환경에 최적화된 **멀티 클라우드(네이버 MYBOX · Go
   - 로그 콘솔은 `전체` / `경고·오류` 레벨 필터를 지원합니다.
 
 ### 2. Zero-Env 배포 & `/data` 영구 저장
+
 - 복잡한 환경변수 주입 없이 포트(`3080`)와 `/data` 볼륨만 마운트해 기동할 수 있습니다.
 - **`[연동 설정]`** 탭에서 서비스별 개별 카드 단위로 저장 및 연결 확인을 수행할 수 있습니다.
   - **필수 타겟**: Immich (URL, API Key)
@@ -26,12 +28,14 @@ TrueNAS SCALE 환경에 최적화된 **멀티 클라우드(네이버 MYBOX · Go
 - **동적 자동 스케줄러**: 웹 UI에서 자동 동기화 주기를 변경하면 컨테이너 재시작 없이 즉시 백그라운드 타이머에 반영됩니다(원격 삭제 제외, 일회성 로컬 아카이브인 `takeout` 제외).
 
 ### 3. 확장자 · Magic Bytes 자동 라우팅 (`TargetRouter`) & 소스별 분리
+
 - **사진·동영상 · RAW · 라이브포토 아카이브** (`.jpg`, `.heic`, `.png`, `.dng`, `.mp4`, `.mov`, `livephoto.zip`, `.(null)` 등): **Immich**로 이주합니다.
   - `bulk-upload-check` SHA-1 중복 사전 검사로 중복 업로드를 스킵하고, 촬영/생성 시각(`createdAt asc`) 오래된 순으로 처리합니다.
   - `.livephoto.zip` / `.(null)` 등 비정상 확장자 파일은 Magic Bytes 검사를 통해 원본 미디어 확장자 및 라이브포토(사진+영상)를 자동 복원합니다.
 - **일반 문서·파일** (`.pdf`, `.docx`, `.xlsx`, `.hwp`, `.hwpx`, `.zip`, 드라이브 `.json` 등): Nextcloud 활성화 시 원본 폴더 트리와 수정 시각(`X-OC-MTime`)을 보존하여 소스별 전용 루트(`/MyBox/...`, `/GoogleDrive/...`)로 이주합니다. 동일 경로 내 파일명 충돌 시 자동으로 고유 이름을 부여합니다.
 
 ### 4. Google 포토 · 드라이브 통합 이주 (Google Takeout & 누락 점검/보충)
+
 - **다양한 아카이브 입력**: 브라우저 다중 드래그앤드롭 업로드(`.part` 원자적 저장 + ZIP 무결성 검증), 다운로드 링크 직접 가져오기(`POST /api/takeout/fetch-url`), NAS 폴더(`/data/takeout`) 직접 마운트를 모두 지원합니다.
 - **분할 ZIP 인식 및 무결성 경고**: 분할된 다중 `.zip` 아카이브의 Central Directory 인덱스를 메모리에 캐싱하고, 다른 분할 파일에 나뉘어 들어간 `.json` 메타데이터 사이드카까지 추적해 원본 촬영 시각·위치·설명·즐겨찾기를 복원합니다. 분할 번호 누락 시 UI에서 경고를 표시합니다.
 - **안전한 로컬 ZIP 정리**: 로컬 ZIP 자동 삭제(`takeout_auto_delete_zips`)는 기본 비활성화되어 있으며, UI에서 개별 삭제 또는 전체 수동 정리를 지원합니다. 자동 삭제를 활성화한 경우에도 Nextcloud가 비활성화된 상태에서 문서가 포함되어 있으면 원본 ZIP 자동 삭제를 보류해 문서 유실을 방지합니다.
@@ -41,6 +45,7 @@ TrueNAS SCALE 환경에 최적화된 **멀티 클라우드(네이버 MYBOX · Go
   - Immich 휴지통에 들어가 있는 항목은 비교 리포트 모달에서 단건으로 즉시 복원할 수 있습니다.
 
 ### 5. 마이그레이션 사후 보정 도구 (Post-Migration Repair Suite)
+
 `[동기화]` 탭 하단의 **사후 보정 및 핀포인트 이동** 패널(및 CLI `repair` 명령)에서 마이그레이션 후 품질·정합성을 정밀하게 정리할 수 있습니다.
 
 1. **Nextcloud 내 `livephoto.zip` · `(null)` 자동 복구 (`anomalies`)**
@@ -65,11 +70,13 @@ TrueNAS SCALE 환경에 최적화된 **멀티 클라우드(네이버 MYBOX · Go
    - **비교 리포트 모달**(`/data/trash_audit_report.json`)에서 `검토 필요`와 `유사본 없음(단독 삭제본)`을 포함한 모든 항목을 좌우 비교 후 단건 영구 삭제하거나 사진첩으로 복원할 수 있습니다.
 
 ### 6. 100% 타겟 재검증 후 원격 클라우드 정리 (`[클라우드 정리]` / `delete` 모드)
+
 - 동기화(`sync`) 단계에서는 절대 원격 클라우드 원본을 삭제하지 않습니다.
 - **`[클라우드 정리]`** 탭에서 1단계 Dry-run 시뮬레이션 후 2단계 실행 시, 삭제 직전 Immich 500건 단위 벌크 해시 검증(`check_bulk_hashes`) 및 Nextcloud 파일 크기(`HEAD Content-Length`)를 100% 재검증한 뒤 통과한 파일만 원격 클라우드 휴지통으로 이동합니다.
 - **`타겟(Immich·Nextcloud)에서 이미 직접 삭제한 항목도 함께 정리`** (`--include-target-deleted`) 옵션을 통해, 백업 완료 후 NAS에서 사용자가 직접 지운 항목도 원격 클라우드에서 함께 정리할 수 있습니다.
 
 ### 7. TrueNAS SCALE & ZFS 프로덕션 하드닝
+
 - **제로-버퍼링 스트리밍 업로드**: `tokio_util::io::ReaderStream` + `reqwest::Body::wrap_stream` 기반으로 대용량 4K 동영상도 전체 메모리에 적재하지 않고 저메모리로 스트리밍 업로드합니다.
 - **하이브리드 임시 저장소 (`tmpfs` 2GB + 디스크 폴백)**: 256MB 미만 파일은 `/tmp/mybox_sync`(`tmpfs` RAM 디스크)에서 처리해 ZFS CoW 마모를 줄이고, 256MB 이상 대용량 파일이나 `tmpfs` 공간 부족 시 `/data/.tmp_sync`로 자동 우회합니다. `TempFileGuard`(RAII)가 작업 종료 시 즉시 임시 파일을 삭제하며, 기동 시 이전 비정상 종료 잔여 임시 파일을 자동 청소합니다.
 - **소스 vs 내부 LAN 타겟 `RateLimiter` 분리**: 외부 클라우드 API는 설정된 `rate_limit_rps`를 엄격히 준수하고, 내부 LAN의 Immich/Nextcloud는 최소 50 RPS 이상의 별도 고속 리미터로 동작합니다.
@@ -86,8 +93,9 @@ docker compose up -d --build
 컨테이너 기동 후 브라우저에서 `http://<TrueNAS-IP>:3080`으로 접속하여 **`[연동 설정]`** 탭에서 타겟(Immich / Nextcloud)과 소스(MYBOX / Google Takeout)의 **`[저장 및 연결 확인]`**을 완료하면 **`[동기화]`** 및 **`[클라우드 정리]`** 탭이 활성화됩니다.
 
 ### `/data` 볼륨 저장 파일
+
 | 경로 | 용도 |
-|---|---|
+| --- | --- |
 | `/data/sync_state.db` | SQLite WAL 체크포인트 DB (`folders`, `files`, `event_logs`, `job_runs`) |
 | `/data/settings.json` | 웹 UI에서 저장한 연동 설정 및 엔진 옵션 (Unix `0600`) |
 | `/data/takeout/` | Google Takeout `.zip` 아카이브 기본 보관 경로 |
@@ -98,10 +106,11 @@ docker compose up -d --build
 | `/data/takeout_reconcile_report.json` | Takeout 누락 점검·보충 리포트 |
 
 ### 선택 환경변수 (`.env.example` 참고)
+
 웹 대시보드에서 모든 연동 정보를 입력할 수 있으며, 초기 기본값을 환경변수로 주입할 때만 사용합니다.
 
 | 변수 | 기본값 | 설명 |
-|---|---|---|
+| --- | --- | --- |
 | `PORT` | `3080` | 웹 대시보드 및 REST/SSE 서버 포트 |
 | `DB_PATH` | `/data/sync_state.db` | SQLite 체크포인트 및 로그 DB 경로 |
 | `TMP_DIR` | `/tmp/mybox_sync` | RAM(`tmpfs`) 임시 처리 경로 |
@@ -149,7 +158,7 @@ mybox-sync repair --reconcile-takeout --dry-run             # Takeout ZIP 누락
 ## 주요 HTTP / SSE API
 
 | 엔드포인트 | 설명 |
-|---|---|
+| --- | --- |
 | `GET /` | 내장 한국어 웹 대시보드 HTML |
 | `GET /api/status` | 현재 작업 상태, 소스별 통계, 연결 상태, Takeout/사후 보정 요약 조회 |
 | `GET /api/events` | 실시간 로그 및 진행률 SSE 스트림 |
@@ -176,14 +185,24 @@ src/
 ├── db.rs                 # SQLite WAL (SeaORM/sqlx) 체크포인트 · 로그 · 실행 이력 DB
 ├── router.rs             # 확장자 · Magic Bytes 분류, 라이브포토/(null) 감지
 ├── limiter.rs            # 토큰 버킷 RateLimiter 및 지수 백오프 재시도
-├── pipeline.rs           # 스캔/동기화/삭제 파이프라인, 사후 보정 엔진, 자동 스케줄러
-├── duplicate_merge.rs    # Immich 중복 병합 리포트 및 단건 병합/해제
+├── pipeline/             # 스캔/동기화/삭제 파이프라인, 사후 보정 및 중복·연사 스택 엔진
+│   ├── mod.rs             # SyncPipeline (스캔/동기화/삭제/자동 스케줄러)
+│   ├── duplicate_merge.rs # Immich 중복 스마트 병합 · 연사 일괄 스택 파이프라인
+│   ├── repair_immich.rs   # Immich 깨진 자산 복구 · 휴지통 .MOV 복원
+│   └── repair_nextcloud.rs # Nextcloud 이상 파일 복구 · 앨범 핀포인트 이동
+├── duplicate_merge.rs    # Immich 중복 병합 리포트 및 단건 병합/스택/해제
+├── visual.rs             # 공용 시각 시그니처, 8×8 패치 정밀 비교, 연사 시퀀스 판별
 ├── trash_audit.rs        # Immich 휴지통 시각 역검증 및 안전 영구 삭제/복원
 ├── takeout_reconcile.rs  # Google Takeout ZIP 전수 대조 및 누락 안전 보충
 ├── web.rs                # Axum REST/SSE 라우터 및 핸들러
-├── ui.html               # 단일 파일 내장 웹 대시보드 UI
+├── ui/                   # 내장 웹 대시보드 UI 에셋 (컴파일 타임 include_str! 조립)
+│   ├── index.html        # HTML 레이아웃 및 모달 마크업
+│   ├── styles.css        # 다크/라이트 테마 스타일시트
+│   ├── core.js           # 대시보드 상태, 설정, 동기화, 로그 콘솔 스크립트
+│   ├── modals.js         # 중복/휴지통/Takeout 비교 모달 스크립트
+│   └── boot.js           # 삭제 모달, SSE 연결 및 부트스트랩
 ├── sources/              # 입력 소스 (mybox.rs, takeout.rs, gdrive.rs, 공통 스트리밍/임시파일)
-└── targets/              # 출력 타겟 (immich.rs, nextcloud.rs)
+└── targets/              # 출력 타겟 (immich/{mod.rs,dto.rs,merge_rules.rs,tests.rs}, nextcloud.rs)
 ```
 
 ---

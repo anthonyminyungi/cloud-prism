@@ -10,4 +10,5 @@ pub mod state;
 pub mod takeout_reconcile;
 pub mod targets;
 pub mod trash_audit;
+pub mod visual;
 pub mod web;

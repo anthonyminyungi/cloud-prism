@@ -1,0 +1,1896 @@
+use crate::targets::immich::{
+    asset_capture_iso, asset_exif_capture_iso, normalize_filename_stem, ImmichDuplicateAssetDto,
+    ImmichTarget,
+};
+use image::imageops::FilterType;
+use image::GenericImageView;
+use std::collections::HashMap;
+
+pub(crate) const SAFE_MAX_DHASH_DISTANCE: u32 = 3;
+const DHASH_MIN_ACTIVE_BITS: u32 = 8;
+pub(crate) const SAFE_MIN_RGB_CORRELATION: f32 = 0.985;
+pub(crate) const SAFE_MAX_CHROMA_MAE: f32 = 0.08;
+pub(crate) const SAFE_MAX_PATCH_CHROMA_MAE: f32 = 0.14;
+pub(crate) const SAFE_MAX_ASPECT_RATIO_DIFF: f64 = 0.05;
+pub(crate) const SAFE_MAX_PATCH_MAE: f32 = 0.035;
+pub(crate) const SAFE_MAX_P98_LUMA_DIFF: f32 = 0.09;
+
+// Ultra-strict high-res preview thresholds required to override a burst metadata warning
+// (e.g. re-saved messenger copies with sequential/timestamped filenames or EXIF time drift).
+// Fail-closed: only applies when 2nd-pass high-res `size=preview` verification actually succeeds.
+const BURST_OVERRIDE_MAX_DHASH_DISTANCE: u32 = 1;
+const BURST_OVERRIDE_MIN_RGB_CORRELATION: f32 = 0.996;
+const BURST_OVERRIDE_MAX_COLOR_MAE: f32 = 0.035;
+const BURST_OVERRIDE_MAX_CHROMA_MAE: f32 = 0.02;
+const BURST_OVERRIDE_MAX_PATCH_CHROMA_MAE: f32 = 0.05;
+const BURST_OVERRIDE_MAX_ASPECT_RATIO_DIFF: f64 = 0.01;
+// Intentionally matches SAFE_MAX_PATCH_MAE (3.5%) so sharp-edge JPEG recompression ringing passes
+// while still providing defense-in-depth for standalone callers.
+const BURST_OVERRIDE_MAX_PATCH_MAE: f32 = 0.035;
+const BURST_OVERRIDE_MAX_P98_LUMA_DIFF: f32 = 0.04;
+const MIN_RGB_STD_DEV: f64 = 0.015;
+
+const BURST_MIN_CAPTURE_DIFF_MS: i64 = 2_000;
+const BURST_MAX_CAPTURE_DIFF_MS: i64 = 600_000;
+const BURST_MAX_FILENAME_SEQ_DELTA: u64 = 20;
+const BURST_MIN_MS_TIMESTAMP_DIFF: i64 = 100;
+const BURST_MIN_SAME_PREFIX_SEC_DIFF_MS: i64 = 1_000;
+const BURST_MAX_MS_TIMESTAMP_DIFF: i64 = 600_000;
+const PLAUSIBLE_MIN_EPOCH_MS: i64 = 315_532_800_000; // 1980-01-01T00:00:00Z
+
+const BURST_STACK_MAX_CAPTURE_DIFF_MS: i64 = 15_000;
+const BURST_STACK_MIN_EXIF_DIFF_MS: i64 = 100;
+const BURST_STACK_MAX_ASPECT_RATIO_DIFF: f64 = 0.03;
+const BURST_STACK_MIN_RGB_CORRELATION: f32 = 0.78;
+const BURST_STACK_MAX_DHASH_DISTANCE: u32 = 18;
+const BURST_STACK_MAX_CHROMA_MAE: f32 = 0.12;
+const BURST_STACK_MAX_COLOR_MAE: f32 = 0.15;
+
+const VIDEO_SAFE_MAX_DHASH_DISTANCE: u32 = 10;
+const VIDEO_SAFE_MIN_RGB_CORRELATION: f32 = 0.90;
+const VIDEO_SAFE_MAX_CHROMA_MAE: f32 = 0.10;
+const VIDEO_MAX_DURATION_ABS_DIFF_SECS: f64 = 2.0;
+const VIDEO_MAX_DURATION_REL_DIFF: f64 = 0.05;
+
+const PATCH_LUMA_SIZE: usize = 128;
+const PATCH_BLOCK_SIZE: usize = 8; // 128x128 (16x16), 64x256 (8x32), 256x64 (32x8); 2x on high-res preview
+const TALL_ASPECT_THRESHOLD: f64 = 0.65;
+const WIDE_ASPECT_THRESHOLD: f64 = 1.54;
+
+#[derive(Debug, Clone)]
+pub struct ImageSignature {
+    pub dhash: u64,
+    pub dhash_edge_mask: u64,
+    pub rgb_norm: Vec<f32>,
+    pub rgb_valid: bool,
+    pub rgb_raw: Vec<f32>,
+    pub luma_128: Vec<u8>,
+    pub patch_w: usize,
+    pub patch_h: usize,
+    pub luma_128_mean: f32,
+    pub aspect_ratio: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VisualSimilarity {
+    pub dhash_distance: u32,
+    pub rgb_correlation: f32,
+    pub color_mae: f32,
+    pub chroma_mae: f32,
+    pub max_patch_chroma_mae: f32,
+    pub max_patch_mae: f32,
+    pub p98_luma_diff: f32,
+    pub aspect_ratio_diff: f64,
+    pub low_variance_warning: bool,
+}
+
+fn select_patch_dimensions(aspect_ratio: f64, high_res: bool) -> (usize, usize) {
+    let scale = if high_res { 2 } else { 1 };
+    if aspect_ratio < TALL_ASPECT_THRESHOLD {
+        // Tall portrait (e.g. 9:16 / 9:20 phone screenshots): 2x vertical text resolution
+        (64 * scale, 256 * scale)
+    } else if aspect_ratio > WIDE_ASPECT_THRESHOLD {
+        // Wide landscape (e.g. 16:9 / 21:9): 2x horizontal resolution
+        (256 * scale, 64 * scale)
+    } else {
+        (PATCH_LUMA_SIZE * scale, PATCH_LUMA_SIZE * scale)
+    }
+}
+
+pub fn decode_image_signature(bytes: &[u8]) -> Option<ImageSignature> {
+    decode_image_signature_scaled(bytes, false)
+}
+
+/// Decodes a 2x-resolution grayscale patch signature (`256x256` / `128x512` / `512x128`, ~64 KB)
+/// intended for transient 2nd-pass verification against Immich `size=preview` images.
+pub fn decode_high_res_image_signature(bytes: &[u8]) -> Option<ImageSignature> {
+    decode_image_signature_scaled(bytes, true)
+}
+
+fn decode_image_signature_scaled(bytes: &[u8], high_res: bool) -> Option<ImageSignature> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let aspect_ratio = (w as f64) / (h as f64);
+
+    // 1. 64-bit dHash from 9x8 grayscale thumbnail + edge mask (ignores <= 2-luma flat-region JPEG noise)
+    let gray = img.resize_exact(9, 8, FilterType::Triangle).to_luma8();
+    let mut dhash: u64 = 0;
+    let mut dhash_edge_mask: u64 = 0;
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let bit = 1u64 << (y * 8 + x);
+            let left = gray.get_pixel(x, y)[0];
+            let right = gray.get_pixel(x + 1, y)[0];
+            if left < right {
+                dhash |= bit;
+            }
+            if left.abs_diff(right) > 2 {
+                dhash_edge_mask |= bit;
+            }
+        }
+    }
+
+    // 2. 16x16x3 = 768-dim RGB vector (raw + zero-mean unit-norm)
+    let rgb = img.resize_exact(16, 16, FilterType::Triangle).to_rgb8();
+    let mut rgb_raw = Vec::with_capacity(16 * 16 * 3);
+    let mut sum = 0.0f64;
+    for px in rgb.pixels() {
+        let r = (px[0] as f32) / 255.0;
+        let g = (px[1] as f32) / 255.0;
+        let b = (px[2] as f32) / 255.0;
+        rgb_raw.push(r);
+        rgb_raw.push(g);
+        rgb_raw.push(b);
+        sum += (r as f64) + (g as f64) + (b as f64);
+    }
+
+    let mean = (sum / (rgb_raw.len() as f64)) as f32;
+    let mut centered = Vec::with_capacity(rgb_raw.len());
+    let mut sq_sum = 0.0f64;
+    for &v in &rgb_raw {
+        let c = v - mean;
+        centered.push(c);
+        sq_sum += (c as f64) * (c as f64);
+    }
+
+    let norm = sq_sum.sqrt();
+    let std_dev = (sq_sum / (rgb_raw.len().max(1) as f64)).sqrt();
+    let (rgb_valid, rgb_norm) =
+        if norm < 1e-6 || !norm.is_finite() || !std_dev.is_finite() || std_dev < MIN_RGB_STD_DEV {
+            (false, vec![0.0f32; rgb_raw.len()])
+        } else {
+            let inv = (1.0 / norm) as f32;
+            (true, centered.into_iter().map(|c| c * inv).collect())
+        };
+
+    // 3. Aspect-adaptive grayscale buffer (16 KB standard, 64 KB high-res preview) for 8x8 patch & p98 diffing
+    let (patch_w, patch_h) = select_patch_dimensions(aspect_ratio, high_res);
+    let luma_img = img
+        .resize_exact(patch_w as u32, patch_h as u32, FilterType::Triangle)
+        .to_luma8();
+    let luma_128 = luma_img.into_raw();
+    let luma_sum: u64 = luma_128.iter().map(|&v| v as u64).sum();
+    let luma_128_mean = (luma_sum as f64 / (luma_128.len().max(1) as f64 * 255.0)) as f32;
+
+    Some(ImageSignature {
+        dhash,
+        dhash_edge_mask,
+        rgb_norm,
+        rgb_valid,
+        rgb_raw,
+        luma_128,
+        patch_w,
+        patch_h,
+        luma_128_mean,
+        aspect_ratio,
+    })
+}
+
+/// Evaluates strict 0-shift `8x8` block max MAE and 98th-percentile per-pixel luma difference.
+/// Zero shift tolerance is intentionally enforced so slight landscape pans and subtle burst pose
+/// changes are caught rather than absorbed.
+fn eval_luma_patch_metrics(
+    a: &[u8],
+    b: &[u8],
+    w: usize,
+    h: usize,
+    delta_mean: f32,
+) -> (f32, f32) {
+    let grid_x = w / PATCH_BLOCK_SIZE;
+    let grid_y = h / PATCH_BLOCK_SIZE;
+    let mut max_mae = 0.0f32;
+    let mut hist = [0u32; 256];
+    let mut total_px = 0usize;
+
+    for by in 0..grid_y {
+        for bx in 0..grid_x {
+            let mut sum_abs = 0.0f32;
+            let mut count = 0u32;
+            for py in 0..PATCH_BLOCK_SIZE {
+                let row = (by * PATCH_BLOCK_SIZE + py) * w;
+                let col_base = bx * PATCH_BLOCK_SIZE;
+                for px in 0..PATCH_BLOCK_SIZE {
+                    let idx = row + col_base + px;
+                    let va = a[idx] as f32;
+                    let vb = b[idx] as f32;
+                    let diff = ((va - vb) - delta_mean).abs();
+                    sum_abs += diff;
+                    count += 1;
+                    let bin = (diff.round() as i32).clamp(0, 255) as usize;
+                    hist[bin] += 1;
+                    total_px += 1;
+                }
+            }
+            if count > 0 {
+                let mae = (sum_abs / (count as f32 * 255.0)).clamp(0.0, 1.0);
+                if mae > max_mae {
+                    max_mae = mae;
+                }
+            }
+        }
+    }
+
+    let p98_luma_diff = if total_px == 0 {
+        0.0
+    } else {
+        let target = total_px.saturating_mul(98).div_ceil(100);
+        let mut acc = 0usize;
+        let mut p98_bin = 0usize;
+        for (bin, &cnt) in hist.iter().enumerate() {
+            acc += cnt as usize;
+            if acc >= target {
+                p98_bin = bin;
+                break;
+            }
+        }
+        (p98_bin as f32 / 255.0).clamp(0.0, 1.0)
+    };
+
+    (max_mae, p98_luma_diff)
+}
+
+fn box_downsample_luma(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h {
+        return src.to_vec();
+    }
+    let mut out = vec![0u8; dst_w * dst_h];
+    for y in 0..dst_h {
+        let y0 = (y * src_h) / dst_h;
+        let y1 = (((y + 1) * src_h) / dst_h).max(y0 + 1).min(src_h);
+        for x in 0..dst_w {
+            let x0 = (x * src_w) / dst_w;
+            let x1 = (((x + 1) * src_w) / dst_w).max(x0 + 1).min(src_w);
+            let mut sum = 0u32;
+            let mut count = 0u32;
+            for sy in y0..y1 {
+                let row = sy * src_w;
+                for sx in x0..x1 {
+                    sum += src[row + sx] as u32;
+                    count += 1;
+                }
+            }
+            out[y * dst_w + x] = ((sum + count / 2) / count.max(1)).min(255) as u8;
+        }
+    }
+    out
+}
+
+fn compute_patch_metrics(a: &ImageSignature, b: &ImageSignature) -> (f32, f32) {
+    let len_a = a.patch_w.saturating_mul(a.patch_h);
+    let len_b = b.patch_w.saturating_mul(b.patch_h);
+    if len_a == 0
+        || len_b == 0
+        || a.luma_128.len() != len_a
+        || b.luma_128.len() != len_b
+        || a.patch_w < PATCH_BLOCK_SIZE
+        || a.patch_h < PATCH_BLOCK_SIZE
+        || b.patch_w < PATCH_BLOCK_SIZE
+        || b.patch_h < PATCH_BLOCK_SIZE
+    {
+        return (0.0, 0.0);
+    }
+
+    let delta_mean = (a.luma_128_mean - b.luma_128_mean) * 255.0;
+
+    if a.patch_w == b.patch_w && a.patch_h == b.patch_h {
+        return eval_luma_patch_metrics(
+            &a.luma_128,
+            &b.luma_128,
+            a.patch_w,
+            a.patch_h,
+            delta_mean,
+        );
+    }
+
+    // Symmetric box-averaged fallback onto the shared (min_w, min_h) grid (e.g. 64x128 at 0.65 boundary)
+    // so compare_signatures(a, b) == compare_signatures(b, a).
+    let common_w = a.patch_w.min(b.patch_w);
+    let common_h = a.patch_h.min(b.patch_h);
+    let down_a = box_downsample_luma(&a.luma_128, a.patch_w, a.patch_h, common_w, common_h);
+    let down_b = box_downsample_luma(&b.luma_128, b.patch_w, b.patch_h, common_w, common_h);
+    eval_luma_patch_metrics(&down_a, &down_b, common_w, common_h, delta_mean)
+}
+
+pub fn compare_signatures(a: &ImageSignature, b: &ImageSignature) -> VisualSimilarity {
+    let active_dhash_mask = a.dhash_edge_mask | b.dhash_edge_mask;
+    let dhash_distance = if active_dhash_mask.count_ones() >= DHASH_MIN_ACTIVE_BITS {
+        ((a.dhash ^ b.dhash) & active_dhash_mask).count_ones()
+    } else {
+        (a.dhash ^ b.dhash).count_ones()
+    };
+    let low_variance_warning = !a.rgb_valid || !b.rgb_valid;
+
+    let rgb_correlation = if a.rgb_valid && b.rgb_valid && a.rgb_norm.len() == b.rgb_norm.len() {
+        let dot: f64 = a
+            .rgb_norm
+            .iter()
+            .zip(b.rgb_norm.iter())
+            .map(|(&x, &y)| (x as f64) * (y as f64))
+            .sum();
+        if dot.is_finite() {
+            (dot as f32).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let mut color_abs_sum = 0.0f64;
+    let mut chroma_abs_sum = 0.0f64;
+    let pixel_count = (a.rgb_raw.len().min(b.rgb_raw.len())) / 3;
+    for i in 0..pixel_count {
+        let base = i * 3;
+        let (ra, ga, ba) = (a.rgb_raw[base], a.rgb_raw[base + 1], a.rgb_raw[base + 2]);
+        let (rb, gb, bb) = (b.rgb_raw[base], b.rgb_raw[base + 1], b.rgb_raw[base + 2]);
+        color_abs_sum += ((ra - rb).abs() + (ga - gb).abs() + (ba - bb).abs()) as f64;
+
+        let rg_diff = ((ra - ga) - (rb - gb)).abs();
+        let gb_diff = ((ga - ba) - (gb - bb)).abs();
+        let br_diff = ((ba - ra) - (bb - rb)).abs();
+        chroma_abs_sum += (rg_diff + gb_diff + br_diff) as f64;
+    }
+
+    let denom = (pixel_count * 3).max(1) as f64;
+    let color_mae = ((color_abs_sum / denom) as f32).clamp(0.0, 1.0);
+    let chroma_mae = ((chroma_abs_sum / denom) as f32).clamp(0.0, 1.0);
+
+    // Localized 4x4 chroma patch diff on existing 16x16 RGB (detects localized highlighter/badge color edits)
+    let mut max_patch_chroma_mae = 0.0f32;
+    if pixel_count == 16 * 16 {
+        let block_denom = (4 * 4 * 3) as f64;
+        for by in 0..4usize {
+            for bx in 0..4usize {
+                let mut block_sum = 0.0f64;
+                for dy in 0..4usize {
+                    for dx in 0..4usize {
+                        let idx = ((by * 4 + dy) * 16 + (bx * 4 + dx)) * 3;
+                        let (ra, ga, ba) = (a.rgb_raw[idx], a.rgb_raw[idx + 1], a.rgb_raw[idx + 2]);
+                        let (rb, gb, bb) = (b.rgb_raw[idx], b.rgb_raw[idx + 1], b.rgb_raw[idx + 2]);
+                        let rg_diff = ((ra - ga) - (rb - gb)).abs();
+                        let gb_diff = ((ga - ba) - (gb - bb)).abs();
+                        let br_diff = ((ba - ra) - (bb - rb)).abs();
+                        block_sum += (rg_diff + gb_diff + br_diff) as f64;
+                    }
+                }
+                let patch_mae = ((block_sum / block_denom) as f32).clamp(0.0, 1.0);
+                if patch_mae > max_patch_chroma_mae {
+                    max_patch_chroma_mae = patch_mae;
+                }
+            }
+        }
+    }
+
+    let (max_patch_mae, p98_luma_diff) = compute_patch_metrics(a, b);
+
+    let max_ar = a.aspect_ratio.max(b.aspect_ratio).max(1e-9);
+    let aspect_ratio_diff = ((a.aspect_ratio - b.aspect_ratio).abs() / max_ar).clamp(0.0, 1.0);
+
+    VisualSimilarity {
+        dhash_distance,
+        rgb_correlation,
+        color_mae,
+        chroma_mae,
+        max_patch_chroma_mae,
+        max_patch_mae,
+        p98_luma_diff,
+        aspect_ratio_diff,
+        low_variance_warning,
+    }
+}
+
+fn parse_capture_iso_epoch_ms(iso: &str) -> Option<i64> {
+    let trimmed = iso.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        let ms = dt.timestamp_millis();
+        return (ms >= PLAUSIBLE_MIN_EPOCH_MS).then_some(ms);
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            let ms = naive.and_utc().timestamp_millis();
+            return (ms >= PLAUSIBLE_MIN_EPOCH_MS).then_some(ms);
+        }
+    }
+    None
+}
+
+/// Extracts `(prefix, epoch_ms, has_millis)` from camera/export timestamped filenames such as:
+///
+/// - MYBOX/iOS: `p20231007_130344367_2d413a51-...`
+/// - Pixel/Android: `pxl_20231007_130343123`, `img_20231007_130343123`, `img_20180531_200017_442`
+/// - Samsung: `20231007_130359`, `img_20231007_130359`
+///
+/// Uses `chrono::NaiveDate` validation so midnight and minute rollovers are handled accurately.
+fn parse_filename_capture_timestamp_ms(stem: &str) -> Option<(&str, i64, bool)> {
+    let bytes = stem.as_bytes();
+    if bytes.len() < 15 {
+        return None;
+    }
+    for start in 0..=bytes.len().saturating_sub(15) {
+        // Require a clean token boundary before YYYYMMDD: start of stem, `_`/`-`, or MYBOX leading `p`
+        let valid_boundary = start == 0
+            || bytes[start - 1] == b'_'
+            || bytes[start - 1] == b'-'
+            || (start == 1 && bytes[0] == b'p');
+        if !valid_boundary {
+            continue;
+        }
+        if !bytes[start..start + 8].iter().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if bytes.get(start + 8) != Some(&b'_') {
+            continue;
+        }
+        let time_start = start + 9;
+        let mut time_end = time_start;
+        while time_end < bytes.len() && bytes[time_end].is_ascii_digit() {
+            time_end += 1;
+        }
+        let time_len = time_end - time_start;
+        if time_len != 6 && time_len != 9 {
+            continue;
+        }
+        if let Some(&next_b) = bytes.get(time_end) {
+            if next_b != b'_' && next_b != b'-' {
+                continue;
+            }
+        }
+        let date = chrono::NaiveDate::parse_from_str(&stem[start..start + 8], "%Y%m%d").ok()?;
+        let hh: u32 = stem[time_start..time_start + 2].parse().ok()?;
+        let mm: u32 = stem[time_start + 2..time_start + 4].parse().ok()?;
+        let ss: u32 = stem[time_start + 4..time_start + 6].parse().ok()?;
+        let (ms, has_ms) = if time_len == 9 {
+            (stem[time_start + 6..time_start + 9].parse::<u32>().ok()?, true)
+        } else {
+            (0u32, false)
+        };
+        let dt = date.and_hms_milli_opt(hh, mm, ss, ms)?;
+        let epoch_ms = dt.and_utc().timestamp_millis();
+        if epoch_ms < PLAUSIBLE_MIN_EPOCH_MS {
+            continue;
+        }
+        return Some((&stem[..start], epoch_ms, has_ms));
+    }
+    None
+}
+
+fn split_trailing_counter(stem: &str) -> Option<(&str, u64, usize)> {
+    let bytes = stem.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 && bytes[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    let digit_len = bytes.len() - i;
+    let valid_prefix = i >= 2 || (i == 1 && bytes[0].is_ascii_alphabetic() && digit_len >= 4);
+    if !valid_prefix || !(2..=12).contains(&digit_len) {
+        return None;
+    }
+    let num: u64 = stem[i..].parse().ok()?;
+    Some((&stem[..i], num, digit_len))
+}
+
+fn is_known_camera_counter_prefix(prefix: &str) -> bool {
+    matches!(
+        prefix,
+        "img"
+            | "img_"
+            | "img-"
+            | "dsc"
+            | "dsc_"
+            | "dsc-"
+            | "dscf"
+            | "dscn"
+            | "dscp"
+            | "cimg"
+            | "sam_"
+            | "mvi_"
+            | "p"
+            | "p_"
+            | "dji_"
+            | "gopr"
+            | "gp"
+            | "mvimg_"
+            | "pxl_"
+            | "dcim_"
+    )
+}
+
+/// Returns `true` when a normalized filename stem carries genuine per-capture identity
+/// (date+time timestamp, >=12 total digits / >=10-digit epoch, camera counter >=4 digits
+/// excluding year-only / date-only / resolution stems, or UUID-like hex) so two distinct
+/// consecutive shots would not share the exact same stem.
+/// Generic, year-named, and date-only stems (`media_0`, `jeju 2024`, `2024-05-01`, `20240501`)
+/// return `false` so EXIF capture-time delta protection stays active on bulk-renamed series.
+fn is_unique_asset_stem(stem: &str) -> bool {
+    if stem.is_empty() {
+        return false;
+    }
+    if parse_filename_capture_timestamp_ms(stem).is_some() {
+        return true;
+    }
+
+    let mut max_digit_run = 0usize;
+    let mut cur_digit_run = 0usize;
+    let mut total_digits = 0usize;
+    let mut hex_chars = 0usize;
+    let mut all_hex_or_sep = true;
+
+    for b in stem.bytes() {
+        if b.is_ascii_digit() {
+            total_digits += 1;
+            cur_digit_run += 1;
+            if cur_digit_run > max_digit_run {
+                max_digit_run = cur_digit_run;
+            }
+            hex_chars += 1;
+        } else {
+            cur_digit_run = 0;
+            if b.is_ascii_hexdigit() {
+                hex_chars += 1;
+            } else if b != b'-' && b != b'_' {
+                all_hex_or_sep = false;
+            }
+        }
+    }
+
+    if total_digits >= 12 || max_digit_run >= 10 {
+        return true;
+    }
+
+    if all_hex_or_sep && stem.len() >= 32 && hex_chars >= 16 {
+        return true;
+    }
+
+    if !stem.bytes().any(|b| b.is_ascii_whitespace()) {
+        if let Some((prefix, num, digit_len)) = split_trailing_counter(stem) {
+            if digit_len >= 4 {
+                let is_resolution_suffix = prefix.ends_with('x')
+                    && prefix
+                        .as_bytes()
+                        .get(prefix.len().saturating_sub(2))
+                        .is_some_and(u8::is_ascii_digit);
+                let is_year_only = digit_len == 4
+                    && (1900..=2099).contains(&num)
+                    && !is_known_camera_counter_prefix(prefix);
+                let is_date_only = digit_len == 8
+                    && chrono::NaiveDate::parse_from_str(
+                        &stem[stem.len() - 8..],
+                        "%Y%m%d",
+                    )
+                    .is_ok();
+                if !is_resolution_suffix && !is_year_only && !is_date_only {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Backward-compatible wrapper around `detect_burst_metadata_mismatch_with_exif` assuming both
+/// assets carry comparable camera EXIF metadata.
+pub fn detect_burst_metadata_mismatch(
+    name_a: &str,
+    capture_iso_a: Option<&str>,
+    name_b: &str,
+    capture_iso_b: Option<&str>,
+) -> Option<String> {
+    detect_burst_metadata_mismatch_with_exif(name_a, capture_iso_a, true, name_b, capture_iso_b, true)
+}
+
+/// Detects burst/continuous-shot or retake metadata signals between two photos:
+///
+/// - Fine EXIF capture-time delta (`2.0s..=600.0s`): skipped when both assets share the exact
+///   same unique camera/timestamped stem (e.g. `20190131_122747.jpg` original vs recompressed copy
+///   whose upload/filename timestamp differs by a few seconds, or `Notes_..._1.jpg` vs `...(1).jpg`),
+///   or when camera EXIF (`Make`/`Model`/`LensModel`) is asymmetric (one copy had EXIF stripped and
+///   Immich synthesized `dateTimeOriginal` from upload/save time).
+/// - Embedded filename timestamps (`PYYYYMMDD_HHMMSSmmm_...`, `PXL_YYYYMMDD_HHMMSSmmm`,
+///   `YYYYMMDD_HHMMSS`) across midnight/minute rollovers, or sequential camera filenames with the
+///   same prefix and different trailing sequence number (`1..=20`, e.g. `IMG_6369.HEIC` vs
+///   `IMG_6370.HEIC`, `P1010001.JPG` vs `P1010002.JPG`).
+pub fn detect_burst_metadata_mismatch_with_exif(
+    name_a: &str,
+    exif_capture_iso_a: Option<&str>,
+    has_camera_exif_a: bool,
+    name_b: &str,
+    exif_capture_iso_b: Option<&str>,
+    has_camera_exif_b: bool,
+) -> Option<String> {
+    let mut signals: Vec<String> = Vec::new();
+
+    let stem_a = normalize_filename_stem(name_a);
+    let stem_b = normalize_filename_stem(name_b);
+    let same_unique_stem = !stem_a.is_empty() && stem_a == stem_b && is_unique_asset_stem(&stem_a);
+    let comparable_camera_exif = has_camera_exif_a == has_camera_exif_b;
+
+    if !same_unique_stem && comparable_camera_exif {
+        if let (Some(iso_a), Some(iso_b)) = (exif_capture_iso_a, exif_capture_iso_b) {
+            if let (Some(ms_a), Some(ms_b)) = (
+                parse_capture_iso_epoch_ms(iso_a),
+                parse_capture_iso_epoch_ms(iso_b),
+            ) {
+                let diff_ms = (ms_a - ms_b).abs();
+                if (BURST_MIN_CAPTURE_DIFF_MS..=BURST_MAX_CAPTURE_DIFF_MS).contains(&diff_ms) {
+                    signals.push(format!("촬영시각 {}초 차이", diff_ms / 1000));
+                }
+            }
+        }
+    }
+
+    if !stem_a.is_empty() && !stem_b.is_empty() && stem_a != stem_b {
+        if let (Some((pref_a, ms_a, has_ms_a)), Some((pref_b, ms_b, has_ms_b))) = (
+            parse_filename_capture_timestamp_ms(&stem_a),
+            parse_filename_capture_timestamp_ms(&stem_b),
+        ) {
+            let diff_ms = (ms_a - ms_b).abs();
+            let min_diff_ms = if has_ms_a && has_ms_b {
+                BURST_MIN_MS_TIMESTAMP_DIFF
+            } else if pref_a == pref_b {
+                BURST_MIN_SAME_PREFIX_SEC_DIFF_MS
+            } else {
+                BURST_MIN_CAPTURE_DIFF_MS
+            };
+            if (min_diff_ms..=BURST_MAX_MS_TIMESTAMP_DIFF).contains(&diff_ms) {
+                signals.push(format!(
+                    "파일명 촬영시각 {:.2}초 차이 ({} ↔ {})",
+                    diff_ms as f64 / 1000.0,
+                    name_a.trim(),
+                    name_b.trim()
+                ));
+            }
+        } else if let (Some((pref_a, num_a, _)), Some((pref_b, num_b, _))) = (
+            split_trailing_counter(&stem_a),
+            split_trailing_counter(&stem_b),
+        ) {
+            if pref_a == pref_b {
+                let delta = num_a.abs_diff(num_b);
+                if (1..=BURST_MAX_FILENAME_SEQ_DELTA).contains(&delta) {
+                    signals.push(format!(
+                        "연번 파일명 ({} ↔ {})",
+                        name_a.trim(),
+                        name_b.trim()
+                    ));
+                }
+            }
+        }
+    }
+
+    if signals.is_empty() {
+        None
+    } else {
+        Some(format!("연속 촬영(연사) 의심 — {}", signals.join(", ")))
+    }
+}
+
+/// Deterministic chronological sort key for burst frame sequencing and stack asset ordering.
+/// Prefers EXIF capture timestamp, then embedded filename capture timestamp, then fallback capture time.
+pub fn burst_frame_sort_key(
+    file_name: &str,
+    exif_capture_iso: Option<&str>,
+    fallback_capture_iso: Option<&str>,
+    asset_id: &str,
+) -> (u8, i64, String, String) {
+    let stem = normalize_filename_stem(file_name);
+    let epoch_ms = exif_capture_iso
+        .and_then(parse_capture_iso_epoch_ms)
+        .or_else(|| parse_filename_capture_timestamp_ms(&stem).map(|(_, ms, _)| ms))
+        .or_else(|| fallback_capture_iso.and_then(parse_capture_iso_epoch_ms));
+
+    let name_lower = file_name.trim().to_ascii_lowercase();
+    let id_trimmed = asset_id.trim().to_string();
+    match epoch_ms {
+        Some(ms) => (0, ms, name_lower, id_trimmed),
+        None => (1, i64::MAX, name_lower, id_trimmed),
+    }
+}
+
+/// Builds the ordered `assetIds` payload for `POST /api/stacks`.
+/// Keeps `winner.id` at index `0` (Immich primary/cover asset) and orders remaining assets
+/// chronologically by capture timestamp, then lowercase filename, then asset ID.
+pub fn build_ordered_stack_asset_ids(
+    winner: &ImmichDuplicateAssetDto,
+    losers: &[ImmichDuplicateAssetDto],
+) -> Vec<String> {
+    let mut ordered_losers: Vec<&ImmichDuplicateAssetDto> = losers.iter().collect();
+    ordered_losers.sort_by_key(|l| {
+        burst_frame_sort_key(
+            &l.original_file_name,
+            asset_exif_capture_iso(l).as_deref(),
+            asset_capture_iso(l).as_deref(),
+            &l.id,
+        )
+    });
+
+    let mut ids = Vec::with_capacity(1 + ordered_losers.len());
+    ids.push(winner.id.trim().to_string());
+    for loser in ordered_losers {
+        let clean = loser.id.trim();
+        if !clean.is_empty() && !ids.iter().any(|existing| existing == clean) {
+            ids.push(clean.to_string());
+        }
+    }
+    ids
+}
+
+/// Tighter metadata continuity check used specifically for classifying burst sequences.
+/// Enforces a hard 15s upper bound on comparable EXIF capture deltas so shots taken minutes apart
+/// are never auto-grouped into a burst stack even if filenames happen to be sequential.
+fn detect_tight_burst_pair_metadata(
+    name_a: &str,
+    exif_capture_iso_a: Option<&str>,
+    has_camera_exif_a: bool,
+    name_b: &str,
+    exif_capture_iso_b: Option<&str>,
+    has_camera_exif_b: bool,
+) -> Option<String> {
+    let stem_a = normalize_filename_stem(name_a);
+    let stem_b = normalize_filename_stem(name_b);
+    let same_unique_stem = !stem_a.is_empty() && stem_a == stem_b && is_unique_asset_stem(&stem_a);
+    if same_unique_stem {
+        return None;
+    }
+
+    let exif_diff_ms = if has_camera_exif_a == has_camera_exif_b {
+        if let (Some(iso_a), Some(iso_b)) = (exif_capture_iso_a, exif_capture_iso_b) {
+            if let (Some(ms_a), Some(ms_b)) = (
+                parse_capture_iso_epoch_ms(iso_a),
+                parse_capture_iso_epoch_ms(iso_b),
+            ) {
+                Some((ms_a - ms_b).abs())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if exif_diff_ms.is_some_and(|d| d > BURST_STACK_MAX_CAPTURE_DIFF_MS) {
+        return None;
+    }
+
+    let mut signals: Vec<String> = Vec::new();
+    if let Some(diff_ms) = exif_diff_ms {
+        if (BURST_STACK_MIN_EXIF_DIFF_MS..=BURST_STACK_MAX_CAPTURE_DIFF_MS).contains(&diff_ms) {
+            signals.push(format!("촬영시각 {:.1}초 간격", diff_ms as f64 / 1000.0));
+        }
+    }
+
+    if !stem_a.is_empty() && !stem_b.is_empty() && stem_a != stem_b {
+        let mut pushed_filename_ts = false;
+        if let (Some((pref_a, ms_a, has_ms_a)), Some((pref_b, ms_b, has_ms_b))) = (
+            parse_filename_capture_timestamp_ms(&stem_a),
+            parse_filename_capture_timestamp_ms(&stem_b),
+        ) {
+            let diff_ms = (ms_a - ms_b).abs();
+            // Hard upper bound on filename capture timestamps as well so BURST tokens cannot
+            // bypass the 15s limit when EXIF is absent or asymmetric.
+            if diff_ms > BURST_STACK_MAX_CAPTURE_DIFF_MS {
+                return None;
+            }
+            let min_diff_ms = if has_ms_a && has_ms_b {
+                BURST_MIN_MS_TIMESTAMP_DIFF
+            } else if pref_a == pref_b {
+                BURST_MIN_SAME_PREFIX_SEC_DIFF_MS
+            } else {
+                BURST_STACK_MIN_EXIF_DIFF_MS
+            };
+            if (min_diff_ms..=BURST_STACK_MAX_CAPTURE_DIFF_MS).contains(&diff_ms) {
+                signals.push(format!(
+                    "파일명 촬영시각 {:.2}초 간격 ({} ↔ {})",
+                    diff_ms as f64 / 1000.0,
+                    name_a.trim(),
+                    name_b.trim()
+                ));
+                pushed_filename_ts = true;
+            }
+        }
+
+        if !pushed_filename_ts {
+            if let (Some((pref_a, num_a, _)), Some((pref_b, num_b, _))) = (
+                split_trailing_counter(&stem_a),
+                split_trailing_counter(&stem_b),
+            ) {
+                if pref_a == pref_b {
+                    let delta = num_a.abs_diff(num_b);
+                    if (1..=BURST_MAX_FILENAME_SEQ_DELTA).contains(&delta) {
+                        signals.push(format!(
+                            "연번 파일명 ({} ↔ {})",
+                            name_a.trim(),
+                            name_b.trim()
+                        ));
+                    }
+                }
+            }
+        }
+
+        if name_a.to_ascii_lowercase().contains("burst")
+            && name_b.to_ascii_lowercase().contains("burst")
+        {
+            signals.push("BURST 연사 파일명".to_string());
+        }
+    }
+
+    if signals.is_empty() {
+        None
+    } else {
+        Some(signals.join(", "))
+    }
+}
+
+pub struct BurstFrameInput<'a> {
+    pub asset_id: &'a str,
+    pub file_name: &'a str,
+    pub exif_capture_iso: Option<&'a str>,
+    pub fallback_capture_iso: Option<&'a str>,
+    pub has_camera_exif: bool,
+    pub sig: &'a ImageSignature,
+}
+
+/// Evaluates a chronologically ordered sequence of candidate images to determine whether they form
+/// a genuine continuous-shooting (burst) sequence rather than identical copies, cropped/filtered
+/// edits, or unrelated scenes.
+///
+/// Requires ALL adjacent frame pairs `(F[i], F[i+1])` to satisfy:
+/// 1. Tight burst metadata continuity (`<= 15s`, distinct non-copy stems)
+/// 2. Visual non-identity (fails `verify_ultra_strict_burst_override`)
+/// 3. Adjacent-frame scene continuity (`aspect_ratio`, `rgb_correlation`, `dHash`, `chroma_mae`, `color_mae`)
+pub fn evaluate_burst_sequence_candidate(
+    frames: &[BurstFrameInput<'_>],
+    precomputed_hires_sims: &HashMap<(String, String), VisualSimilarity>,
+) -> Option<String> {
+    if frames.len() < 2 {
+        return None;
+    }
+
+    let mut ordered_indices: Vec<usize> = (0..frames.len()).collect();
+    ordered_indices.sort_by_key(|&idx| {
+        let f = &frames[idx];
+        burst_frame_sort_key(
+            f.file_name,
+            f.exif_capture_iso,
+            f.fallback_capture_iso,
+            f.asset_id,
+        )
+    });
+
+    let mut first_meta_signal: Option<String> = None;
+    let mut min_rgb_corr = f32::INFINITY;
+    let mut max_dhash_dist = 0u32;
+    let mut max_p98_diff = 0.0f32;
+    let mut pair_count = 0usize;
+
+    for pair in ordered_indices.windows(2) {
+        let a = &frames[pair[0]];
+        let b = &frames[pair[1]];
+
+        let meta_signal = detect_tight_burst_pair_metadata(
+            a.file_name,
+            a.exif_capture_iso,
+            a.has_camera_exif,
+            b.file_name,
+            b.exif_capture_iso,
+            b.has_camera_exif,
+        )?;
+
+        // Use high-res preview similarity when available (winner<->loser pairs); non-winner
+        // adjacent pairs in 3+ frame bursts evaluate against chunk signatures.
+        let sim = precomputed_hires_sims
+            .get(&(a.asset_id.to_string(), b.asset_id.to_string()))
+            .or_else(|| precomputed_hires_sims.get(&(b.asset_id.to_string(), a.asset_id.to_string())))
+            .cloned()
+            .unwrap_or_else(|| compare_signatures(a.sig, b.sig));
+
+        // Reject if adjacent frames are visually identical copies (should be merged, not stacked)
+        if verify_ultra_strict_burst_override(&sim).is_ok() {
+            return None;
+        }
+
+        // Adjacent-frame scene continuity gate
+        if sim.low_variance_warning
+            || sim.aspect_ratio_diff > BURST_STACK_MAX_ASPECT_RATIO_DIFF
+            || sim.rgb_correlation < BURST_STACK_MIN_RGB_CORRELATION
+            || sim.dhash_distance > BURST_STACK_MAX_DHASH_DISTANCE
+            || sim.chroma_mae > BURST_STACK_MAX_CHROMA_MAE
+            || sim.color_mae > BURST_STACK_MAX_COLOR_MAE
+        {
+            return None;
+        }
+
+        if first_meta_signal.is_none() {
+            first_meta_signal = Some(meta_signal);
+        }
+        if sim.rgb_correlation < min_rgb_corr {
+            min_rgb_corr = sim.rgb_correlation;
+        }
+        if sim.dhash_distance > max_dhash_dist {
+            max_dhash_dist = sim.dhash_distance;
+        }
+        if sim.p98_luma_diff > max_p98_diff {
+            max_p98_diff = sim.p98_luma_diff;
+        }
+        pair_count += 1;
+    }
+
+    let meta_summary = first_meta_signal?;
+    Some(format!(
+        "연속 촬영(연사) 판별 — {} · 인접 {}쌍 연속 유사(최소 유사도 {:.1}%, 최대 dHash {}/64, 최대 상위2%차 {:.1}%)",
+        meta_summary,
+        pair_count,
+        min_rgb_corr.clamp(0.0, 1.0) * 100.0,
+        max_dhash_dist,
+        max_p98_diff * 100.0
+    ))
+}
+
+/// Shared visual safety verifier used by both trash reverse-audit and duplicate smart-merge (#3).
+/// Returns `Ok(sim)` only when two images pass every visual, aspect-ratio, chroma, 8x8 local-patch,
+/// and p98 micro-change guard; returns `Err((sim, reason))` so callers can report metrics without
+/// recomputing `compare_signatures`.
+pub fn verify_visual_duplicate_pair(
+    a: &ImageSignature,
+    b: &ImageSignature,
+) -> std::result::Result<VisualSimilarity, (VisualSimilarity, String)> {
+    let sim = compare_signatures(a, b);
+    if sim.low_variance_warning {
+        return Err((
+            sim,
+            format!(
+                "단색 또는 저대비 이미지 (dHash {}/64)",
+                sim.dhash_distance
+            ),
+        ));
+    }
+
+    let mut reasons: Vec<String> = Vec::new();
+    if sim.aspect_ratio_diff > SAFE_MAX_ASPECT_RATIO_DIFF {
+        reasons.push(format!("종횡비 차이 {:.1}%", sim.aspect_ratio_diff * 100.0));
+    }
+    if sim.dhash_distance > SAFE_MAX_DHASH_DISTANCE {
+        reasons.push(format!("dHash {}/64", sim.dhash_distance));
+    }
+    if sim.rgb_correlation < SAFE_MIN_RGB_CORRELATION {
+        reasons.push(format!(
+            "유사도 {:.1}%",
+            sim.rgb_correlation.clamp(0.0, 1.0) * 100.0
+        ));
+    }
+    if sim.chroma_mae > SAFE_MAX_CHROMA_MAE {
+        reasons.push(format!("색상·채도 차이 {:.2}", sim.chroma_mae));
+    }
+    if sim.max_patch_chroma_mae > SAFE_MAX_PATCH_CHROMA_MAE {
+        reasons.push(format!(
+            "국소 색상·마킹 차이 {:.2}",
+            sim.max_patch_chroma_mae
+        ));
+    }
+    if sim.max_patch_mae > SAFE_MAX_PATCH_MAE {
+        reasons.push(format!(
+            "국소 세부·텍스트 차이 {:.1}%",
+            sim.max_patch_mae * 100.0
+        ));
+    }
+    if sim.p98_luma_diff > SAFE_MAX_P98_LUMA_DIFF {
+        reasons.push(format!(
+            "미세 변화(상위2%) {:.1}%",
+            sim.p98_luma_diff * 100.0
+        ));
+    }
+
+    if reasons.is_empty() {
+        Ok(sim)
+    } else {
+        Err((sim, reasons.join(" · ")))
+    }
+}
+
+/// Ultra-strict pixel-identity verifier used ONLY on 2nd-pass high-resolution (`size=preview`)
+/// signatures to safely override a metadata-only burst warning (e.g. messenger re-saves with
+/// sequential filenames, app re-exports minutes later, or camera EXIF timestamp drift on the
+/// exact same photograph). Any subtle handheld shake, blink, or pose shift exceeds these limits.
+pub fn verify_ultra_strict_burst_override(sim: &VisualSimilarity) -> std::result::Result<(), String> {
+    if sim.low_variance_warning {
+        return Err(format!(
+            "단색 또는 저대비 이미지 (dHash {}/64)",
+            sim.dhash_distance
+        ));
+    }
+
+    let mut reasons: Vec<String> = Vec::new();
+    if sim.aspect_ratio_diff > BURST_OVERRIDE_MAX_ASPECT_RATIO_DIFF {
+        reasons.push(format!("종횡비 차이 {:.1}%", sim.aspect_ratio_diff * 100.0));
+    }
+    if sim.dhash_distance > BURST_OVERRIDE_MAX_DHASH_DISTANCE {
+        reasons.push(format!("dHash {}/64", sim.dhash_distance));
+    }
+    if sim.rgb_correlation < BURST_OVERRIDE_MIN_RGB_CORRELATION {
+        reasons.push(format!(
+            "유사도 {:.2}%",
+            sim.rgb_correlation.clamp(0.0, 1.0) * 100.0
+        ));
+    }
+    if sim.color_mae > BURST_OVERRIDE_MAX_COLOR_MAE {
+        reasons.push(format!("밝기·노출 차이 {:.3}", sim.color_mae));
+    }
+    if sim.chroma_mae > BURST_OVERRIDE_MAX_CHROMA_MAE {
+        reasons.push(format!("색상차 {:.3}", sim.chroma_mae));
+    }
+    if sim.max_patch_chroma_mae > BURST_OVERRIDE_MAX_PATCH_CHROMA_MAE {
+        reasons.push(format!("국소색상차 {:.3}", sim.max_patch_chroma_mae));
+    }
+    if sim.max_patch_mae > BURST_OVERRIDE_MAX_PATCH_MAE {
+        reasons.push(format!("최대패치 {:.1}%", sim.max_patch_mae * 100.0));
+    }
+    if sim.p98_luma_diff > BURST_OVERRIDE_MAX_P98_LUMA_DIFF {
+        reasons.push(format!("상위2% {:.1}%", sim.p98_luma_diff * 100.0));
+    }
+
+    if reasons.is_empty() {
+        Ok(())
+    } else {
+        Err(reasons.join(" · "))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum HighResPreviewOutcome {
+    Passed(VisualSimilarity),
+    Rejected(VisualSimilarity, String),
+    PreviewUnavailable,
+    TransientError(String),
+}
+
+/// Performs a transient 2nd-pass visual verification against Immich `size=preview` (~1440px)
+/// using 2x high-resolution `8x8` patch & `p98` metrics.
+///
+/// Distinguishes genuine unavailability (`PreviewUnavailable` on HTTP 404/400/422) from transient
+/// server/network/decode failures (`TransientError`) so callers can fail-closed on errors instead
+/// of silently falling back to 250px thumbnails.
+pub async fn verify_pair_high_res_preview(
+    immich_target: &ImmichTarget,
+    asset_a_id: &str,
+    asset_b_id: &str,
+) -> HighResPreviewOutcome {
+    let (res_a, res_b) = tokio::join!(
+        immich_target.fetch_preview_bytes(asset_a_id),
+        immich_target.fetch_preview_bytes(asset_b_id)
+    );
+    let bytes_a = match res_a {
+        Ok(Some((bytes, _))) => bytes,
+        Ok(None) => return HighResPreviewOutcome::PreviewUnavailable,
+        Err(err) => {
+            return HighResPreviewOutcome::TransientError(format!(
+                "고해상도 프리뷰 조회 오류(Fail-Closed): {}",
+                err
+            ))
+        }
+    };
+    let bytes_b = match res_b {
+        Ok(Some((bytes, _))) => bytes,
+        Ok(None) => return HighResPreviewOutcome::PreviewUnavailable,
+        Err(err) => {
+            return HighResPreviewOutcome::TransientError(format!(
+                "고해상도 프리뷰 조회 오류(Fail-Closed): {}",
+                err
+            ))
+        }
+    };
+
+    let decoded = tokio::task::spawn_blocking(move || {
+        (
+            decode_high_res_image_signature(&bytes_a),
+            decode_high_res_image_signature(&bytes_b),
+        )
+    })
+    .await;
+
+    let Ok((Some(hi_a), Some(hi_b))) = decoded else {
+        return HighResPreviewOutcome::TransientError(
+            "고해상도 프리뷰 이미지 디코딩 실패(Fail-Closed)".to_string(),
+        );
+    };
+
+    match verify_visual_duplicate_pair(&hi_a, &hi_b) {
+        Ok(sim) => HighResPreviewOutcome::Passed(sim),
+        Err((sim, reason)) => HighResPreviewOutcome::Rejected(sim, reason),
+    }
+}
+
+/// Fail-closed verifier for video duplicate pairs: requires valid thumbnails, known matching duration,
+/// compatible aspect ratio, and visual similarity.
+pub fn verify_visual_duplicate_video_pair(
+    winner_sig: Option<&ImageSignature>,
+    loser_sig: Option<&ImageSignature>,
+    winner_duration_secs: Option<f64>,
+    loser_duration_secs: Option<f64>,
+) -> std::result::Result<VisualSimilarity, (Option<VisualSimilarity>, String)> {
+    let (Some(w_sig), Some(l_sig)) = (winner_sig, loser_sig) else {
+        return Err((
+            None,
+            "영상 썸네일 시각 검증 불가(Fail-Closed)로 자동 병합 보류".to_string(),
+        ));
+    };
+
+    let sim = compare_signatures(w_sig, l_sig);
+    let mut reasons: Vec<String> = Vec::new();
+
+    match (winner_duration_secs, loser_duration_secs) {
+        (Some(dw), Some(dl)) => {
+            let abs_diff = (dw - dl).abs();
+            let rel_diff = abs_diff / dw.max(dl).max(1e-6);
+            if abs_diff > VIDEO_MAX_DURATION_ABS_DIFF_SECS
+                && rel_diff > VIDEO_MAX_DURATION_REL_DIFF
+            {
+                reasons.push(format!("영상 재생시간 차이 ({:.1}초 ↔ {:.1}초)", dw, dl));
+            }
+        }
+        _ => {
+            reasons.push("영상 재생시간 정보 누락(Fail-Closed)으로 자동 병합 보류".to_string());
+        }
+    }
+
+    if sim.low_variance_warning {
+        reasons.push(format!(
+            "단색 또는 저대비 영상 프레임 (dHash {}/64)",
+            sim.dhash_distance
+        ));
+    }
+    if sim.aspect_ratio_diff > SAFE_MAX_ASPECT_RATIO_DIFF {
+        reasons.push(format!(
+            "영상 종횡비 차이 {:.1}%",
+            sim.aspect_ratio_diff * 100.0
+        ));
+    }
+    if sim.dhash_distance > VIDEO_SAFE_MAX_DHASH_DISTANCE {
+        reasons.push(format!("영상 dHash {}/64", sim.dhash_distance));
+    }
+    if !sim.low_variance_warning && sim.rgb_correlation < VIDEO_SAFE_MIN_RGB_CORRELATION {
+        reasons.push(format!(
+            "영상 프레임 유사도 {:.1}%",
+            sim.rgb_correlation.clamp(0.0, 1.0) * 100.0
+        ));
+    }
+    if sim.chroma_mae > VIDEO_SAFE_MAX_CHROMA_MAE {
+        reasons.push(format!("영상 색상 차이 {:.2}", sim.chroma_mae));
+    }
+
+    if reasons.is_empty() {
+        Ok(sim)
+    } else {
+        Err((Some(sim), reasons.join(" · ")))
+    }
+}
+
+pub fn is_aspect_ratio_compatible(a: &ImageSignature, b: &ImageSignature) -> bool {
+    let max_ar = a.aspect_ratio.max(b.aspect_ratio).max(1e-9);
+    let diff = ((a.aspect_ratio - b.aspect_ratio).abs() / max_ar).clamp(0.0, 1.0);
+    diff <= SAFE_MAX_ASPECT_RATIO_DIFF
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    fn encode_rgb(img: &RgbImage, fmt: ImageFormat) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, fmt).unwrap();
+        buf.into_inner()
+    }
+
+    fn make_colorful_pattern(w: u32, h: u32) -> RgbImage {
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w.max(1) as f32;
+                let fy = y as f32 / h.max(1) as f32;
+                // Distinct multi-region color & luminance structure
+                let (r, g, b) = if fy < 0.35 {
+                    // Blue sky gradient with bright sun circle on right
+                    let dx = fx - 0.78;
+                    let dy = fy - 0.18;
+                    if dx * dx + dy * dy < 0.015 {
+                        (255, 240, 120)
+                    } else {
+                        (
+                            (40.0 + fx * 60.0) as u8,
+                            (110.0 + fy * 140.0) as u8,
+                            (210.0 + fx * 40.0) as u8,
+                        )
+                    }
+                } else if fy < 0.7 {
+                    // Red barn on left, green forest on right
+                    if fx < 0.45 {
+                        (
+                            (190.0 + fx * 80.0) as u8,
+                            (45.0 + fy * 30.0) as u8,
+                            (40.0 + fx * 20.0) as u8,
+                        )
+                    } else {
+                        (
+                            (35.0 + fx * 40.0) as u8,
+                            (145.0 + fy * 70.0) as u8,
+                            (45.0 + fy * 30.0) as u8,
+                        )
+                    }
+                } else {
+                    // Warm sandy foreground with diagonal stripes
+                    let stripe = if ((x / 12 + y / 12) % 2) == 0 { 25 } else { 0 };
+                    (
+                        (200u16 + stripe).min(255) as u8,
+                        (165u16 + stripe).min(255) as u8,
+                        (95u16 + stripe).min(255) as u8,
+                    )
+                };
+                img.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn test_tall_portrait_screenshot_uses_64x256_grid_and_catches_single_line_text_diff() {
+        // 9:20 phone screenshot aspect ratio (180x400 -> ar = 0.45 < 0.65 -> 64x256 patch grid)
+        let make_tall_shot = |changed_line: bool| -> RgbImage {
+            let (w, h) = (180u32, 400u32);
+            let mut img = RgbImage::from_pixel(w, h, Rgb([246, 247, 250]));
+            for y in 0..36 {
+                for x in 0..w {
+                    img.put_pixel(x, y, Rgb([30, 40, 65]));
+                }
+            }
+            for row in 0..12u32 {
+                let y0 = 52 + row * 28;
+                for y in y0..(y0 + 10) {
+                    for x in 14..(w - 14) {
+                        let ink = if row == 5 && changed_line {
+                            x > 95 && ((x / 3) % 2 == 0)
+                        } else if row == 5 {
+                            x < 85 && ((x / 3) % 2 == 0)
+                        } else {
+                            (x / 4) % 3 != 0
+                        };
+                        if ink {
+                            img.put_pixel(x, y, Rgb([20, 22, 26]));
+                        }
+                    }
+                }
+            }
+            img
+        };
+
+        let sig_a =
+            decode_image_signature(&encode_rgb(&make_tall_shot(false), ImageFormat::Png)).unwrap();
+        let sig_b =
+            decode_image_signature(&encode_rgb(&make_tall_shot(true), ImageFormat::Png)).unwrap();
+        assert_eq!((sig_a.patch_w, sig_a.patch_h), (64, 256));
+        assert!(verify_visual_duplicate_pair(&sig_a, &sig_b).is_err());
+    }
+
+    #[test]
+    fn test_one_pixel_shifted_landscape_is_caught_by_strict_zero_shift() {
+        // Strict 0-shift guard must catch even a 1px horizontal pan on detailed scenery
+        let base = make_colorful_pattern(128, 128);
+        let mut img_a = base.clone();
+        for y in 64..96 {
+            for x in 64..96 {
+                let picket = if (x % 3) == 0 {
+                    Rgb([245, 245, 245])
+                } else {
+                    Rgb([20, 25, 30])
+                };
+                img_a.put_pixel(x, y, picket);
+            }
+        }
+        let mut img_b = RgbImage::new(128, 128);
+        for y in 0..128 {
+            for x in 0..128 {
+                img_b.put_pixel(x, y, *img_a.get_pixel((x + 1).min(127), y));
+            }
+        }
+
+        let sig_a = decode_image_signature(&encode_rgb(&img_a, ImageFormat::Png)).unwrap();
+        let sig_b = decode_image_signature(&encode_rgb(&img_b, ImageFormat::Png)).unwrap();
+        let (sim, err) = verify_visual_duplicate_pair(&sig_a, &sig_b)
+            .expect_err("1px landscape pan must be caught under strict 0-shift mode");
+        assert!(sim.max_patch_mae > SAFE_MAX_PATCH_MAE);
+        assert!(err.contains("국소 세부·텍스트 차이"));
+    }
+
+    #[test]
+    fn test_subtle_localized_pose_change_caught_by_8x8_patch_and_p98_guard() {
+        let base = make_colorful_pattern(256, 256);
+        let mut posed = base.clone();
+        // Small localized change (~10x10 region, < 0.2% of frame): simulates subtle eye/mouth/hand movement
+        for y in 112..122 {
+            for x in 112..122 {
+                posed.put_pixel(x, y, Rgb([245, 235, 225]));
+            }
+        }
+
+        let sig_a = decode_high_res_image_signature(&encode_rgb(&base, ImageFormat::Png)).unwrap();
+        let sig_b = decode_high_res_image_signature(&encode_rgb(&posed, ImageFormat::Png)).unwrap();
+        assert_eq!((sig_a.patch_w, sig_a.patch_h), (256, 256));
+
+        let (sim, err) = verify_visual_duplicate_pair(&sig_a, &sig_b)
+            .expect_err("subtle small-region pose change must be caught by 8x8 patch guard");
+        assert!(
+            sim.max_patch_mae > SAFE_MAX_PATCH_MAE,
+            "expected max_patch_mae > {}, got {}",
+            SAFE_MAX_PATCH_MAE,
+            sim.max_patch_mae
+        );
+        assert!(err.contains("국소 세부·텍스트 차이"));
+    }
+
+    #[test]
+    fn test_high_res_preview_png_vs_jpeg_reencoded_passes_strict_guard() {
+        let photo = make_colorful_pattern(320, 240);
+        let png_bytes = encode_rgb(&photo, ImageFormat::Png);
+        let jpg_bytes = encode_rgb(&photo, ImageFormat::Jpeg);
+
+        let hi_a = decode_high_res_image_signature(&png_bytes).unwrap();
+        let hi_b = decode_high_res_image_signature(&jpg_bytes).unwrap();
+        let sim = verify_visual_duplicate_pair(&hi_a, &hi_b)
+            .expect("genuine PNG vs JPEG copy of identical photo must pass high-res strict guard");
+        assert!(sim.dhash_distance <= SAFE_MAX_DHASH_DISTANCE);
+        assert!(sim.rgb_correlation >= SAFE_MIN_RGB_CORRELATION);
+        assert!(sim.max_patch_mae <= SAFE_MAX_PATCH_MAE);
+        assert!(sim.p98_luma_diff <= SAFE_MAX_P98_LUMA_DIFF);
+    }
+
+    #[test]
+    fn test_ultra_strict_burst_override_passes_identical_reencode_and_blocks_subtle_shift() {
+        let base = make_colorful_pattern(256, 256);
+        let png_bytes = encode_rgb(&base, ImageFormat::Png);
+        let jpg_bytes = encode_rgb(&base, ImageFormat::Jpeg);
+
+        let hi_png = decode_high_res_image_signature(&png_bytes).unwrap();
+        let hi_jpg = decode_high_res_image_signature(&jpg_bytes).unwrap();
+        let reencode_sim = compare_signatures(&hi_png, &hi_jpg);
+        assert!(
+            verify_ultra_strict_burst_override(&reencode_sim).is_ok(),
+            "identical PNG vs JPEG reencode must pass ultra-strict burst override: {:?}",
+            reencode_sim
+        );
+
+        // Subtle handheld micro-shift (p98 = 5.5%): passes standard 9% guard, MUST fail ultra-strict 4% guard!
+        let subtle_sim = VisualSimilarity {
+            dhash_distance: 0,
+            rgb_correlation: 0.998,
+            color_mae: 0.008,
+            chroma_mae: 0.006,
+            max_patch_chroma_mae: 0.012,
+            max_patch_mae: 0.025,
+            p98_luma_diff: 0.055,
+            aspect_ratio_diff: 0.0,
+            low_variance_warning: false,
+        };
+        let err = verify_ultra_strict_burst_override(&subtle_sim).unwrap_err();
+        assert!(err.contains("상위2%"), "expected p98 reason, got {}", err);
+
+        // Exposure-bracketed (AEB) uniform brightness shift (+24 RGB): dHash/RGB-corr/chroma/mean-centered patch
+        // stay near-identical, so `color_mae` MUST catch it!
+        let mut brighter = base.clone();
+        for px in brighter.pixels_mut() {
+            *px = Rgb([
+                px[0].saturating_add(24),
+                px[1].saturating_add(24),
+                px[2].saturating_add(24),
+            ]);
+        }
+        let brighter_png = encode_rgb(&brighter, ImageFormat::Png);
+        let hi_bright = decode_high_res_image_signature(&brighter_png).unwrap();
+        let aeb_sim = compare_signatures(&hi_png, &hi_bright);
+        let aeb_err = verify_ultra_strict_burst_override(&aeb_sim).unwrap_err();
+        assert!(
+            aeb_err.contains("밝기·노출 차이"),
+            "exposure-bracketed shift must be caught by color_mae, got {} (sim={:?})",
+            aeb_err,
+            aeb_sim
+        );
+
+        // Low-variance solid image must never override burst metadata
+        let flat_sim = VisualSimilarity {
+            low_variance_warning: true,
+            ..subtle_sim
+        };
+        assert!(verify_ultra_strict_burst_override(&flat_sim).is_err());
+    }
+
+    #[test]
+    fn test_p98_luma_diff_guard_catches_distributed_micro_changes() {
+        let base = make_colorful_pattern(128, 128);
+        let mut shifted = base.clone();
+        // Perturb ~3.5% of pixels across multiple blocks by +55 luma so p98 exceeds 0.09
+        for y in (4..124).step_by(6) {
+            for x in (4..124).step_by(6) {
+                let p = shifted.get_pixel(x, y);
+                shifted.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        p[0].saturating_add(70),
+                        p[1].saturating_add(70),
+                        p[2].saturating_add(70),
+                    ]),
+                );
+            }
+        }
+        let sig_a = decode_image_signature(&encode_rgb(&base, ImageFormat::Png)).unwrap();
+        let sig_b = decode_image_signature(&encode_rgb(&shifted, ImageFormat::Png)).unwrap();
+        let (sim, err) = verify_visual_duplicate_pair(&sig_a, &sig_b)
+            .expect_err("distributed >2% luma change must be caught by p98 guard");
+        assert!(
+            sim.p98_luma_diff > SAFE_MAX_P98_LUMA_DIFF,
+            "expected p98_luma_diff > {}, got {}",
+            SAFE_MAX_P98_LUMA_DIFF,
+            sim.p98_luma_diff
+        );
+        assert!(
+            err.contains("미세 변화(상위2%)"),
+            "expected p98 reason, got: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_dhash_edge_mask_ignores_flat_jitter_and_falls_back_on_sparse_horizontal_mask() {
+        // 1. Horizontal-only bands (black top half, white bottom half): 0 horizontal gradient bits!
+        //    Sparse mask (< 8 active bits) must fall back to unmasked dHash rather than vacuously returning 0.
+        let mut horiz_a = RgbImage::new(64, 64);
+        let mut horiz_b = RgbImage::new(64, 64);
+        for y in 0..64 {
+            for x in 0..64 {
+                let v = if y < 32 { 30 } else { 225 };
+                horiz_a.put_pixel(x, y, Rgb([v, v, v]));
+                // Add a tiny +1 monotonic horizontal ramp so unmasked dhash bits flip to all-1s
+                let vb = v.saturating_add((x / 32) as u8);
+                horiz_b.put_pixel(x, y, Rgb([vb, vb, vb]));
+            }
+        }
+        let sig_a = decode_image_signature(&encode_rgb(&horiz_a, ImageFormat::Png)).unwrap();
+        let sig_b = decode_image_signature(&encode_rgb(&horiz_b, ImageFormat::Png)).unwrap();
+        assert!(
+            (sig_a.dhash_edge_mask | sig_b.dhash_edge_mask).count_ones() < DHASH_MIN_ACTIVE_BITS
+        );
+        let sim = compare_signatures(&sig_a, &sig_b);
+        assert_eq!(sim.dhash_distance, (sig_a.dhash ^ sig_b.dhash).count_ones());
+        assert!(sim.dhash_distance > 0);
+    }
+
+    #[test]
+    fn test_near_solid_noisy_image_triggers_low_variance_warning() {
+        let mut near_solid = RgbImage::from_pixel(64, 64, Rgb([240, 240, 240]));
+        near_solid.put_pixel(10, 10, Rgb([242, 240, 240]));
+        near_solid.put_pixel(50, 50, Rgb([238, 240, 240]));
+
+        let sig = decode_image_signature(&encode_rgb(&near_solid, ImageFormat::Png)).unwrap();
+        assert!(
+            !sig.rgb_valid,
+            "near-solid low-contrast image must trigger low_variance_warning"
+        );
+        assert!(verify_visual_duplicate_pair(&sig, &sig).is_err());
+    }
+
+    #[test]
+    fn test_localized_color_highlight_caught_by_max_patch_chroma_mae() {
+        let base = make_colorful_pattern(160, 120);
+        let mut highlighted = base.clone();
+        // Repaint one quadrant block with same-ish luma but strong magenta/cyan chroma shift
+        for y in 0..30 {
+            for x in 0..40 {
+                highlighted.put_pixel(x, y, Rgb([250, 40, 220]));
+            }
+        }
+
+        let sig_a = decode_image_signature(&encode_rgb(&base, ImageFormat::Png)).unwrap();
+        let sig_b = decode_image_signature(&encode_rgb(&highlighted, ImageFormat::Png)).unwrap();
+        let sim = compare_signatures(&sig_a, &sig_b);
+        assert!(
+            sim.max_patch_chroma_mae > SAFE_MAX_PATCH_CHROMA_MAE,
+            "expected max_patch_chroma_mae > {}, got {}",
+            SAFE_MAX_PATCH_CHROMA_MAE,
+            sim.max_patch_chroma_mae
+        );
+        let (_, err) = verify_visual_duplicate_pair(&sig_a, &sig_b).unwrap_err();
+        assert!(err.contains("국소 색상·마킹 차이"));
+    }
+
+    #[test]
+    fn test_video_verification_fail_closed_and_duration_guard() {
+        let frame = make_colorful_pattern(160, 120);
+        let sig_a = decode_image_signature(&encode_rgb(&frame, ImageFormat::Png)).unwrap();
+        let sig_b = decode_image_signature(&encode_rgb(&frame, ImageFormat::Jpeg)).unwrap();
+
+        // 1. Missing thumbnail -> Fail-Closed
+        let err_missing =
+            verify_visual_duplicate_video_pair(Some(&sig_a), None, Some(15.0), Some(15.0))
+                .unwrap_err();
+        assert!(err_missing.1.contains("Fail-Closed"));
+
+        // 2. Duration mismatch (10s vs 120s) -> Held back
+        let err_dur =
+            verify_visual_duplicate_video_pair(Some(&sig_a), Some(&sig_b), Some(120.0), Some(10.0))
+                .unwrap_err();
+        assert!(err_dur.1.contains("재생시간 차이"));
+
+        // 3. Missing duration on either side -> Fail-Closed
+        let err_no_dur =
+            verify_visual_duplicate_video_pair(Some(&sig_a), Some(&sig_b), None, Some(60.0))
+                .unwrap_err();
+        assert!(err_no_dur.1.contains("재생시간 정보 누락"));
+
+        // 4. Matching thumbnail + duration within tolerance -> Pass
+        let ok = verify_visual_duplicate_video_pair(
+            Some(&sig_a),
+            Some(&sig_b),
+            Some(60.0),
+            Some(59.5),
+        );
+        assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn test_boundary_aspect_ratio_patch_mae_is_symmetric() {
+        // Same image at 130x201 (ar = 0.6467 < 0.65 -> 64x256) vs resized 131x200 (ar = 0.655 >= 0.65 -> 128x128)
+        let img_a = make_colorful_pattern(130, 201);
+        let img_b = image::imageops::resize(&img_a, 131, 200, FilterType::Triangle);
+        let sig_a = decode_image_signature(&encode_rgb(&img_a, ImageFormat::Png)).unwrap();
+        let sig_b = decode_image_signature(&encode_rgb(&img_b, ImageFormat::Png)).unwrap();
+        assert_eq!((sig_a.patch_w, sig_a.patch_h), (64, 256));
+        assert_eq!((sig_b.patch_w, sig_b.patch_h), (128, 128));
+
+        let sim_ab = compare_signatures(&sig_a, &sig_b);
+        let sim_ba = compare_signatures(&sig_b, &sig_a);
+        assert!(
+            (sim_ab.max_patch_mae - sim_ba.max_patch_mae).abs() < 1e-5,
+            "boundary fallback max_patch_mae must be symmetric: {} vs {}",
+            sim_ab.max_patch_mae,
+            sim_ba.max_patch_mae
+        );
+        verify_visual_duplicate_pair(&sig_a, &sig_b)
+            .expect("boundary aspect ratio identical photo must pass (a -> b)");
+        verify_visual_duplicate_pair(&sig_b, &sig_a)
+            .expect("boundary aspect ratio identical photo must pass (b -> a)");
+    }
+
+    fn shift_image_horizontal(img: &RgbImage, shift_x: u32) -> RgbImage {
+        let (w, h) = img.dimensions();
+        let mut out = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let src_x = (x + shift_x) % w;
+                out.put_pixel(x, y, *img.get_pixel(src_x, y));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_evaluate_burst_sequence_candidate_accepts_continuous_burst_and_rejects_copies_or_non_bursts() {
+        let frame1 = make_colorful_pattern(160, 120);
+        let frame2 = shift_image_horizontal(&frame1, 3);
+        let frame3 = shift_image_horizontal(&frame1, 6);
+
+        let sig1 = decode_image_signature(&encode_rgb(&frame1, ImageFormat::Png)).unwrap();
+        let sig2 = decode_image_signature(&encode_rgb(&frame2, ImageFormat::Png)).unwrap();
+        let sig3 = decode_image_signature(&encode_rgb(&frame3, ImageFormat::Png)).unwrap();
+
+        // 1. 3-frame continuous burst (chronologically out-of-order input -> sorted internally)
+        let frames_3 = vec![
+            BurstFrameInput {
+                asset_id: "id-3",
+                file_name: "IMG_6371.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:04Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig3,
+            },
+            BurstFrameInput {
+                asset_id: "id-1",
+                file_name: "IMG_6369.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "id-2",
+                file_name: "IMG_6370.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:02Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig2,
+            },
+        ];
+        let verdict = evaluate_burst_sequence_candidate(&frames_3, &HashMap::new())
+            .expect("3-frame continuous burst should be detected");
+        assert!(verdict.contains("연속 촬영(연사) 판별"));
+        assert!(verdict.contains("인접 2쌍"));
+
+        // 2. Identical copy with sequential filename -> MUST be rejected (not a burst)
+        let frames_identical = vec![
+            BurstFrameInput {
+                asset_id: "dup-1",
+                file_name: "IMG_6369.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "dup-2",
+                file_name: "IMG_6370.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:02Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+        ];
+        assert!(
+            evaluate_burst_sequence_candidate(&frames_identical, &HashMap::new()).is_none(),
+            "identical images must not be classified as burst"
+        );
+
+        // 3. Unrelated scene with sequential filename -> rejected
+        let mut inverted = RgbImage::new(160, 120);
+        for (x, y, p) in frame1.enumerate_pixels() {
+            inverted.put_pixel(x, y, Rgb([255 - p[0], 255 - p[1], 255 - p[2]]));
+        }
+        let sig_inv = decode_image_signature(&encode_rgb(&inverted, ImageFormat::Png)).unwrap();
+        let frames_unrelated = vec![
+            BurstFrameInput {
+                asset_id: "unrel-1",
+                file_name: "IMG_6369.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "unrel-2",
+                file_name: "IMG_6370.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:02Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_inv,
+            },
+        ];
+        assert!(
+            evaluate_burst_sequence_candidate(&frames_unrelated, &HashMap::new()).is_none(),
+            "unrelated scenes must not be classified as burst"
+        );
+
+        // 4. Cropped edit (aspect ratio differs > 3%) -> rejected
+        let cropped = make_colorful_pattern(160, 100);
+        let sig_crop = decode_image_signature(&encode_rgb(&cropped, ImageFormat::Png)).unwrap();
+        let frames_crop = vec![
+            BurstFrameInput {
+                asset_id: "crop-1",
+                file_name: "IMG_6369.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "crop-2",
+                file_name: "IMG_6370.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:02Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_crop,
+            },
+        ];
+        assert!(
+            evaluate_burst_sequence_candidate(&frames_crop, &HashMap::new()).is_none(),
+            "aspect-ratio-mismatched edit must not be classified as burst"
+        );
+
+        // 5. Same scene taken > 15s apart (2 minutes) -> rejected even with sequential filenames
+        let frames_far_apart = vec![
+            BurstFrameInput {
+                asset_id: "far-1",
+                file_name: "IMG_6369.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "far-2",
+                file_name: "IMG_6370.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:02:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig2,
+            },
+        ];
+        assert!(
+            evaluate_burst_sequence_candidate(&frames_far_apart, &HashMap::new()).is_none(),
+            "shots taken >15s apart must not be classified as burst"
+        );
+
+        // 6. Subtle burst recognized via precomputed high-res preview similarity
+        let mut hires_sims = HashMap::new();
+        hires_sims.insert(
+            ("hires-1".to_string(), "hires-2".to_string()),
+            VisualSimilarity {
+                dhash_distance: 2,
+                rgb_correlation: 0.991,
+                color_mae: 0.02,
+                chroma_mae: 0.015,
+                max_patch_chroma_mae: 0.03,
+                max_patch_mae: 0.05,
+                p98_luma_diff: 0.11,
+                aspect_ratio_diff: 0.0,
+                low_variance_warning: false,
+            },
+        );
+        let frames_hires = vec![
+            BurstFrameInput {
+                asset_id: "hires-1",
+                file_name: "IMG_6369.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "hires-2",
+                file_name: "IMG_6370.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:01Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+        ];
+        assert!(
+            evaluate_burst_sequence_candidate(&frames_hires, &hires_sims).is_some(),
+            "subtle burst failing ultra-strict hi-res check should be accepted via precomputed_hires_sims"
+        );
+    }
+
+    #[test]
+    fn test_build_ordered_stack_asset_ids_keeps_winner_first_and_sorts_losers_chronologically() {
+        use crate::targets::immich::ImmichExifInfoDto;
+
+        let make = |id: &str, name: &str, iso: Option<&str>| ImmichDuplicateAssetDto {
+            id: id.to_string(),
+            original_file_name: name.to_string(),
+            exif_info: iso.map(|s| ImmichExifInfoDto {
+                date_time_original: Some(s.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let winner = make("winner-best", "IMG_6370.DNG", Some("2025-05-01T10:00:02Z"));
+        let losers = vec![
+            make("loser-late", "IMG_6372.JPG", Some("2025-05-01T10:00:04Z")),
+            make("loser-early", "IMG_6369.JPG", Some("2025-05-01T10:00:00Z")),
+            make("loser-mid", "IMG_6371.JPG", Some("2025-05-01T10:00:03Z")),
+        ];
+
+        let ordered = build_ordered_stack_asset_ids(&winner, &losers);
+        assert_eq!(
+            ordered,
+            vec![
+                "winner-best".to_string(),
+                "loser-early".to_string(),
+                "loser-mid".to_string(),
+                "loser-late".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_burst_metadata_edge_cases_same_second_subsecond_and_burst_token_cap() {
+        let frame1 = make_colorful_pattern(160, 120);
+        let frame2 = shift_image_horizontal(&frame1, 3);
+        let sig1 = decode_image_signature(&encode_rgb(&frame1, ImageFormat::Png)).unwrap();
+        let sig2 = decode_image_signature(&encode_rgb(&frame2, ImageFormat::Png)).unwrap();
+
+        // 1. Same-second timestamped burst with trailing counter (`20250501_100000_001` vs `_002`)
+        let same_sec = vec![
+            BurstFrameInput {
+                asset_id: "ss-1",
+                file_name: "20250501_100000_001.jpg",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "ss-2",
+                file_name: "20250501_100000_002.jpg",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig2,
+            },
+        ];
+        let res_same_sec = evaluate_burst_sequence_candidate(&same_sec, &HashMap::new())
+            .expect("same-second sequential burst should be detected");
+        assert!(res_same_sec.contains("연번 파일명"));
+
+        // 2. Sub-second EXIF burst (`100ms..999ms`) with non-sequential UUID filenames
+        let subsec = vec![
+            BurstFrameInput {
+                asset_id: "sub-1",
+                file_name: "a3f0c8d2-1111-4000-8000-000000000001.jpg",
+                exif_capture_iso: Some("2025-05-01T10:00:00.100Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "sub-2",
+                file_name: "b4e1d9e3-2222-4000-8000-000000000002.jpg",
+                exif_capture_iso: Some("2025-05-01T10:00:00.400Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig2,
+            },
+        ];
+        let res_subsec = evaluate_burst_sequence_candidate(&subsec, &HashMap::new())
+            .expect("sub-second EXIF burst should be detected");
+        assert!(res_subsec.contains("촬영시각 0.3초 간격"));
+
+        // 3. `BURST` filename pair 5 minutes apart without EXIF must still be rejected by 15s filename timestamp cap
+        let burst_far = vec![
+            BurstFrameInput {
+                asset_id: "bf-1",
+                file_name: "20250501_100000_BURST01.jpg",
+                exif_capture_iso: None,
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "bf-2",
+                file_name: "20250501_100500_BURST01.jpg",
+                exif_capture_iso: None,
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig2,
+            },
+        ];
+        assert!(
+            evaluate_burst_sequence_candidate(&burst_far, &HashMap::new()).is_none(),
+            "BURST token must not bypass 15s filename timestamp cap"
+        );
+    }
+}

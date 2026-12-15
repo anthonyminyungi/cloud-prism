@@ -1,0 +1,795 @@
+<!DOCTYPE html>
+<html lang="ko">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cloud Prism</title>
+  <script>
+    (function () {
+      const saved = localStorage.getItem('cp_theme');
+      if (saved === 'light' || saved === 'dark') {
+        document.documentElement.setAttribute('data-theme', saved);
+      } else {
+        const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+        document.documentElement.setAttribute('data-theme', prefersDark ? 'dark' : 'light');
+      }
+    })();
+  </script>
+  <style>
+/*__INLINE_CSS__*/
+  </style>
+</head>
+
+<body>
+  <div id="appShell" class="app-shell">
+    <!-- 좌측 고정 사이드바 -->
+    <aside class="sidebar" aria-label="워크스페이스 사이드바">
+      <div class="sidebar-header">
+        <span class="brand">Cloud Prism</span>
+        <button class="btn btn-sm" id="themeToggleBtn" onclick="toggleTheme()" aria-label="테마 전환">테마</button>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="주요 메뉴">
+        <div class="nav-group">
+          <div class="nav-group-label">워크플로우</div>
+          <button id="navTabSync" class="nav-item" data-tab="sync" onclick="selectMainTab('sync')" disabled
+            title="타겟 서버 및 최소 1개 소스의 연결 확인이 필요합니다.">
+            <span>동기화</span>
+            <span id="navSyncBadge" class="nav-pill">잠김</span>
+          </button>
+          <button id="navTabRepair" class="nav-item" data-tab="repair" onclick="selectMainTab('repair')" disabled
+            title="타겟 서버(Immich) 연결 확인이 필요합니다.">
+            <span>보정 · 복구</span>
+            <span id="navRepairBadge" class="nav-pill">잠김</span>
+          </button>
+          <button id="navTabCleanup" class="nav-item" data-tab="cleanup" onclick="selectMainTab('cleanup')" disabled
+            title="타겟 서버 또는 원격 클라우드(MYBOX) 연결 확인이 필요합니다.">
+            <span>정리 · 삭제</span>
+            <span id="navCleanupBadge" class="nav-pill">잠김</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">시스템</div>
+          <button id="navTabActivity" class="nav-item" data-tab="activity" onclick="selectMainTab('activity')">
+            <span>활동 · 로그</span>
+            <span id="navActivityBadge" class="nav-pill num" style="display:none;">0</span>
+          </button>
+          <button id="navTabSettings" class="nav-item active" data-tab="settings" onclick="selectMainTab('settings')">
+            <span>연동 설정</span>
+            <span id="navSettingsBadge" class="nav-pill">설정 필요</span>
+          </button>
+        </div>
+      </nav>
+
+      <!-- 사이드바 하단 전역 실행 상태 및 처리 범위 제어 -->
+      <div id="sidebarJobControls" class="sidebar-footer">
+        <div id="jobStatusBadge" class="status-badge">
+          <span id="jobStatusDot" class="dot"></span>
+          <span id="jobStatusText">대기 중</span>
+        </div>
+
+        <div>
+          <div class="sidebar-control-label">
+            <span>전역 처리 범위</span>
+            <span id="sampleLimitHint" class="mono">전체</span>
+          </div>
+          <select id="sampleLimitSelect" class="btn sample-limit-select num" aria-label="처리 건수 제한"
+            title="동기화·보정·역검증에 공통 적용되는 최대 처리 파일 수 제한" onchange="updateSampleLimitStyle()">
+            <option value="0">범위: 전체 파일</option>
+            <option value="1">테스트: 1개만</option>
+            <option value="5">테스트: 5개만</option>
+            <option value="20">테스트: 20개만</option>
+            <option value="100">테스트: 100개만</option>
+          </select>
+        </div>
+
+        <button id="sidebarStopBtn" class="btn btn-danger-outline" style="display:none; width:100%;" onclick="stopJob()">작업 일시정지</button>
+      </div>
+    </aside>
+
+    <!-- 우측 메인 워크스페이스 컬럼 -->
+    <div id="workspaceColumn" class="workspace-column">
+      <!-- 단일 전역 실행 진행 스트립 -->
+      <div id="globalProgressStrip" class="global-progress-strip">
+        <div class="global-progress-inner">
+          <div class="status-info">
+            <div id="currentFileLabel" class="current-task">대기 중 — 실행할 작업을 선택하세요</div>
+            <div id="progressMeta" class="progress-meta num">0% · 0.0 파일/초</div>
+          </div>
+        </div>
+        <div class="progress-track">
+          <div id="progressBar" class="progress-fill"></div>
+        </div>
+      </div>
+
+      <!-- 메인 스크롤 컨텐츠 영역 -->
+      <main class="workspace-main">
+        <div class="workspace-inner">
+          <!-- 메뉴 1: 동기화 (순수 마이그레이션 전용) -->
+          <section id="syncView" class="tab-view">
+            <div class="page-header">
+              <div class="page-title-wrap">
+                <h1 class="page-title">동기화</h1>
+                <p class="page-subtitle">연동된 데이터 소스에서 NAS(Immich · Nextcloud)로 파일과 메타데이터를 이주합니다.</p>
+              </div>
+              <div class="action-toolbar">
+                <button id="globalSyncBtn" class="btn btn-primary" onclick="handleGlobalSyncAction()">전체 순차 동기화</button>
+              </div>
+            </div>
+
+            <div id="verifiedSourceList"></div>
+
+            <div class="section-hint">
+              연결 확인을 통과한 소스만 표시됩니다. 다른 데이터 소스를 추가하거나 ZIP을 업로드하려면
+              <button class="link-btn" onclick="openSettingsSubtab('sources')">연동 설정 &gt; 데이터 소스</button>로 이동하세요.
+            </div>
+          </section>
+
+          <!-- 메뉴 2: 보정 · 복구 (비파괴 보정·중복 병합·오류 복구 전용) -->
+          <section id="repairView" class="tab-view">
+            <div class="page-header">
+              <div class="page-title-wrap">
+                <h1 class="page-title">보정 · 복구</h1>
+                <p class="page-subtitle">마이그레이션 완료 후 중복 사진 병합, 깨진 파일 복구, 메타데이터·앨범 보정을 수행합니다.</p>
+              </div>
+            </div>
+
+            <!-- 소구획 A: Immich 라이브러리 보정 -->
+            <div class="section-block">
+              <div class="section-header">
+                <div class="section-title-group">
+                  <h2 class="section-title">Immich 라이브러리 보정</h2>
+                  <span class="risk-tag">Immich 전용</span>
+                </div>
+              </div>
+
+              <!-- 카드: Immich 중복 사진 스마트 병합 -->
+              <article class="tool-card" id="duplicateMergeCard">
+                <div class="tool-card-header">
+                  <div class="tool-card-title-wrap">
+                    <span class="tool-card-title">중복 사진 스마트 병합</span>
+                    <span class="role-tag">메타데이터 통합 · 패자 휴지통 이동</span>
+                  </div>
+                  <button type="button" class="link-btn" onclick="selectMainTab('cleanup')">다음 단계: 휴지통 역검증 &rarr;</button>
+                </div>
+                <div class="tool-card-body">
+                  <p class="tool-summary">
+                    RAW 최우선·포맷 등급·해상도 기준으로 최적 원본(Winner)을 보존하고, 촬영일·앨범·GPS·태그·설명·라이브포토를 통합한 뒤 패자를 Immich 휴지통으로 이동합니다.
+                  </p>
+                  <div id="dupMergeDbIndicator" style="display:none; margin-bottom:10px;"></div>
+                  <div class="tool-actions">
+                    <button id="btnMergeDupDryRun" class="btn" onclick="startRepairJob('immich_duplicates', true)">1. 미리보기 (Dry-run)</button>
+                    <button id="btnMergeDupExecute" class="btn btn-primary" onclick="startRepairJob('immich_duplicates', false)">2. 병합 실행</button>
+                    <button id="btnOpenDupMergeModal" class="btn" onclick="openDupMergeModal()" disabled>비교 리포트 열기</button>
+                    <button id="btnStackBurstsExecute" class="btn" onclick="confirmBulkBurstStack()" disabled>연사 일괄 스택</button>
+                  </div>
+                  <div id="dupMergeSummaryBar" class="audit-summary-bar" style="display:none;"></div>
+                  <details class="detail-disclosure">
+                    <summary>상세 기준 및 안전 가드 보기</summary>
+                    <div class="detail-disclosure-body">
+                      포맷 등급(<span class="mono">RAW &gt; HEIC &gt; PNG &gt; JPG</span>) 및 해상도(5% 이내 동등)로 Winner를 선정합니다. <strong>연사 메타데이터(촬영시각·연번 파일명) · 0-시프트 8×8 국소 패치 · 상위 2% 미세 변화 · 2차 고해상도 프리뷰 정밀 비교 · 동영상 재생시간/썸네일 Fail-Closed · 스택 보호 가드</strong>를 통과한 항목만 자동 병합합니다. 보류된 그룹 중 촬영시각·연번 연속성과 인접 프레임 유사성을 모두 만족하는 연속 촬영 사진은 <strong>연사 후보</strong>로 분류되며, <strong>[연사 일괄 스택]</strong> 또는 <strong>[비교 리포트 열기]</strong>의 단건 <strong>[스택으로 묶기]</strong>로 Winner를 대표로 시간순 스택을 생성하고 중복 목록에서 해제할 수 있습니다.
+                    </div>
+                  </details>
+                </div>
+              </article>
+
+              <!-- 카드: Immich 로딩 오류 및 위장 ZIP 라이브포토 복구 -->
+              <article class="tool-card">
+                <div class="tool-card-header">
+                  <div class="tool-card-title-wrap">
+                    <span class="tool-card-title">로딩 오류 · 위장 ZIP 라이브포토 복구</span>
+                    <span class="role-tag">썸네일 오류 자산 진단</span>
+                  </div>
+                </div>
+                <div class="tool-card-body">
+                  <p class="tool-summary">
+                    <span class="mono">.heic/.jpg</span>로 위장된 MYBOX 라이브포토 ZIP을 자동 추출·복구하고, 정상 중복본이 있는 깨진 파일만 휴지통으로 정리합니다.
+                  </p>
+                  <div class="tool-actions">
+                    <button id="btnRepairBrokenDryRun" class="btn" onclick="startRepairJob('immich_broken_assets', true)">1. 오류 진단 (Dry-run)</button>
+                    <button id="btnRepairBrokenExecute" class="btn btn-primary" onclick="startRepairJob('immich_broken_assets', false)">2. ZIP 복구 · 중복 정리</button>
+                  </div>
+                  <div class="tool-subrow">
+                    <span class="tool-subrow-label">보조 복구: Immich 휴지통의 라이브포토 동반 <span class="mono">.MOV</span> 영상만 선별 복원 (<span class="mono">.heic/.jpg</span> 오류본은 휴지통 유지)</span>
+                    <div class="tool-actions">
+                      <button id="btnRestoreTrashedMovDryRun" class="btn btn-sm" onclick="startRepairJob('restore_trashed_movs', true)">휴지통 .MOV 미리보기</button>
+                      <button id="btnRestoreTrashedMovExecute" class="btn btn-sm" onclick="startRepairJob('restore_trashed_movs', false)">휴지통 .MOV 일괄 복원</button>
+                    </div>
+                  </div>
+                  <details class="detail-disclosure">
+                    <summary>복구 및 격리 기준 보기</summary>
+                    <div class="detail-disclosure-body">
+                      썸네일 로딩에 실패한 자산 중 위장 ZIP 라이브포토를 추출해 재업로드하거나 기존 정상본에 라이브포토 영상을 연결합니다. 일반 깨진 파일은 정상 중복본이 확인된 경우만 휴지통으로 이동하며, 단독 오류 파일은 삭제하지 않고 <span class="mono">broken-assets</span> 앨범에 안전하게 격리합니다.
+                    </div>
+                  </details>
+                </div>
+              </article>
+            </div>
+
+            <!-- 소구획 B: Nextcloud · 앨범 이동 보정 -->
+            <div class="section-block">
+              <div class="section-header">
+                <div class="section-title-group">
+                  <h2 class="section-title">Nextcloud · 앨범 이동 보정</h2>
+                  <span class="risk-tag">Nextcloud · Immich 연동</span>
+                </div>
+                <button id="btnRepairAll" class="btn btn-sm" onclick="startRepairJob('all')">라이브포토 복구 + 앨범 이동 일괄 실행</button>
+              </div>
+
+              <div class="tool-grid-2">
+                <!-- 카드: Nextcloud 라이브포토(.zip) · (null) 복구 -->
+                <article class="tool-card">
+                  <div class="tool-card-header">
+                    <div class="tool-card-title-wrap">
+                      <span class="tool-card-title">Nextcloud 라이브포토 · (null) 복구</span>
+                    </div>
+                  </div>
+                  <div class="tool-card-body">
+                    <div class="tool-kpi-row">
+                      <span class="tool-kpi-val num" id="repairAnomalyCount">0건</span>
+                      <span class="opt-tag">감지된 이상 항목</span>
+                    </div>
+                    <p class="tool-summary">Nextcloud 내 <span class="mono">.zip</span> 라이브포토 LIVE 배지 결합 및 <span class="mono">(null)</span> 확장자를 Magic Bytes 기준으로 자동 복원합니다.</p>
+                    <div class="tool-actions" style="margin-top:auto;">
+                      <button id="btnRepairAnomalies" class="btn btn-primary" onclick="startRepairJob('anomalies')">복구 실행</button>
+                    </div>
+                  </div>
+                </article>
+
+                <!-- 카드: Immich 특정 앨범 -> Nextcloud 핀포인트 이동 -->
+                <article class="tool-card">
+                  <div class="tool-card-header">
+                    <div class="tool-card-title-wrap">
+                      <span class="tool-card-title">Immich 앨범 &rarr; Nextcloud 핀포인트 이동</span>
+                    </div>
+                  </div>
+                  <div class="tool-card-body">
+                    <p class="tool-summary">Google Drive 출신 이미지를 지정 앨범에 모은 뒤, Immich에서 남길 사진만 제외하고 나머지를 원래 Nextcloud 폴더로 이동합니다.</p>
+                    <div class="tool-actions" style="margin-bottom:8px;">
+                      <input id="repairAlbumInput" type="text" class="input-text mono" value="to-nextcloud" placeholder="to-nextcloud" style="max-width: 150px;" />
+                      <button id="btnStageGdriveAlbum" class="btn" onclick="startRepairJob('stage_gdrive_to_album', false)">1. 앨범에 담기 (0건)</button>
+                    </div>
+                    <div class="tool-actions" style="margin-top:auto;">
+                      <button id="btnRepairAlbum" class="btn btn-primary" onclick="startRepairJob('album_to_nextcloud', false)">2. 앨범 항목 Nextcloud로 이동</button>
+                    </div>
+                  </div>
+                </article>
+              </div>
+            </div>
+          </section>
+
+          <!-- 메뉴 3: 정리 · 삭제 (파괴적·공간 회수 작업 일원화) -->
+          <section id="cleanupView" class="tab-view">
+            <div class="page-header">
+              <div class="page-title-wrap">
+                <h1 class="page-title">정리 · 삭제</h1>
+                <p class="page-subtitle">원격 클라우드 공간 회수와 Immich 휴지통 영구 삭제를 안전하게 격리해 수행합니다. 모든 삭제는 Dry-run 사전 확인을 지원합니다.</p>
+              </div>
+              <div class="action-toolbar">
+                <button id="cleanupStopBtn" class="btn btn-danger-outline" style="display:none;" onclick="stopJob()">작업 일시정지</button>
+              </div>
+            </div>
+
+            <!-- 구획 A: 원격 클라우드 휴지통 이동 (복구 가능) -->
+            <div class="section-block">
+              <div class="section-header">
+                <div class="section-title-group">
+                  <h2 class="section-title">원격 클라우드 휴지통 이동</h2>
+                  <span class="risk-tag warn">복구 가능 · 휴지통</span>
+                </div>
+                <label class="inline-check">
+                  <input id="chkIncludeTargetDeleted" type="checkbox" onchange="toggleIncludeTargetDeleted(this.checked)" />
+                  <span>타겟(Immich·Nextcloud)에서 이미 직접 삭제한 항목도 함께 정리</span>
+                </label>
+              </div>
+              <div id="verifiedCleanupList"></div>
+            </div>
+
+            <!-- 구획 B: Immich 휴지통 중복 패자 역검증 및 영구 삭제 (영구 삭제) -->
+            <div class="section-block">
+              <div class="section-header">
+                <div class="section-title-group">
+                  <h2 class="section-title">Immich 휴지통 중복 패자 역검증 · 영구 삭제</h2>
+                  <span class="risk-tag danger">주의 · 영구 삭제</span>
+                </div>
+              </div>
+              <article class="tool-card danger-accent" id="trashAuditCard">
+                <div class="tool-card-header">
+                  <div class="tool-card-title-wrap">
+                    <span class="tool-card-title">휴지통 중복 패자 역검증 및 안전 영구 삭제</span>
+                    <span class="role-tag">이미지 자동 대상 · 동영상 수동 검토</span>
+                  </div>
+                </div>
+                <div class="tool-card-body">
+                  <p class="tool-summary">
+                    Immich 휴지통의 사진(<span class="mono">IMAGE</span>)이 활성 사진첩에 동등 이상 화질로 안전하게 존재하는지 역검증한 뒤, <strong>중복 확인됨</strong> 항목만 선별 영구 삭제합니다.
+                  </p>
+                  <div class="tool-actions">
+                    <button id="btnAuditTrashDryRun" class="btn" onclick="startRepairJob('audit_immich_trash', true)">1. 역검증 스캔 (Dry-run)</button>
+                    <button id="btnAuditTrashExecute" class="btn btn-danger-outline" onclick="confirmBulkTrashDelete()">2. 중복 확인됨 일괄 영구 삭제</button>
+                    <button id="btnOpenTrashAuditModal" class="btn btn-primary" onclick="openTrashAuditModal()" disabled>비교 리포트 열기</button>
+                  </div>
+                  <div id="trashAuditSummaryBar" class="audit-summary-bar" style="display:none;"></div>
+                  <details class="detail-disclosure">
+                    <summary>엄격 시각 기준 및 복원 안내 보기</summary>
+                    <div class="detail-disclosure-body">
+                      중복 병합으로 휴지통에 이동된 패자 사진에 대해 활성 사진첩(타임라인+보관함)에 동등 이상 화질의 동일 원본이 살아 있는지 <strong>0-시프트 8×8 패치 · 상위 2% 미세 변화 · 2차 고해상도 프리뷰 · 연사 메타데이터 가드</strong>로 역검증합니다. 자동 일괄 삭제는 <strong>중복 확인됨</strong> 이미지만 대상으로 하며 동영상(<span class="mono">VIDEO</span>)은 제외됩니다. 단독 삭제본을 포함한 모든 항목은 <strong>[비교 리포트 열기]</strong>에서 좌우 비교 후 직접 영구 삭제하거나 사진첩으로 복원할 수 있습니다.
+                    </div>
+                  </details>
+                </div>
+              </article>
+            </div>
+
+            <!-- 구획 C: Google Takeout 로컬 ZIP 보관 현황 -->
+            <div class="section-block">
+              <div class="section-header">
+                <div class="section-title-group">
+                  <h2 class="section-title">Google Takeout 로컬 ZIP 보관 현황</h2>
+                  <span class="risk-tag">로컬 아카이브</span>
+                </div>
+              </div>
+              <article class="tool-card">
+                <div class="tool-card-body" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+                  <div>
+                    <div id="cleanupTakeoutSummary" class="num" style="font-size:14px; font-weight:600; color:var(--text);">0개 · 0 B</div>
+                    <div id="cleanupTakeoutAutoStatus" style="font-size:12px; color:var(--muted); margin-top:2px;">로컬 아카이브인 Google Takeout은 원격 클라우드 삭제 대상에서 자동 제외됩니다.</div>
+                  </div>
+                  <div class="tool-actions">
+                    <button id="btnCleanupTakeoutZipsShortcut" class="btn btn-danger-outline btn-sm" onclick="cleanupTakeoutArchives()" disabled>ZIP 전체 수동 정리</button>
+                    <button type="button" class="btn btn-sm" onclick="openSettingsSubtab('sources')">ZIP 관리 열기</button>
+                  </div>
+                </div>
+              </article>
+            </div>
+          </section>
+
+          <!-- 메뉴 4: 활동 · 로그 (하단 콘솔 도크가 전체 화면으로 확장) -->
+          <section id="activityView" class="tab-view">
+            <div class="page-header">
+              <div class="page-title-wrap">
+                <h1 class="page-title">활동 · 로그</h1>
+                <p class="page-subtitle">실시간 이벤트 스트림, 과거 작업 실행 이력 및 실패 항목을 넓은 화면에서 조회합니다.</p>
+              </div>
+            </div>
+          </section>
+
+          <!-- 메뉴 5: 연동 설정 (준비 상태 배너 + 3개 내부 서브탭) -->
+          <section id="settingsView" class="tab-view active">
+            <div class="page-header">
+              <div class="page-title-wrap">
+                <h1 class="page-title">연동 설정</h1>
+                <p class="page-subtitle">타겟 스토리지, 데이터 소스, 실행 엔진 및 고급 옵션을 구획별로 관리합니다.</p>
+              </div>
+              <div class="action-toolbar">
+                <button class="btn" onclick="verifyAllConnections()">설정된 항목 일괄 연결 확인</button>
+              </div>
+            </div>
+
+            <div class="readiness-banner">
+              <div>
+                <div id="readinessHeadline" style="font-size:13.5px;font-weight:600;">연동 상태 확인이 필요합니다</div>
+                <div id="readinessSubline" style="font-size:12px;color:var(--muted);margin-top:2px;">
+                  필수 타겟(Immich)과 최소 1개 이상의 데이터 소스가 연결 확인되면 좌측 [동기화] 메뉴가 활성화됩니다.
+                </div>
+              </div>
+              <button id="readinessNextStepBtn" class="btn btn-primary btn-sm" style="display:none;" onclick="handleReadinessNextStep()">다음 단계로 이동</button>
+            </div>
+
+            <div class="subtab-nav" role="tablist" aria-label="설정 구획">
+              <button id="settingsSubtabTargets" class="subtab-btn active" role="tab" aria-selected="true" onclick="selectSettingsSubtab('targets')">
+                <span id="subtabDotTargets" class="dot"></span>
+                <span>타겟 스토리지</span>
+              </button>
+              <button id="settingsSubtabSources" class="subtab-btn" role="tab" aria-selected="false" onclick="selectSettingsSubtab('sources')">
+                <span id="subtabDotSources" class="dot"></span>
+                <span>데이터 소스</span>
+              </button>
+              <button id="settingsSubtabAdvanced" class="subtab-btn" role="tab" aria-selected="false" onclick="selectSettingsSubtab('advanced')">
+                <span id="subtabDotAdvanced" class="dot"></span>
+                <span>고급 · 엔진</span>
+              </button>
+            </div>
+
+            <!-- 서브탭 1: 타겟 스토리지 (Immich + Nextcloud) -->
+            <div id="settingsPanelTargets" class="subtab-panel active" role="tabpanel" aria-labelledby="settingsSubtabTargets">
+              <!-- 카드: Immich (필수) -->
+              <div class="integration-card">
+                <div class="integration-header">
+                  <div class="integration-title-group">
+                    <span class="integration-title">Immich (사진·영상 스토리지)</span>
+                    <span class="role-tag required">필수 타겟</span>
+                  </div>
+                  <span id="badgeImmich" class="verified-chip"><span class="dot"></span>미설정</span>
+                </div>
+                <div class="integration-body">
+                  <div class="form-grid">
+                    <div class="form-field">
+                      <label class="field-label" for="cfgImmichUrl">서버 URL <span class="req-tag">필수</span></label>
+                      <input id="cfgImmichUrl" type="text" class="input-text mono" placeholder="http://192.168.0.10:2283" />
+                    </div>
+                    <div class="form-field">
+                      <label class="field-label" for="cfgImmichApiKey">API Key <span class="req-tag">필수</span></label>
+                      <input id="cfgImmichApiKey" type="password" class="input-text mono" placeholder="Immich API Key 입력"
+                        autocomplete="off" />
+                    </div>
+                  </div>
+                </div>
+                <div class="integration-footer">
+                  <div id="connMsgImmich" class="conn-feedback mono"></div>
+                  <button class="btn btn-primary" onclick="saveAndVerifyCard('immich')">저장 및 연결 확인</button>
+                </div>
+                <div class="card-crosslink">
+                  <span>아이폰 파일명 DB 직접 흡수(비공식 · 실험적) 옵션은 <strong>고급 · 엔진</strong> 탭에서 별도로 관리합니다.</span>
+                  <button type="button" class="link-btn" onclick="selectSettingsSubtab('advanced')">고급 · 엔진으로 이동 &rarr;</button>
+                </div>
+              </div>
+
+              <!-- 카드: Nextcloud (선택) -->
+              <div class="integration-card">
+                <div class="integration-header">
+                  <div class="integration-title-group">
+                    <span class="integration-title">Nextcloud (문서·일반 파일 스토리지)</span>
+                    <span class="role-tag">선택 타겟</span>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:12px;">
+                    <label class="inline-check" style="color:var(--text);">
+                      <input id="cfgEnableNextcloud" type="checkbox" onchange="toggleNextcloudFields()" />
+                      <span>사용함</span>
+                    </label>
+                    <span id="badgeNextcloud" class="verified-chip"><span class="dot"></span>비활성</span>
+                  </div>
+                </div>
+                <div id="nextcloudFieldsBody" class="integration-body" style="display:none;">
+                  <div class="form-grid">
+                    <div class="form-field">
+                      <label class="field-label" for="cfgNextcloudUrl">서버 URL <span class="req-tag">필수 · 자체 서명 HTTPS 지원</span></label>
+                      <input id="cfgNextcloudUrl" type="text" class="input-text mono" placeholder="https://192.168.0.10:9001" />
+                    </div>
+                    <div class="form-field">
+                      <label class="field-label" for="cfgNextcloudBaseDir">상위 루트 폴더 <span class="opt-tag">선택 · 기본 / &rarr; /MyBox, /GoogleDrive</span></label>
+                      <input id="cfgNextcloudBaseDir" type="text" class="input-text mono"
+                        placeholder="/ (비워두면 최상위에 소스별 폴더 생성)" />
+                    </div>
+                    <div class="form-field">
+                      <label class="field-label" for="cfgNextcloudUser">사용자 계정 ID <span class="req-tag">필수</span></label>
+                      <input id="cfgNextcloudUser" type="text" class="input-text mono" placeholder="admin" />
+                    </div>
+                    <div class="form-field">
+                      <label class="field-label" for="cfgNextcloudPassword">앱 비밀번호 <span class="req-tag">필수</span></label>
+                      <input id="cfgNextcloudPassword" type="password" class="input-text mono" placeholder="Nextcloud 앱 비밀번호 입력"
+                        autocomplete="off" />
+                    </div>
+                  </div>
+                </div>
+                <div id="nextcloudDisabledNote" class="integration-body" style="color:var(--muted);font-size:12.5px;">
+                  비활성화 상태입니다. 사진·영상(Immich)만 이주하며 일반 문서 파일은 건너뜁니다.
+                </div>
+                <div class="integration-footer">
+                  <div id="connMsgNextcloud" class="conn-feedback mono"></div>
+                  <button id="saveNextcloudBtn" class="btn" onclick="saveAndVerifyCard('nextcloud')">사용 안 함 저장</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 서브탭 2: 데이터 소스 (MYBOX + Google Takeout) -->
+            <div id="settingsPanelSources" class="subtab-panel" role="tabpanel" aria-labelledby="settingsSubtabSources">
+              <!-- 카드: 네이버 MYBOX -->
+              <div class="integration-card">
+                <div class="integration-header">
+                  <div class="integration-title-group">
+                    <span class="integration-title">네이버 MYBOX</span>
+                    <span class="role-tag">원격 클라우드</span>
+                  </div>
+                  <span id="badgeMybox" class="verified-chip"><span class="dot"></span>미설정</span>
+                </div>
+                <div class="integration-body">
+                  <div class="form-grid">
+                    <div class="form-field">
+                      <label class="field-label" for="cfgMyboxPat">개인 액세스 토큰 (PAT) <span class="req-tag">필수</span></label>
+                      <input id="cfgMyboxPat" type="password" class="input-text mono" placeholder="MYBOX PAT 토큰 입력"
+                        autocomplete="off" />
+                    </div>
+                    <div class="form-field">
+                      <label class="field-label" for="cfgMyboxApiBase">API Base URL <span class="opt-tag">선택 · 기본값 자동 적용</span></label>
+                      <input id="cfgMyboxApiBase" type="text" class="input-text mono"
+                        placeholder="https://open-api.mybox.naver.com" />
+                    </div>
+                  </div>
+                </div>
+                <div class="integration-footer">
+                  <div id="connMsgMybox" class="conn-feedback mono"></div>
+                  <button class="btn btn-primary" onclick="saveAndVerifyCard('mybox')">저장 및 연결 확인</button>
+                </div>
+              </div>
+
+              <!-- 카드: Google Takeout (Google 포토 · 드라이브 통합) -->
+              <div class="integration-card">
+                <div class="integration-header">
+                  <div class="integration-title-group">
+                    <span class="integration-title">Google 포토 · 드라이브 (Google Takeout)</span>
+                    <span class="role-tag">일회성 ZIP 이주 · 수동/선택 정리</span>
+                  </div>
+                  <span id="badgeTakeout" class="verified-chip"><span class="dot"></span>미설정</span>
+                </div>
+                <div class="integration-body">
+                  <div class="form-grid">
+                    <div class="form-field">
+                      <label class="field-label">Takeout .zip 파일 업로드 <span class="req-tag">권장 · 다중 드롭 · 무결성 검증</span></label>
+                      <div id="zipDropzone" class="upload-dropzone" onclick="document.getElementById('zipFileInput').click()">
+                        <span id="zipUploadStatus"
+                          style="font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                          클릭하거나 .zip 파일(여러 개 가능)을 이곳에 드롭하세요
+                        </span>
+                        <span class="btn btn-sm">파일 선택</span>
+                        <input id="zipFileInput" type="file" accept=".zip" multiple style="display:none;"
+                          onchange="handleZipFileSelect(this.files)" />
+                      </div>
+                      <div id="zipUploadProgressTrack" class="progress-track" style="display:none;margin-top:4px;border-radius:3px;overflow:hidden;">
+                        <div id="zipUploadProgressFill" class="progress-fill" style="width:0%;"></div>
+                      </div>
+                    </div>
+                    <div class="form-field">
+                      <label class="field-label" for="cfgTakeoutDir">ZIP 보관 폴더 경로 <span class="opt-tag">기본 /data/takeout</span></label>
+                      <input id="cfgTakeoutDir" type="text" class="input-text mono" placeholder="/data/takeout (또는 로컬 PC 폴더 경로)" />
+                    </div>
+                  </div>
+                  <div id="takeoutWarningsBox" style="display:none;margin-top:10px;padding:8px 10px;border-radius:6px;border:1px solid var(--warn);background:rgba(245,158,11,0.1);color:var(--warn);font-size:12px;"></div>
+                  <div class="archive-box">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--muted);">
+                      <span>인식된 Takeout ZIP 아카이브</span>
+                      <div style="display:flex;align-items:center;gap:8px;">
+                        <span id="takeoutArchiveSummary" class="num">0개 · 0 B</span>
+                        <button id="btnCleanupTakeoutZips" class="btn btn-danger-outline btn-sm" onclick="cleanupTakeoutArchives()" disabled>ZIP 전체 수동 정리</button>
+                      </div>
+                    </div>
+                    <div id="takeoutArchiveList" class="archive-list mono"></div>
+                  </div>
+                  <details class="detail-disclosure">
+                    <summary>Google Takeout 내보내기 권장 설정 보기</summary>
+                    <div class="detail-disclosure-body">
+                      Google Takeout에서 <strong>[모두 선택 해제]</strong> 후 <strong>[Google 포토]</strong>와 <strong>[드라이브]</strong>만 체크(<span class="mono">.zip · 50GB</span> 권장)하여 다운로드받은 <span class="mono">.zip</span> 파일(분할된 경우 여러 개 모두)을 업로드하거나 보관 폴더를 지정하세요. 사진·영상은 <strong>Immich</strong>로, 드라이브 문서(사용자 <span class="mono">.json</span> 포함)는 <strong>Nextcloud(<span class="mono">/GoogleDrive</span>)</strong>로 자동 분류됩니다.
+                    </div>
+                  </details>
+                </div>
+                <div class="integration-footer">
+                  <div style="display:flex;flex-direction:column;gap:6px;flex:1;min-width:220px;">
+                    <label class="inline-check">
+                      <input id="cfgTakeoutAutoDelete" type="checkbox" onchange="toggleTakeoutAutoDelete(this.checked)" />
+                      <span>동기화·타겟 검증 완료 시 로컬 ZIP 자동 삭제 (기본 꺼짐 · 자동 스케줄러 제외)</span>
+                    </label>
+                    <div id="connMsgTakeout" class="conn-feedback mono"></div>
+                  </div>
+                  <button class="btn btn-primary" onclick="saveAndVerifyCard('takeout')">폴더 경로 저장 및 ZIP 확인</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 서브탭 3: 고급 · 엔진 (파이프라인 옵션 + 비공식 Immich DB 파일명 흡수) -->
+            <div id="settingsPanelAdvanced" class="subtab-panel" role="tabpanel" aria-labelledby="settingsSubtabAdvanced">
+              <!-- 카드: 파이프라인 실행 엔진 옵션 -->
+              <div class="integration-card">
+                <div class="integration-header">
+                  <div class="integration-title-group">
+                    <span class="integration-title">파이프라인 실행 엔진 (동시성 · API 제한 · 자동 스케줄)</span>
+                    <span class="role-tag">선택 설정</span>
+                  </div>
+                </div>
+                <div class="integration-body">
+                  <div class="form-grid-3">
+                    <div class="form-field">
+                      <label class="field-label" for="cfgConcurrency">동시 워커 수 <span class="opt-tag">기본 3</span></label>
+                      <input id="cfgConcurrency" type="number" min="1" max="32" class="input-text mono" placeholder="3" />
+                    </div>
+                    <div class="form-field">
+                      <label class="field-label" for="cfgRateLimitRps">요청 제한 (RPS) <span class="opt-tag">기본 5.0</span></label>
+                      <input id="cfgRateLimitRps" type="number" step="0.5" min="0.5" class="input-text mono"
+                        placeholder="5.0" />
+                    </div>
+                    <div class="form-field">
+                      <label class="field-label" for="cfgSyncInterval">자동 주기 (분) <span class="opt-tag">0=수동</span></label>
+                      <input id="cfgSyncInterval" type="number" min="0" class="input-text mono" placeholder="0" />
+                    </div>
+                  </div>
+                </div>
+                <div class="integration-footer">
+                  <div id="connMsgEngine" class="conn-feedback mono"></div>
+                  <button class="btn btn-primary" onclick="saveEngineOptions()">옵션 저장</button>
+                </div>
+              </div>
+
+              <!-- 독립 카드: Immich 아이폰 파일명 DB 직접 흡수 (비공식 · 실험적) -->
+              <div class="integration-card">
+                <div class="integration-header">
+                  <div class="integration-title-group">
+                    <span class="integration-title">Immich 아이폰 파일명 DB 직접 흡수 (중복 병합 연동)</span>
+                    <span class="role-tag warn">비공식 · 실험적</span>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:12px;">
+                    <label class="inline-check" style="color:var(--text);">
+                      <input id="cfgEnableImmichDbRename" type="checkbox" onchange="toggleImmichDbFields()" />
+                      <span>사용함</span>
+                    </label>
+                    <span id="badgeImmichDb" class="verified-chip"><span class="dot"></span>비활성</span>
+                  </div>
+                </div>
+                <div id="immichDbFieldsBody" class="integration-body" style="display:none;">
+                  <div style="font-size:12px;color:var(--warn);margin-bottom:12px;padding:8px 10px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.35);border-radius:6px;">
+                    Immich 공식 API가 파일명 변경을 지원하지 않아 PostgreSQL DB의 <span class="mono">originalFileName</span> 컬럼을 직접 수정하는 <strong>비공식 기능</strong>입니다. 디스크 원본(<span class="mono">originalPath</span>)과 Live Photo 동반 <span class="mono">.MOV</span>는 변경하지 않으며, 변경 이력은 <span class="mono">/data/immich_filename_rollback.jsonl</span>에 저장됩니다. TrueNAS 내부 Docker 망에서는 보통 <span class="mono">?sslmode=disable</span>이 필요합니다.
+                  </div>
+                  <div class="form-field">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <label class="field-label" for="cfgImmichDbUrl">Immich PostgreSQL URL <span class="req-tag">필수 · SELECT/UPDATE 권한 필요</span></label>
+                      <span id="immichDbTargetHint" class="opt-tag mono"></span>
+                    </div>
+                    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                      <input id="cfgImmichDbUrl" type="password" class="input-text mono" style="flex:1;min-width:240px;"
+                        placeholder="postgres://postgres:비밀번호@호스트:5432/immich?sslmode=disable" autocomplete="off" />
+                      <button id="btnClearImmichDbUrl" type="button" class="btn btn-danger-outline" style="display:none;"
+                        onclick="clearImmichDbUrl()">저장된 DB URL 초기화</button>
+                    </div>
+                  </div>
+                </div>
+                <div id="immichDbDisabledNote" class="integration-body" style="color:var(--muted);font-size:12.5px;">
+                  비활성화 상태입니다. 중복 병합 시 Immich 공식 API만 사용하며 DB의 <span class="mono">originalFileName</span>을 수정하지 않습니다.
+                </div>
+                <div class="integration-footer">
+                  <div id="connMsgImmichDb" class="conn-feedback mono"></div>
+                  <button id="saveImmichDbBtn" class="btn" onclick="saveAndVerifyCard('immich_db')">비활성화 저장</button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+
+      <!-- 하단 도킹 콘솔 (일반 메뉴: 접이식 드로어 / 활동·로그 메뉴: 전체 화면 확장) -->
+      <div id="consoleDock" class="console-dock">
+        <div id="consoleDrawerBar" class="console-drawer-bar">
+          <div class="console-drawer-left" onclick="toggleConsoleDrawer()">
+            <span id="consoleDrawerDot" class="dot"></span>
+            <span style="font-size:12px;font-weight:600;color:var(--text);flex-shrink:0;">콘솔</span>
+            <span id="consoleLatestPreview" class="console-preview mono">대시보드 연결됨. 실시간 이벤트 스트림 수신 대기 중.</span>
+          </div>
+          <div class="console-drawer-actions">
+            <button type="button" id="consoleDrawerFailPill" class="count-pill num" style="display:none;" onclick="openConsoleTab('failures')">실패 0</button>
+            <button type="button" id="consoleDrawerToggleBtn" class="btn btn-ghost btn-sm" aria-expanded="false" aria-controls="sharedViewerPanel" onclick="toggleConsoleDrawer()">콘솔 열기</button>
+            <button type="button" id="consoleDrawerFullBtn" class="btn btn-ghost btn-sm" onclick="selectMainTab('activity')">전체 화면</button>
+          </div>
+        </div>
+
+        <section id="sharedViewerPanel" class="viewer-panel">
+          <div class="viewer-header">
+            <div id="viewerTabs" class="viewer-tabs">
+              <button id="tabLogsBtn" class="vtab-btn active" onclick="switchViewerTab('logs')">실시간 로그</button>
+              <button id="tabRunsBtn" class="vtab-btn" onclick="switchViewerTab('runs')">작업 이력</button>
+              <button id="tabFailuresBtn" class="vtab-btn" onclick="switchViewerTab('failures')">
+                실패 항목
+                <span id="failureCountBadge" class="count-pill num">0</span>
+              </button>
+            </div>
+            <div id="logToolbar" class="log-toolbar">
+              <button id="logFilterAllBtn" class="btn btn-ghost filter-chip active" onclick="setLogLevelFilter('all')">전체</button>
+              <button id="logFilterWarnBtn" class="btn btn-ghost filter-chip" onclick="setLogLevelFilter('warn')">경고·오류</button>
+              <button id="clearLogsBtn" class="btn btn-ghost" onclick="clearLogs()">화면 지우기</button>
+            </div>
+          </div>
+          <div id="logConsole" class="viewer-body mono">
+            <div class="log-line" data-level="info"><span class="log-time">[시스템]</span>대시보드 연결됨. 실시간 이벤트 스트림 수신 대기 중.</div>
+          </div>
+          <div id="jobRunsView" class="viewer-body" style="display:none;">
+            <div id="jobRunsList"><div class="empty-state">작업 이력을 불러오는 중...</div></div>
+          </div>
+          <div id="failureView" class="viewer-body" style="display:none;">
+            <div id="failureList"></div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- 원격 삭제 확인 모달 -->
+  <div class="modal-backdrop" id="deleteModal">
+    <div class="modal">
+      <h3 id="deleteModalTitle">완료 항목 원격 삭제 (휴지통 이동)</h3>
+      <p id="deleteModalDesc">Immich 또는 Nextcloud로 백업이 완료(UPLOADED)된 파일만 대상이 되며, 삭제 직전 타겟 서버에 파일 해시/크기가 존재하는지 100% 재검증한 뒤 원격 클라우드 휴지통으로
+        이동합니다. 계속하시겠습니까?</p>
+      <div class="modal-actions">
+        <button class="btn" onclick="closeDeleteModal()">취소</button>
+        <button class="btn btn-danger" onclick="confirmDelete()">재검증 후 휴지통 이동 실행</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3단계 중복 병합 비교 리포트 모달 -->
+  <div class="modal-backdrop" id="dupMergeModal" role="dialog" aria-modal="true" aria-labelledby="dupMergeModalTitle" onmousedown="handleDupMergeBackdropMouseDown(event)" onclick="handleDupMergeBackdropClick(event)">
+    <div class="audit-modal" id="dupMergePanel">
+      <div class="audit-modal-header">
+        <div class="audit-modal-title-wrap">
+          <span id="dupMergeModalTitle" class="audit-modal-title">Immich 중복 병합 비교 리포트</span>
+          <span id="dupMergeModalTimestamp" class="audit-modal-timestamp num"></span>
+        </div>
+        <div class="action-toolbar">
+          <button id="btnModalStackBursts" class="btn btn-primary" onclick="confirmBulkBurstStack()" style="display:none;">연사 후보 일괄 스택</button>
+          <button id="btnReloadDupMergeReport" class="btn" onclick="reloadDupMergeReport()">새로고침</button>
+          <button id="btnCloseDupMergeModal" class="btn btn-ghost" onclick="closeDupMergeModal()" aria-label="중복 리포트 닫기">닫기 (Esc)</button>
+        </div>
+      </div>
+      <div class="audit-modal-subheader">
+        <div id="dupMergeModalSummaryBar" class="audit-summary-bar" style="display:none;"></div>
+        <div id="dupMergeModalDbBanner" class="audit-modal-banner"></div>
+        <div id="dupMergeModalErrorBanner" class="audit-modal-banner is-error"></div>
+        <div id="dupMergeFilterTabs" class="audit-filter-tabs"></div>
+      </div>
+      <div id="dupMergeModalBody" class="audit-modal-body">
+        <div id="dupMergeList" class="audit-list"></div>
+        <div id="dupMergePager" style="display:none; margin-top:12px; text-align:center;">
+          <button id="btnDupMergeMore" class="btn" onclick="loadMoreDupMergeEntries()">더 보기</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 휴지통 역검증 비교 리포트 모달 -->
+  <div class="modal-backdrop" id="trashAuditModal" role="dialog" aria-modal="true" aria-labelledby="trashAuditModalTitle" onmousedown="handleTrashAuditBackdropMouseDown(event)" onclick="handleTrashAuditBackdropClick(event)">
+    <div class="audit-modal" id="trashAuditPanel">
+      <div class="audit-modal-header">
+        <div class="audit-modal-title-wrap">
+          <span id="trashAuditModalTitle" class="audit-modal-title">Immich 휴지통 역검증 비교 리포트</span>
+          <span id="trashAuditModalTimestamp" class="audit-modal-timestamp num"></span>
+        </div>
+        <div class="action-toolbar">
+          <button id="btnModalAuditTrashExecute" class="btn btn-danger-outline" onclick="confirmBulkTrashDelete()">2단계: '중복 확인됨' 항목만 일괄 영구 삭제</button>
+          <button id="btnReloadTrashReport" class="btn" onclick="reloadTrashAuditReport()">새로고침</button>
+          <button id="btnCloseTrashAuditModal" class="btn btn-ghost" onclick="closeTrashAuditModal()" aria-label="리포트 팝업 닫기">닫기 (Esc)</button>
+        </div>
+      </div>
+      <div class="audit-modal-subheader">
+        <div id="trashAuditModalSummaryBar" class="audit-summary-bar" style="display:none;"></div>
+        <div id="trashAuditModalJobBanner" class="audit-modal-banner"></div>
+        <div id="trashAuditModalErrorBanner" class="audit-modal-banner is-error"></div>
+        <div id="trashAuditFilterTabs" class="audit-filter-tabs"></div>
+      </div>
+      <div id="trashAuditModalBody" class="audit-modal-body">
+        <div id="trashAuditList" class="audit-list"></div>
+        <div id="trashAuditPager" style="display:none; margin-top:12px; text-align:center;">
+          <button id="btnTrashAuditMore" class="btn" onclick="loadMoreTrashAuditEntries()">더 보기</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Takeout 누락 점검 · 보충 리포트 모달 -->
+  <div class="modal-backdrop" id="takeoutReconcileModal" role="dialog" aria-modal="true" aria-labelledby="takeoutReconcileModalTitle" onmousedown="handleTakeoutReconcileBackdropMouseDown(event)" onclick="handleTakeoutReconcileBackdropClick(event)">
+    <div class="audit-modal" id="takeoutReconcilePanel">
+      <div class="audit-modal-header">
+        <div class="audit-modal-title-wrap">
+          <span id="takeoutReconcileModalTitle" class="audit-modal-title">Takeout 누락 점검 · 안전 보충 리포트</span>
+          <span id="takeoutReconcileModalTimestamp" class="audit-modal-timestamp num"></span>
+        </div>
+        <div class="action-toolbar">
+          <button id="btnModalTakeoutReconcileExec" class="btn btn-primary" onclick="executeTakeoutReconcileFromModal()">2단계: 누락분만 안전 보충</button>
+          <button id="btnReloadTakeoutReconcile" class="btn" onclick="reloadTakeoutReconcileReport()">새로고침</button>
+          <button id="btnCloseTakeoutReconcileModal" class="btn btn-ghost" onclick="closeTakeoutReconcileModal()" aria-label="리포트 팝업 닫기">닫기 (Esc)</button>
+        </div>
+      </div>
+      <div class="audit-modal-subheader">
+        <div id="takeoutReconcileModalSummaryBar" class="audit-summary-bar" style="display:none;"></div>
+        <div id="takeoutReconcileModalErrorBanner" class="audit-modal-banner is-error"></div>
+        <div id="takeoutReconcileFilterTabs" class="audit-filter-tabs"></div>
+      </div>
+      <div id="takeoutReconcileModalBody" class="audit-modal-body">
+        <div id="takeoutReconcileList" class="audit-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+/*__INLINE_JS_CORE__*/
+/*__INLINE_JS_MODALS__*/
+/*__INLINE_JS_BOOT__*/
+  </script>
+</body>
+
+</html>

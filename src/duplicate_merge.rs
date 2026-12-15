@@ -11,7 +11,7 @@ use crate::targets::immich::{
     parse_immich_duration_secs, DuplicateGroupEvaluation, ImmichCreatedStackDto,
     ImmichDuplicateAssetDto, ImmichDuplicateGroupDto, ImmichTarget,
 };
-use crate::trash_audit::build_ordered_stack_asset_ids;
+use crate::visual::build_ordered_stack_asset_ids;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;

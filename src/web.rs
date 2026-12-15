@@ -43,7 +43,18 @@ use tokio::io::AsyncWriteExt;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
-const UI_HTML: &str = include_str!("ui.html");
+static UI_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    const TEMPLATE: &str = include_str!("ui/index.html");
+    const CSS: &str = include_str!("ui/styles.css");
+    const JS_CORE: &str = include_str!("ui/core.js");
+    const JS_MODALS: &str = include_str!("ui/modals.js");
+    const JS_BOOT: &str = include_str!("ui/boot.js");
+    TEMPLATE
+        .replacen("/*__INLINE_CSS__*/", CSS.trim_end_matches(&['\r', '\n'][..]), 1)
+        .replacen("/*__INLINE_JS_CORE__*/", JS_CORE.trim_end_matches(&['\r', '\n'][..]), 1)
+        .replacen("/*__INLINE_JS_MODALS__*/", JS_MODALS.trim_end_matches(&['\r', '\n'][..]), 1)
+        .replacen("/*__INLINE_JS_BOOT__*/", JS_BOOT.trim_end_matches(&['\r', '\n'][..]), 1)
+});
 const RECENT_FAILURES_LIMIT: i64 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +135,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 async fn serve_ui() -> Html<&'static str> {
-    Html(UI_HTML)
+    Html(UI_HTML.as_str())
 }
 
 pub async fn verify_single_service(
@@ -2700,5 +2711,16 @@ mod tests {
         assert_eq!(runs[0].source, "repair");
         assert_eq!(runs[0].status, "completed");
         assert_eq!(runs[0].processed_count, 0);
+    }
+
+    #[test]
+    fn test_ui_html_assembly_replaces_all_placeholders() {
+        let html = UI_HTML.as_str();
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.trim_end().ends_with("</html>"));
+        assert!(!html.contains("/*__INLINE_"));
+        assert!(html.contains("--bg: #09090b;"));
+        assert!(html.contains("function connectSSE()"));
+        assert!(html.contains("function confirmBulkBurstStack()"));
     }
 }
