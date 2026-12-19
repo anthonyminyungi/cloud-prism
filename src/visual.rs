@@ -50,6 +50,12 @@ const BURST_STACK_MIN_RGB_CORRELATION: f32 = 0.78;
 const BURST_STACK_MAX_DHASH_DISTANCE: u32 = 18;
 const BURST_STACK_MAX_CHROMA_MAE: f32 = 0.12;
 const BURST_STACK_MAX_COLOR_MAE: f32 = 0.15;
+/// Loose scene-continuity gate for camera photo pairs (both frames carry camera EXIF). Immich has
+/// already grouped them as semantically similar and metadata proves consecutive capture, so pixel
+/// correlation is not required; only gross framing/colour mismatches are rejected. Screenshots and
+/// other non-camera images keep the strict gate (consecutive screenshots differ in content).
+const CAMERA_STACK_MAX_DHASH_DISTANCE: u32 = 32;
+const CAMERA_STACK_MAX_COLOR_MAE: f32 = 0.30;
 
 const VIDEO_SAFE_MAX_DHASH_DISTANCE: u32 = 10;
 const VIDEO_SAFE_MIN_RGB_CORRELATION: f32 = 0.90;
@@ -879,6 +885,14 @@ fn detect_tight_burst_pair_metadata(
         {
             signals.push("BURST 연사 파일명".to_string());
         }
+
+        if is_edit_variant_stem_pair(&stem_a, &stem_b) {
+            signals.push(format!(
+                "원본·편집본 ({} ↔ {})",
+                name_a.trim(),
+                name_b.trim()
+            ));
+        }
     }
 
     if signals.is_empty() {
@@ -890,6 +904,24 @@ fn detect_tight_burst_pair_metadata(
     } else {
         Ok(signals.join(", "))
     }
+}
+
+/// `true` when one normalized stem is the other plus an editing suffix, e.g. iOS Korean export
+/// `IMG_8442-수정됨` vs `IMG_8442`, or `photo_edited` vs `photo` (original + edited version).
+fn is_edit_variant_stem_pair(stem_a: &str, stem_b: &str) -> bool {
+    let (short, long) = if stem_a.len() <= stem_b.len() {
+        (stem_a, stem_b)
+    } else {
+        (stem_b, stem_a)
+    };
+    if short.is_empty() || short == long || !long.starts_with(short) {
+        return false;
+    }
+    let rest = long[short.len()..]
+        .trim_start_matches(|c: char| matches!(c, '-' | '_' | ' ' | '(' | '.' | '~'));
+    ["수정됨", "편집", "edited", "edit", "modified"]
+        .iter()
+        .any(|suffix| rest.starts_with(suffix))
 }
 
 pub struct BurstFrameInput<'a> {
@@ -1005,15 +1037,10 @@ fn evaluate_stack_pair(
     }
 
     // Adjacent-frame scene continuity gate
-    if sim.low_variance_warning
-        || sim.aspect_ratio_diff > BURST_STACK_MAX_ASPECT_RATIO_DIFF
-        || sim.rgb_correlation < BURST_STACK_MIN_RGB_CORRELATION
-        || sim.dhash_distance > BURST_STACK_MAX_DHASH_DISTANCE
-        || sim.chroma_mae > BURST_STACK_MAX_CHROMA_MAE
-        || sim.color_mae > BURST_STACK_MAX_COLOR_MAE
-    {
+    let camera_pair = a.has_camera_exif && b.has_camera_exif;
+    if !passes_stack_scene_continuity(&sim, camera_pair) {
         return Err(format!(
-            "인접 프레임 장면 연속성 미달 ({} ↔ {}: 유사도 {:.1}%, dHash {}/64, 종횡비차 {:.1}%, 색상차 {:.3}, 밝기차 {:.3}{})",
+            "인접 프레임 장면 연속성 미달 ({} ↔ {}: 유사도 {:.1}%, dHash {}/64, 종횡비차 {:.1}%, 색상차 {:.3}, 밝기차 {:.3}{}{})",
             a.file_name.trim(),
             b.file_name.trim(),
             sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
@@ -1021,10 +1048,29 @@ fn evaluate_stack_pair(
             sim.aspect_ratio_diff * 100.0,
             sim.chroma_mae,
             sim.color_mae,
-            if sim.low_variance_warning { ", 저대비" } else { "" }
+            if sim.low_variance_warning { ", 저대비" } else { "" },
+            if camera_pair { "" } else { ", 비카메라 이미지 엄격 기준" }
         ));
     }
     Ok((meta_signal, sim))
+}
+
+/// Scene-continuity gate for stack candidates: loose for camera photo pairs, strict otherwise.
+fn passes_stack_scene_continuity(sim: &VisualSimilarity, camera_pair: bool) -> bool {
+    if sim.low_variance_warning
+        || sim.aspect_ratio_diff > BURST_STACK_MAX_ASPECT_RATIO_DIFF
+        || sim.chroma_mae > BURST_STACK_MAX_CHROMA_MAE
+    {
+        return false;
+    }
+    if camera_pair {
+        sim.dhash_distance <= CAMERA_STACK_MAX_DHASH_DISTANCE
+            && sim.color_mae <= CAMERA_STACK_MAX_COLOR_MAE
+    } else {
+        sim.rgb_correlation >= BURST_STACK_MIN_RGB_CORRELATION
+            && sim.dhash_distance <= BURST_STACK_MAX_DHASH_DISTANCE
+            && sim.color_mae <= BURST_STACK_MAX_COLOR_MAE
+    }
 }
 
 /// Diagnostic-only result: the longest chronologically contiguous run of frames inside a rejected
@@ -2319,6 +2365,74 @@ mod tests {
             evaluate_burst_sequence_candidate(&frames_hires, &hires_sims).is_some(),
             "subtle burst failing ultra-strict hi-res check should be accepted via precomputed_hires_sims"
         );
+    }
+
+    #[test]
+    fn test_stack_scene_gate_is_loose_for_camera_pairs_and_strict_for_screenshots() {
+        // Real handheld burst metrics observed on held groups (same scene, camera moved).
+        let moving_burst = VisualSimilarity {
+            dhash_distance: 23,
+            rgb_correlation: 0.44,
+            color_mae: 0.26,
+            chroma_mae: 0.03,
+            max_patch_chroma_mae: 0.2,
+            max_patch_mae: 0.4,
+            p98_luma_diff: 0.5,
+            aspect_ratio_diff: 0.0,
+            low_variance_warning: false,
+        };
+        assert!(passes_stack_scene_continuity(&moving_burst, true));
+        assert!(
+            !passes_stack_scene_continuity(&moving_burst, false),
+            "consecutive screenshots/non-camera images keep the strict gate"
+        );
+        // Gross mismatches stay rejected even for camera pairs.
+        for bad in [
+            VisualSimilarity {
+                dhash_distance: 37,
+                ..moving_burst
+            },
+            VisualSimilarity {
+                color_mae: 0.35,
+                ..moving_burst
+            },
+            VisualSimilarity {
+                aspect_ratio_diff: 0.44,
+                ..moving_burst
+            },
+            VisualSimilarity {
+                chroma_mae: 0.2,
+                ..moving_burst
+            },
+            VisualSimilarity {
+                low_variance_warning: true,
+                ..moving_burst
+            },
+        ] {
+            assert!(!passes_stack_scene_continuity(&bad, true), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_edit_variant_stem_pair_detection() {
+        assert!(is_edit_variant_stem_pair("img_8442", "img_8442-수정됨"));
+        assert!(is_edit_variant_stem_pair("photo_edited", "photo"));
+        assert!(is_edit_variant_stem_pair("dsc_0001", "dsc_0001 (edited)"));
+        assert!(!is_edit_variant_stem_pair("img_8442", "img_8442"));
+        assert!(!is_edit_variant_stem_pair("img_844", "img_8442"));
+        assert!(!is_edit_variant_stem_pair("img_8442", "img_8442_copy"));
+        // Same capture instant + edit suffix yields a stack metadata signal.
+        let sig = detect_tight_burst_pair_metadata(
+            "IMG_8442.heic",
+            Some("2023-07-19T03:41:11.453Z"),
+            true,
+            "IMG_8442-수정됨.HEIC",
+            Some("2023-07-19T03:41:11.453Z"),
+            true,
+            BURST_STACK_MAX_CAPTURE_DIFF_MS,
+        )
+        .unwrap();
+        assert!(sig.contains("원본·편집본"), "{sig}");
     }
 
     #[test]
