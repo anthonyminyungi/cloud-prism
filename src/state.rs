@@ -306,7 +306,11 @@ impl AppState {
     }
 
     pub async fn initialize_log_state(&self) {
-        let recovered = match self.db.recover_interrupted_runs(&["web", "scheduler"]).await {
+        let recovered = match self
+            .db
+            .recover_interrupted_runs(&["web", "scheduler"])
+            .await
+        {
             Ok(count) => count,
             Err(e) => {
                 eprintln!("[job_runs DB recover failed] {}", e);
@@ -905,7 +909,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let db = CheckpointDB::connect(":memory:").await.unwrap();
         let cfg = AppConfig {
-            db_path: tmp.path().join("state_test.db").to_str().unwrap().to_string(),
+            db_path: tmp
+                .path()
+                .join("state_test.db")
+                .to_str()
+                .unwrap()
+                .to_string(),
             immich_url: "http://immich.local:2283".to_string(),
             immich_api_key: "key-1".to_string(),
             enable_immich_db_rename: true,
@@ -925,7 +934,11 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(state.connection_status.read().await.contains_key("immich_db"));
+        assert!(state
+            .connection_status
+            .read()
+            .await
+            .contains_key("immich_db"));
 
         // Changing immich_db_url invalidates immich_db cache
         state
@@ -935,7 +948,11 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(!state.connection_status.read().await.contains_key("immich_db"));
+        assert!(!state
+            .connection_status
+            .read()
+            .await
+            .contains_key("immich_db"));
 
         // Changing enable_immich_db_rename invalidates immich_db cache
         state
@@ -948,7 +965,11 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(!state.connection_status.read().await.contains_key("immich_db"));
+        assert!(!state
+            .connection_status
+            .read()
+            .await
+            .contains_key("immich_db"));
 
         // Changing immich_url invalidates immich_db cache
         state
@@ -961,7 +982,11 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(!state.connection_status.read().await.contains_key("immich_db"));
+        assert!(!state
+            .connection_status
+            .read()
+            .await
+            .contains_key("immich_db"));
 
         // Changing immich_api_key invalidates immich_db cache
         state
@@ -974,7 +999,11 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(!state.connection_status.read().await.contains_key("immich_db"));
+        assert!(!state
+            .connection_status
+            .read()
+            .await
+            .contains_key("immich_db"));
 
         // Explicit clear_immich_db_url invalidates immich_db cache
         state
@@ -987,6 +1016,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(!state.connection_status.read().await.contains_key("immich_db"));
+        assert!(!state
+            .connection_status
+            .read()
+            .await
+            .contains_key("immich_db"));
     }
 }

@@ -1276,7 +1276,9 @@ async fn test_post_migration_repair_and_album_pinpoint_move() {
         .await;
 
     Mock::given(method("MKCOL"))
-        .and(path("/remote.php/dav/files/ncuser/Cloud-Backup/GoogleDrive"))
+        .and(path(
+            "/remote.php/dav/files/ncuser/Cloud-Backup/GoogleDrive",
+        ))
         .respond_with(ResponseTemplate::new(201))
         .mount(&mock_server)
         .await;
@@ -1311,7 +1313,8 @@ async fn test_post_migration_repair_and_album_pinpoint_move() {
             "/remote.php/dav/files/ncuser/Cloud-Backup/GoogleDrive/Project/icons/app_icon.png",
         ))
         .respond_with(
-            ResponseTemplate::new(200).insert_header("Content-Length", icon_png_bytes.len().to_string()),
+            ResponseTemplate::new(200)
+                .insert_header("Content-Length", icon_png_bytes.len().to_string()),
         )
         .expect(1)
         .mount(&mock_server)
@@ -1590,8 +1593,8 @@ async fn test_stage_gdrive_origin_immich_assets_to_album_auto_creates_and_filter
 }
 
 #[tokio::test]
-async fn test_delete_verification_propfind_trashed_healed_and_include_target_deleted_circuit_breaker()
-{
+async fn test_delete_verification_propfind_trashed_healed_and_include_target_deleted_circuit_breaker(
+) {
     use mybox_immich_sync::db::FileUpsert;
 
     let mock_server = MockServer::start().await;
@@ -1827,7 +1830,10 @@ async fn test_delete_verification_propfind_trashed_healed_and_include_target_del
 
     // 2. Actual delete with `include_target_deleted = false`:
     // Deletes `nc_ok`, `imm_trashed`, `imm_healed`; holds back `nc_mismatch` and `imm_missing`.
-    let stats_strict = pipeline.run_delete_with_options(false, false).await.unwrap();
+    let stats_strict = pipeline
+        .run_delete_with_options(false, false)
+        .await
+        .unwrap();
     assert_eq!(stats_strict.deleted_files, 3);
 
     // 3. Actual delete with `include_target_deleted = true`:
@@ -2876,7 +2882,11 @@ async fn test_audit_immich_trash_archive_matching_reverify_guard_and_video_exclu
                         (50, 70, (180.0 + fy * 50.0) as u8)
                     }
                 } else {
-                    let stripe = if ((x / 10) + (y / 10)) % 2 == 0 { 220 } else { 30 };
+                    let stripe = if ((x / 10) + (y / 10)) % 2 == 0 {
+                        220
+                    } else {
+                        30
+                    };
                     (stripe, 40, (255 - stripe))
                 };
                 img.put_pixel(x, y, Rgb([r, g, b]));
@@ -3036,7 +3046,9 @@ async fn test_audit_immich_trash_archive_matching_reverify_guard_and_video_exclu
     // 3. Smart Search: hits for `trashed-dup-reverify-fail`, 404/empty for others (fallback)
     Mock::given(method("POST"))
         .and(path("/api/search/smart"))
-        .and(body_partial_json(json!({ "queryAssetId": "trashed-dup-reverify-fail" })))
+        .and(body_partial_json(
+            json!({ "queryAssetId": "trashed-dup-reverify-fail" }),
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "assets": {
                 "items": [
@@ -3326,7 +3338,9 @@ async fn test_audit_immich_trash_stop_during_reverify_skips_destructive_delete()
     Mock::given(method("GET"))
         .and(path("/api/assets/m-stop-1"))
         .respond_with(move |_req: &wiremock::Request| {
-            state_for_hook.stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            state_for_hook
+                .stop_flag
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             ResponseTemplate::new(200).set_body_json(json!({
                 "id": "m-stop-1",
                 "isTrashed": false
@@ -3522,7 +3536,12 @@ async fn test_merge_immich_duplicates_visual_guard_blocks_text_and_aspect_ratio_
     let tmp = TempDir::new().unwrap();
     let db = CheckpointDB::connect(":memory:").await.unwrap();
     let cfg = AppConfig {
-        db_path: tmp.path().join("dup_guard.db").to_str().unwrap().to_string(),
+        db_path: tmp
+            .path()
+            .join("dup_guard.db")
+            .to_str()
+            .unwrap()
+            .to_string(),
         immich_url: mock_server.uri(),
         immich_api_key: "secret-key".to_string(),
         rate_limit_rps: 200.0,
@@ -3930,7 +3949,12 @@ async fn test_merge_immich_duplicates_partial_hold_manual_merge_toctou_and_devic
     .unwrap();
 
     let cfg = AppConfig {
-        db_path: tmp.path().join("dup_partial.db").to_str().unwrap().to_string(),
+        db_path: tmp
+            .path()
+            .join("dup_partial.db")
+            .to_str()
+            .unwrap()
+            .to_string(),
         immich_url: mock_server.uri(),
         immich_api_key: "secret-key".to_string(),
         rate_limit_rps: 200.0,
@@ -3970,9 +3994,12 @@ async fn test_merge_immich_duplicates_partial_hold_manual_merge_toctou_and_devic
         )
         .await
         .unwrap();
-    let rep_json: serde_json::Value =
-        serde_json::from_slice(&axum::body::to_bytes(rep_resp.into_body(), usize::MAX).await.unwrap())
-            .unwrap();
+    let rep_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(rep_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     let entry = &rep_json["report"]["entries"][0];
     assert_eq!(entry["verdict"], "partial_hold");
     assert_eq!(entry["resolution"], "partially_merged");
@@ -4001,9 +4028,13 @@ async fn test_merge_immich_duplicates_partial_hold_manual_merge_toctou_and_devic
         .await
         .unwrap();
     assert_eq!(toctou_resp.status(), StatusCode::BAD_GATEWAY);
-    let toctou_body =
-        String::from_utf8(axum::body::to_bytes(toctou_resp.into_body(), usize::MAX).await.unwrap().to_vec())
-            .unwrap();
+    let toctou_body = String::from_utf8(
+        axum::body::to_bytes(toctou_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
     assert!(
         toctou_body.contains("구성 자산이 변경되어"),
         "expected TOCTOU mismatch rejection, got: {}",
@@ -4013,7 +4044,9 @@ async fn test_merge_immich_duplicates_partial_hold_manual_merge_toctou_and_devic
     // 4. Manual merge succeeds when expected_winner_id + expected_loser_ids match live Immich group
     Mock::given(method("DELETE"))
         .and(path("/api/assets"))
-        .and(body_json(json!({ "ids": ["lose-ok", "lose-held"], "force": false })))
+        .and(body_json(
+            json!({ "ids": ["lose-ok", "lose-held"], "force": false }),
+        ))
         .respond_with(ResponseTemplate::new(204))
         .expect(1)
         .mount(&mock_server)
@@ -4124,10 +4157,7 @@ async fn test_immich_inspect_exists_batch_separates_trashed_from_present_on_bulk
         map.get("res_active"),
         Some(VerifyStatus::Present { .. })
     ));
-    assert_eq!(
-        map.get("res_trashed"),
-        Some(&VerifyStatus::TrashedOnTarget)
-    );
+    assert_eq!(map.get("res_trashed"), Some(&VerifyStatus::TrashedOnTarget));
 }
 
 #[tokio::test]
@@ -4401,12 +4431,7 @@ async fn test_takeout_reconcile_winner_skip_trash_warn_restore_album_dedup_and_m
     assert_eq!(uploaded, 2);
     assert!(zip_path.exists(), "Reconcile must preserve ZIP");
 
-    let rep_after = state
-        .takeout_reconcile_report
-        .read()
-        .await
-        .clone()
-        .unwrap();
+    let rep_after = state.takeout_reconcile_report.read().await.clone().unwrap();
     assert_eq!(rep_after.summary.uploaded_immich, 1);
     assert_eq!(rep_after.summary.uploaded_nextcloud, 1);
     assert_eq!(rep_after.summary.missing_immich, 0);
@@ -4422,7 +4447,9 @@ async fn test_takeout_reconcile_winner_skip_trash_warn_restore_album_dedup_and_m
                 .method("POST")
                 .uri("/api/takeout/reconcile-restore")
                 .header("content-type", "application/json")
-                .body(Body::from(json!({ "asset_id": "asset-in-trash-3" }).to_string()))
+                .body(Body::from(
+                    json!({ "asset_id": "asset-in-trash-3" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -4567,12 +4594,7 @@ async fn test_takeout_reconcile_edge_cases_incomplete_cache_winner_error_and_ret
     let _ = run_takeout_reconcile_with_limit(state.clone(), cfg.clone(), true, Some(1))
         .await
         .unwrap();
-    let limited_rep = state
-        .takeout_reconcile_report
-        .read()
-        .await
-        .clone()
-        .unwrap();
+    let limited_rep = state.takeout_reconcile_report.read().await.clone().unwrap();
     assert!(
         !limited_rep.is_complete,
         "Limited dry-run report must not be marked complete"
@@ -4586,12 +4608,7 @@ async fn test_takeout_reconcile_edge_cases_incomplete_cache_winner_error_and_ret
     assert_eq!(uploaded_first, 0);
     assert_eq!(upload_attempts.load(Ordering::SeqCst), 1);
 
-    let rep_after_fail = state
-        .takeout_reconcile_report
-        .read()
-        .await
-        .clone()
-        .unwrap();
+    let rep_after_fail = state.takeout_reconcile_report.read().await.clone().unwrap();
     assert!(rep_after_fail.is_complete);
     assert_eq!(rep_after_fail.summary.missing_immich, 1);
     assert_eq!(
@@ -4619,12 +4636,7 @@ async fn test_takeout_reconcile_edge_cases_incomplete_cache_winner_error_and_ret
     assert_eq!(uploaded_retry, 1);
     assert_eq!(upload_attempts.load(Ordering::SeqCst), 2);
 
-    let rep_after_retry = state
-        .takeout_reconcile_report
-        .read()
-        .await
-        .clone()
-        .unwrap();
+    let rep_after_retry = state.takeout_reconcile_report.read().await.clone().unwrap();
     assert_eq!(rep_after_retry.summary.uploaded_immich, 1);
     assert_eq!(rep_after_retry.summary.missing_immich, 0);
     assert_eq!(
@@ -4788,7 +4800,12 @@ async fn test_strict_burst_guard_and_second_pass_high_res_preview_in_merge_and_t
     let tmp = TempDir::new().unwrap();
     let db = CheckpointDB::connect(":memory:").await.unwrap();
     let cfg = AppConfig {
-        db_path: tmp.path().join("strict_guard.db").to_str().unwrap().to_string(),
+        db_path: tmp
+            .path()
+            .join("strict_guard.db")
+            .to_str()
+            .unwrap()
+            .to_string(),
         immich_url: mock_server.uri(),
         immich_api_key: "secret-key".to_string(),
         rate_limit_rps: 200.0,
@@ -4805,12 +4822,7 @@ async fn test_strict_burst_guard_and_second_pass_high_res_preview_in_merge_and_t
         "both burst-sequential and high-res preview mismatch groups must be held back"
     );
 
-    let merge_report = state
-        .duplicate_merge_report
-        .read()
-        .await
-        .clone()
-        .unwrap();
+    let merge_report = state.duplicate_merge_report.read().await.clone().unwrap();
     assert_eq!(merge_report.summary.held_back_groups, 2);
     let seq_entry = merge_report
         .entries
@@ -4918,7 +4930,12 @@ async fn test_strict_burst_guard_and_second_pass_high_res_preview_in_merge_and_t
         .mount(&mock_server)
         .await;
 
-    for aid in ["t-burst-time", "a-burst-time", "t-hires-diff", "a-hires-diff"] {
+    for aid in [
+        "t-burst-time",
+        "a-burst-time",
+        "t-hires-diff",
+        "a-hires-diff",
+    ] {
         Mock::given(method("GET"))
             .and(path(format!("/api/assets/{}/thumbnail", aid)))
             .and(query_param("size", "thumbnail"))
@@ -4962,11 +4979,14 @@ async fn test_strict_burst_guard_and_second_pass_high_res_preview_in_merge_and_t
         .find(|e| e.trashed.id == "t-hires-diff")
         .unwrap();
     assert_eq!(e_hi.verdict, TrashAuditVerdict::NeedsReview);
-    assert!(e_hi.reason.contains("고해상도 프리뷰 정밀 비교에서 미세 차이 감지"));
+    assert!(e_hi
+        .reason
+        .contains("고해상도 프리뷰 정밀 비교에서 미세 차이 감지"));
 }
 
 #[tokio::test]
-async fn test_preview_transient_500_fails_closed_positive_preview_passes_and_legacy_report_rescans() {
+async fn test_preview_transient_500_fails_closed_positive_preview_passes_and_legacy_report_rescans()
+{
     use image::{ImageFormat, Rgb, RgbImage};
     use mybox_immich_sync::pipeline::run_merge_immich_duplicates;
     use mybox_immich_sync::trash_audit::{
@@ -5107,7 +5127,12 @@ async fn test_preview_transient_500_fails_closed_positive_preview_passes_and_leg
     let tmp = TempDir::new().unwrap();
     let db = CheckpointDB::connect(":memory:").await.unwrap();
     let cfg = AppConfig {
-        db_path: tmp.path().join("fail_closed.db").to_str().unwrap().to_string(),
+        db_path: tmp
+            .path()
+            .join("fail_closed.db")
+            .to_str()
+            .unwrap()
+            .to_string(),
         immich_url: mock_server.uri(),
         immich_api_key: "secret-key".to_string(),
         rate_limit_rps: 200.0,
@@ -5182,7 +5207,9 @@ async fn test_preview_transient_500_fails_closed_positive_preview_passes_and_leg
 
     Mock::given(method("POST"))
         .and(path("/api/search/metadata"))
-        .and(body_partial_json(json!({ "withDeleted": true, "visibility": "archive" })))
+        .and(body_partial_json(
+            json!({ "withDeleted": true, "visibility": "archive" }),
+        ))
         .respond_with(ResponseTemplate::new(400))
         .mount(&mock_server)
         .await;
@@ -5216,7 +5243,9 @@ async fn test_preview_transient_500_fails_closed_positive_preview_passes_and_leg
         .await;
     Mock::given(method("POST"))
         .and(path("/api/search/metadata"))
-        .and(body_partial_json(json!({ "isTrashed": false, "type": "IMAGE", "visibility": "archive" })))
+        .and(body_partial_json(
+            json!({ "isTrashed": false, "type": "IMAGE", "visibility": "archive" }),
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "assets": { "items": [], "nextPage": null }
         })))
@@ -5292,13 +5321,17 @@ async fn test_preview_transient_500_fails_closed_positive_preview_passes_and_leg
     // Reverify endpoints for fresh-scanned `t-ok` -> `a-ok`
     Mock::given(method("GET"))
         .and(path("/api/assets/t-ok"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "t-ok", "isTrashed": true })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "id": "t-ok", "isTrashed": true })),
+        )
         .expect(1)
         .mount(&mock_server)
         .await;
     Mock::given(method("GET"))
         .and(path("/api/assets/a-ok"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "a-ok", "isTrashed": false })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "id": "a-ok", "isTrashed": false })),
+        )
         .expect(1)
         .mount(&mock_server)
         .await;
@@ -5313,7 +5346,10 @@ async fn test_preview_transient_500_fails_closed_positive_preview_passes_and_leg
     let deleted = run_audit_immich_trash_with_limit(state.clone(), cfg, false, None)
         .await
         .unwrap();
-    assert_eq!(deleted, 1, "legacy report must rescan; only t-ok passes high-res preview");
+    assert_eq!(
+        deleted, 1,
+        "legacy report must rescan; only t-ok passes high-res preview"
+    );
 
     let fresh_rep = state.trash_audit_report.read().await.clone().unwrap();
     assert_eq!(fresh_rep.policy_version, TRASH_AUDIT_POLICY_VERSION);
@@ -5458,7 +5494,9 @@ async fn test_logging_pipeline_separation_redaction_hydration_and_job_run_guard(
     assert_eq!(ev_info.level, LogLevel::Info);
     assert!(ev_info.id.is_some());
     assert_eq!(ev_info.run_id, Some(rid1));
-    assert!(ev_info.message.contains("https://dl.example.com/photo.jpg?***"));
+    assert!(ev_info
+        .message
+        .contains("https://dl.example.com/photo.jpg?***"));
     assert!(!ev_info.message.contains("secret_token"));
 
     let ev_warn = rx.try_recv().unwrap();
@@ -5565,7 +5603,9 @@ async fn test_logging_pipeline_separation_redaction_hydration_and_job_run_guard(
 
     // 5. Unfinished JobRunGuard Drop -> resets active_run_id and marks run interrupted
     let rid4 = {
-        let guard4 = state.start_job_run("scheduler", "auto", "mybox", false).await;
+        let guard4 = state
+            .start_job_run("scheduler", "auto", "mybox", false)
+            .await;
         let rid = state.active_run_id.load(Ordering::SeqCst);
         assert!(rid > 0);
         drop(guard4);
@@ -5653,11 +5693,19 @@ async fn test_logging_pipeline_separation_redaction_hydration_and_job_run_guard(
 
     let runs_after = state2.db.get_recent_job_runs(20).await.unwrap();
     assert_eq!(
-        runs_after.iter().find(|r| r.id == stale_web).unwrap().status,
+        runs_after
+            .iter()
+            .find(|r| r.id == stale_web)
+            .unwrap()
+            .status,
         "interrupted"
     );
     assert_eq!(
-        runs_after.iter().find(|r| r.id == active_cli).unwrap().status,
+        runs_after
+            .iter()
+            .find(|r| r.id == active_cli)
+            .unwrap()
+            .status,
         "running"
     );
 }
@@ -5714,32 +5762,36 @@ impl mybox_immich_sync::immich_db::ImmichFilenameUpdater for MockFilenameUpdater
         };
         match self.mode {
             MockRenameMode::Success => Ok(()),
-            MockRenameMode::RowMismatch => {
-                Err(mybox_immich_sync::immich_db::ImmichDbRenameError::RowMismatch {
+            MockRenameMode::RowMismatch => Err(
+                mybox_immich_sync::immich_db::ImmichDbRenameError::RowMismatch {
                     asset_id: asset_id.to_string(),
                     expected_db_value: expected_api_old_name.to_string(),
-                })
-            }
-            MockRenameMode::Infrastructure => {
-                Err(mybox_immich_sync::immich_db::ImmichDbRenameError::Infrastructure(
+                },
+            ),
+            MockRenameMode::Infrastructure => Err(
+                mybox_immich_sync::immich_db::ImmichDbRenameError::Infrastructure(
                     "mock postgres connection lost".to_string(),
-                ))
-            }
+                ),
+            ),
             MockRenameMode::SuccessThenInfrastructure { succeed_first_n } => {
                 if idx < succeed_first_n {
                     Ok(())
                 } else {
-                    Err(mybox_immich_sync::immich_db::ImmichDbRenameError::Infrastructure(
-                        "mock postgres connection lost mid-batch".to_string(),
-                    ))
+                    Err(
+                        mybox_immich_sync::immich_db::ImmichDbRenameError::Infrastructure(
+                            "mock postgres connection lost mid-batch".to_string(),
+                        ),
+                    )
                 }
             }
             MockRenameMode::RowMismatchThenSuccess { fail_first_n } => {
                 if idx < fail_first_n {
-                    Err(mybox_immich_sync::immich_db::ImmichDbRenameError::RowMismatch {
-                        asset_id: asset_id.to_string(),
-                        expected_db_value: expected_api_old_name.to_string(),
-                    })
+                    Err(
+                        mybox_immich_sync::immich_db::ImmichDbRenameError::RowMismatch {
+                            asset_id: asset_id.to_string(),
+                            expected_db_value: expected_api_old_name.to_string(),
+                        },
+                    )
                 } else {
                     Ok(())
                 }
@@ -5798,7 +5850,12 @@ async fn test_execute_duplicate_merge_plan_with_updater_success_and_row_mismatch
     let tmp = TempDir::new().unwrap();
     let db = CheckpointDB::connect(":memory:").await.unwrap();
     let cfg = AppConfig {
-        db_path: tmp.path().join("exec_plan.db").to_str().unwrap().to_string(),
+        db_path: tmp
+            .path()
+            .join("exec_plan.db")
+            .to_str()
+            .unwrap()
+            .to_string(),
         ..AppConfig::default()
     };
     let state = AppState::new(db, cfg);
@@ -5882,7 +5939,10 @@ async fn test_execute_duplicate_merge_plan_with_updater_success_and_row_mismatch
             Some(&updater),
         )
         .await;
-        assert!(matches!(res, Err(DuplicateMergeExecutionError::GroupHeld(_))));
+        assert!(matches!(
+            res,
+            Err(DuplicateMergeExecutionError::GroupHeld(_))
+        ));
     }
 
     // 3. Infrastructure mode: DbInfrastructure, DELETE /api/assets called 0 times
@@ -5927,8 +5987,7 @@ async fn test_execute_duplicate_merge_plan_with_updater_success_and_row_mismatch
 #[tokio::test]
 async fn test_single_duplicate_merge_dismiss_succeeds_even_when_unofficial_db_unavailable() {
     use mybox_immich_sync::duplicate_merge::{
-        execute_single_duplicate_merge_action, DuplicateMergeSingleAction,
-        DuplicateMergeResolution,
+        execute_single_duplicate_merge_action, DuplicateMergeResolution, DuplicateMergeSingleAction,
     };
 
     let mock_server = MockServer::start().await;
@@ -5948,7 +6007,12 @@ async fn test_single_duplicate_merge_dismiss_succeeds_even_when_unofficial_db_un
     let tmp = TempDir::new().unwrap();
     let db = CheckpointDB::connect(":memory:").await.unwrap();
     let cfg = AppConfig {
-        db_path: tmp.path().join("single_action.db").to_str().unwrap().to_string(),
+        db_path: tmp
+            .path()
+            .join("single_action.db")
+            .to_str()
+            .unwrap()
+            .to_string(),
         immich_url: mock_server.uri(),
         immich_api_key: "secret-key".to_string(),
         enable_immich_db_rename: true,
@@ -5987,7 +6051,9 @@ async fn test_single_duplicate_merge_dismiss_succeeds_even_when_unofficial_db_un
         None,
     )
     .await
-    .expect_err("Merge must fail DB Preflight when enable_immich_db_rename is true and DB URL is empty");
+    .expect_err(
+        "Merge must fail DB Preflight when enable_immich_db_rename is true and DB URL is empty",
+    );
     let err_str = merge_err.to_string();
     assert!(
         err_str.contains("Preflight") || err_str.contains("Immich PostgreSQL URL"),
@@ -6020,7 +6086,12 @@ async fn test_merge_immich_duplicates_preflight_blocks_when_unofficial_db_unconf
     let tmp = TempDir::new().unwrap();
     let db = CheckpointDB::connect(":memory:").await.unwrap();
     let cfg = AppConfig {
-        db_path: tmp.path().join("preflight.db").to_str().unwrap().to_string(),
+        db_path: tmp
+            .path()
+            .join("preflight.db")
+            .to_str()
+            .unwrap()
+            .to_string(),
         immich_url: mock_server.uri(),
         immich_api_key: "secret-key".to_string(),
         enable_immich_db_rename: true,
@@ -6251,7 +6322,10 @@ async fn test_merge_immich_duplicates_batch_circuit_breaker_row_mismatch_and_rep
             .await
             .iter()
             .any(|l| l.level == LogLevel::Error && l.message.contains("Circuit-Breaker"));
-        assert!(has_cb_error_log, "must emit LogLevel::Error on Circuit-Breaker");
+        assert!(
+            has_cb_error_log,
+            "must emit LogLevel::Error on Circuit-Breaker"
+        );
 
         let disk_report = load_duplicate_merge_report(&cfg.duplicate_merge_report_path())
             .expect("partial report must be persisted to disk");
@@ -6357,7 +6431,12 @@ async fn test_merge_immich_duplicates_batch_circuit_breaker_row_mismatch_and_rep
         let tmp = TempDir::new().unwrap();
         let db = CheckpointDB::connect(":memory:").await.unwrap();
         let cfg = AppConfig {
-            db_path: tmp.path().join("row_mismatch.db").to_str().unwrap().to_string(),
+            db_path: tmp
+                .path()
+                .join("row_mismatch.db")
+                .to_str()
+                .unwrap()
+                .to_string(),
             immich_url: mock_server.uri(),
             immich_api_key: "secret-key".to_string(),
             enable_immich_db_rename: true,
@@ -6368,9 +6447,8 @@ async fn test_merge_immich_duplicates_batch_circuit_breaker_row_mismatch_and_rep
         };
         let state = AppState::new(db, cfg.clone());
 
-        let updater = MockFilenameUpdater::new(MockRenameMode::RowMismatchThenSuccess {
-            fail_first_n: 1,
-        });
+        let updater =
+            MockFilenameUpdater::new(MockRenameMode::RowMismatchThenSuccess { fail_first_n: 1 });
         let merged = run_merge_immich_duplicates_with_updater(
             state.clone(),
             cfg.clone(),
@@ -6633,7 +6711,9 @@ async fn test_takeout_reconcile_ignore_merged_winners_and_nextcloud_sha1_checksu
     let propfind_calls = Arc::new(AtomicUsize::new(0));
     let propfind_calls_c = propfind_calls.clone();
     Mock::given(method("PROPFIND"))
-        .and(path("/remote.php/dav/files/ncuser/Backup/GoogleDrive/Docs/"))
+        .and(path(
+            "/remote.php/dav/files/ncuser/Backup/GoogleDrive/Docs/",
+        ))
         .and(header("content-type", "application/xml; charset=utf-8"))
         .and(body_string_contains("<oc:checksums/>"))
         .respond_with(move |_req: &wiremock::Request| {
@@ -6777,12 +6857,7 @@ async fn test_takeout_reconcile_ignore_merged_winners_and_nextcloud_sha1_checksu
     assert_eq!(missing_std, 1, "only doc_diff.txt missing in standard mode");
     assert_eq!(propfind_calls.load(Ordering::SeqCst), 1);
 
-    let std_rep = state
-        .takeout_reconcile_report
-        .read()
-        .await
-        .clone()
-        .unwrap();
+    let std_rep = state.takeout_reconcile_report.read().await.clone().unwrap();
     assert!(!std_rep.ignore_merged_winners);
     assert_eq!(std_rep.summary.already_in_immich, 1);
     assert_eq!(std_rep.summary.covered_by_merged_winner, 1);
@@ -6806,12 +6881,7 @@ async fn test_takeout_reconcile_ignore_merged_winners_and_nextcloud_sha1_checksu
     assert_eq!(missing_strict, 2);
     assert_eq!(propfind_calls.load(Ordering::SeqCst), 2);
 
-    let strict_dry_rep = state
-        .takeout_reconcile_report
-        .read()
-        .await
-        .clone()
-        .unwrap();
+    let strict_dry_rep = state.takeout_reconcile_report.read().await.clone().unwrap();
     assert!(strict_dry_rep.ignore_merged_winners);
     assert_eq!(strict_dry_rep.summary.already_in_immich, 1);
     assert_eq!(strict_dry_rep.summary.covered_by_merged_winner, 0);
@@ -6835,12 +6905,7 @@ async fn test_takeout_reconcile_ignore_merged_winners_and_nextcloud_sha1_checksu
     assert_eq!(immich_uploads.load(Ordering::SeqCst), 1);
     assert_eq!(nc_uploads.load(Ordering::SeqCst), 1);
 
-    let strict_rep = state
-        .takeout_reconcile_report
-        .read()
-        .await
-        .clone()
-        .unwrap();
+    let strict_rep = state.takeout_reconcile_report.read().await.clone().unwrap();
     assert!(strict_rep.ignore_merged_winners);
     assert_eq!(strict_rep.summary.already_in_immich, 1);
     assert_eq!(strict_rep.summary.covered_by_merged_winner, 0);
@@ -6868,7 +6933,8 @@ async fn test_takeout_reconcile_ignore_merged_winners_and_nextcloud_sha1_checksu
 }
 
 #[tokio::test]
-async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_delta_when_visually_identical() {
+async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_delta_when_visually_identical(
+) {
     use image::{ImageFormat, Rgb, RgbImage};
     use mybox_immich_sync::duplicate_merge::DuplicateMergeVerdict;
     use mybox_immich_sync::pipeline::run_merge_immich_duplicates;
@@ -7193,9 +7259,7 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
     ] {
         Mock::given(method("GET"))
             .and(path(format!("/api/assets/{}/thumbnail", aid)))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_raw(png_bytes.clone(), "image/png"),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_raw(png_bytes.clone(), "image/png"))
             .mount(&mock_server)
             .await;
     }
@@ -7257,12 +7321,7 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
         "all 7 identical duplicate groups (including Pair 1/3/4 and already_hires PNG override) must be ReadyToMerge while subtle burst and preview-500 stay held"
     );
 
-    let report = state
-        .duplicate_merge_report
-        .read()
-        .await
-        .clone()
-        .unwrap();
+    let report = state.duplicate_merge_report.read().await.clone().unwrap();
     assert_eq!(report.summary.ready_groups, 7);
     // dup-real-seq-burst is a burst candidate and is no longer double-counted as held back.
     assert_eq!(report.summary.held_back_groups, 1);
@@ -7546,9 +7605,7 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
     ] {
         Mock::given(method("GET"))
             .and(path(format!("/api/assets/{}/thumbnail", aid)))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_raw(png_bytes.clone(), "image/png"),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_raw(png_bytes.clone(), "image/png"))
             .mount(&mock_server)
             .await;
     }
@@ -7750,7 +7807,9 @@ async fn test_audit_immich_trash_ignores_offline_active_assets() {
         .mount(&mock_server)
         .await;
 
-    let db = CheckpointDB::connect(db_path.to_str().unwrap()).await.unwrap();
+    let db = CheckpointDB::connect(db_path.to_str().unwrap())
+        .await
+        .unwrap();
     let cfg = AppConfig {
         db_path: db_path.to_str().unwrap().to_string(),
         immich_url: mock_server.uri(),
@@ -7785,7 +7844,9 @@ async fn test_audit_immich_trash_execute_holds_when_matched_goes_offline_on_live
     let mock_server = MockServer::start().await;
     let temp_dir = TempDir::new().unwrap();
     let db_path = temp_dir.path().join("trash_live_reverify_offline.db");
-    let db = CheckpointDB::connect(db_path.to_str().unwrap()).await.unwrap();
+    let db = CheckpointDB::connect(db_path.to_str().unwrap())
+        .await
+        .unwrap();
     let cfg = AppConfig {
         db_path: db_path.to_str().unwrap().to_string(),
         immich_url: mock_server.uri(),
@@ -7910,7 +7971,11 @@ async fn test_audit_immich_trash_large_duplicate_group_does_not_starve_stem_or_s
             noise_img.put_pixel(
                 x,
                 y,
-                if checker { Rgb([250, 20, 210]) } else { Rgb([10, 25, 35]) },
+                if checker {
+                    Rgb([250, 20, 210])
+                } else {
+                    Rgb([10, 25, 35])
+                },
             );
         }
     }
@@ -8050,13 +8115,17 @@ async fn test_audit_immich_trash_large_duplicate_group_does_not_starve_stem_or_s
         for aid in [format!("dup-noise-{}", i), format!("smart-noise-{}", i)] {
             Mock::given(method("GET"))
                 .and(path(format!("/api/assets/{}/thumbnail", aid)))
-                .respond_with(ResponseTemplate::new(200).set_body_raw(noise_png.clone(), "image/png"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_raw(noise_png.clone(), "image/png"),
+                )
                 .mount(&mock_server)
                 .await;
         }
     }
 
-    let db = CheckpointDB::connect(db_path.to_str().unwrap()).await.unwrap();
+    let db = CheckpointDB::connect(db_path.to_str().unwrap())
+        .await
+        .unwrap();
     let cfg = AppConfig {
         db_path: db_path.to_str().unwrap().to_string(),
         immich_url: mock_server.uri(),

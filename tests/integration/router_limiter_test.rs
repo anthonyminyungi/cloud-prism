@@ -37,7 +37,9 @@ fn test_target_router_classification() {
     assert!(TargetRouter::is_livephoto_archive_name(
         "20230501_LIVEPHOTO.ZIP"
     ));
-    assert!(!TargetRouter::is_livephoto_archive_name("project_backup.zip"));
+    assert!(!TargetRouter::is_livephoto_archive_name(
+        "project_backup.zip"
+    ));
 
     assert!(TargetRouter::has_null_extension("IMG_9999.(null)"));
     assert!(TargetRouter::has_null_extension("20230501_112233(null)"));

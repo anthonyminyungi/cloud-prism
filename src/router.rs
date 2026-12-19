@@ -229,15 +229,7 @@ pub fn inspect_magic_bytes(header: &[u8]) -> Option<DetectedFileKind> {
         }
         if matches!(
             brand,
-            b"isom"
-                | b"iso2"
-                | b"mp41"
-                | b"mp42"
-                | b"M4V "
-                | b"m4v "
-                | b"avc1"
-                | b"3gp4"
-                | b"3gp5"
+            b"isom" | b"iso2" | b"mp41" | b"mp42" | b"M4V " | b"m4v " | b"avc1" | b"3gp4" | b"3gp5"
         ) {
             return Some(DetectedFileKind::Media {
                 ext: "mp4",

@@ -220,7 +220,10 @@ pub async fn run_repair_nextcloud_anomalies_with_limit(
                                 "repair",
                                 JobState::Syncing,
                                 Some(file.name.clone()),
-                                format!("[사후 보정] 라이브포토 업로드 실패 ({}): {}", file.name, err),
+                                format!(
+                                    "[사후 보정] 라이브포토 업로드 실패 ({}): {}",
+                                    file.name, err
+                                ),
                             )
                             .await;
                         continue;
@@ -302,7 +305,10 @@ pub async fn run_repair_nextcloud_anomalies_with_limit(
                                     "repair",
                                     JobState::Syncing,
                                     Some(file.name.clone()),
-                                    format!("[사후 보정] 미디어 업로드 실패 ({}): {}", file.name, err),
+                                    format!(
+                                        "[사후 보정] 미디어 업로드 실패 ({}): {}",
+                                        file.name, err
+                                    ),
                                 )
                                 .await;
                         }
@@ -362,7 +368,10 @@ pub async fn run_repair_nextcloud_anomalies_with_limit(
                                     "repair",
                                     JobState::Syncing,
                                     Some(file.name.clone()),
-                                    format!("[사후 보정] 문서 재업로드 실패 ({}): {}", file.name, err),
+                                    format!(
+                                        "[사후 보정] 문서 재업로드 실패 ({}): {}",
+                                        file.name, err
+                                    ),
                                 )
                                 .await;
                         }
@@ -422,7 +431,10 @@ pub async fn run_repair_nextcloud_anomalies_with_limit(
                                     "repair",
                                     JobState::Syncing,
                                     Some(file.name.clone()),
-                                    format!("[사후 보정] 압축파일 재업로드 실패 ({}): {}", file.name, err),
+                                    format!(
+                                        "[사후 보정] 압축파일 재업로드 실패 ({}): {}",
+                                        file.name, err
+                                    ),
                                 )
                                 .await;
                         }
@@ -459,10 +471,7 @@ pub async fn run_repair_nextcloud_anomalies_with_limit(
 
 fn is_valid_immich_asset_id(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
-    if trimmed.is_empty()
-        || trimmed == "existing_immich_asset"
-        || trimmed == "immich_uploaded_id"
-    {
+    if trimmed.is_empty() || trimmed == "existing_immich_asset" || trimmed == "immich_uploaded_id" {
         return None;
     }
     Some(trimmed.to_string())
@@ -574,18 +583,19 @@ pub async fn run_stage_gdrive_to_immich_album_with_limit(
         let healed_triples: Vec<(String, String, String)> = candidates
             .iter()
             .filter_map(|file| {
-                resolved_by_resource
-                    .get(&file.resource_id)
-                    .map(|asset_id| {
-                        (
-                            file.source_type.clone(),
-                            file.resource_id.clone(),
-                            asset_id.clone(),
-                        )
-                    })
+                resolved_by_resource.get(&file.resource_id).map(|asset_id| {
+                    (
+                        file.source_type.clone(),
+                        file.resource_id.clone(),
+                        asset_id.clone(),
+                    )
+                })
             })
             .collect();
-        let _ = state.db.heal_immich_remote_target_ids(&healed_triples).await;
+        let _ = state
+            .db
+            .heal_immich_remote_target_ids(&healed_triples)
+            .await;
     }
 
     let mut unique_asset_ids: Vec<String> = Vec::new();
@@ -779,11 +789,8 @@ pub async fn run_move_immich_album_to_nextcloud_with_limit(
                 )
             };
 
-        let chosen_tmp = crate::sources::resolve_temp_dir(
-            Path::new(&config.tmp_dir),
-            Some(&fallback_dir),
-            None,
-        );
+        let chosen_tmp =
+            crate::sources::resolve_temp_dir(Path::new(&config.tmp_dir), Some(&fallback_dir), None);
 
         let downloaded = match immich_target
             .download_asset_to_temp(&asset.id, &filename, &chosen_tmp)
@@ -903,18 +910,13 @@ pub async fn run_move_immich_album_to_nextcloud_with_limit(
         moved_count += 1;
         state.processed_files.fetch_add(1, Ordering::SeqCst);
         state
-            .emit_progress_throttled(
-                "repair",
-                JobState::Syncing,
-                Some(filename.clone()),
-                || {
-                    format!(
-                        "[앨범 핀포인트 이동] Immich → Nextcloud 이관 완료: {}/{}",
-                        parent_path.trim_end_matches('/'),
-                        filename
-                    )
-                },
-            )
+            .emit_progress_throttled("repair", JobState::Syncing, Some(filename.clone()), || {
+                format!(
+                    "[앨범 핀포인트 이동] Immich → Nextcloud 이관 완료: {}/{}",
+                    parent_path.trim_end_matches('/'),
+                    filename
+                )
+            })
             .await;
     }
 

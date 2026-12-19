@@ -514,7 +514,6 @@ pub enum DuplicateGroupEvaluation {
     SkippedInsufficientAssets,
 }
 
-
 #[derive(Debug, Serialize)]
 pub(super) struct BulkUploadCheckRequest<'a> {
     pub(super) assets: Vec<BulkUploadCheckItem<'a>>,
@@ -562,7 +561,6 @@ pub(super) struct ImmichAssetStatusDto {
     pub(super) checksum: Option<String>,
 }
 
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThumbnailHealth {
     Healthy,
@@ -578,17 +576,14 @@ pub struct HealthyAssetRef {
     pub media_kind: &'static str,
 }
 
-
 #[derive(Debug, Clone)]
 pub enum SmartSearchOutcome {
     Hits(Vec<ImmichDuplicateAssetDto>),
     UnsupportedOrEmpty,
 }
 
-
 #[derive(Debug, Clone, Default)]
 pub struct TrashedAssetIndex {
     pub ids: HashSet<String>,
     pub by_sha1: HashMap<String, ImmichDuplicateAssetDto>,
 }
-

@@ -354,8 +354,7 @@ pub async fn run_takeout_reconcile_with_options(
                 TakeoutReconcileResolution::Pending | TakeoutReconcileResolution::Failed
             ) && matches!(
                 e.verdict,
-                TakeoutReconcileVerdict::MissingImmich
-                    | TakeoutReconcileVerdict::MissingNextcloud
+                TakeoutReconcileVerdict::MissingImmich | TakeoutReconcileVerdict::MissingNextcloud
             )
         })
         .map(|(i, _)| i)
@@ -401,7 +400,8 @@ pub async fn run_takeout_reconcile_with_options(
         }
         let entry = report.entries[idx].clone();
         let size_hint = (entry.size > 0).then_some(entry.size as u64);
-        let chosen_tmp = resolve_temp_dir(Path::new(&config.tmp_dir), Some(&fallback_dir), size_hint);
+        let chosen_tmp =
+            resolve_temp_dir(Path::new(&config.tmp_dir), Some(&fallback_dir), size_hint);
 
         let upload_res = upload_single_missing_entry(
             &provider,
@@ -499,7 +499,10 @@ pub async fn run_takeout_reconcile_with_options(
                         "takeout",
                         JobState::Syncing,
                         Some(entry.name.clone()),
-                        format!("[{}] 보충 업로드 실패 ({}): {}", mode_tag, entry.name, err_msg),
+                        format!(
+                            "[{}] 보충 업로드 실패 ({}): {}",
+                            mode_tag, entry.name, err_msg
+                        ),
                     )
                     .await;
             }
@@ -614,113 +617,112 @@ async fn scan_takeout_for_reconcile(
         let remaining_limit = limit.map(|l| l.saturating_sub(summary.total_scanned));
         let mut local_seen = std::mem::take(&mut seen_entries);
 
-        let (batch_entries, batch_skipped_trash, returned_seen) =
-            tokio::task::spawn_blocking(
-                move || -> Result<(Vec<ScannedEntry>, u64, HashSet<String>)> {
-                    let file = File::open(&zip_path_owned)?;
-                    let mut archive = ZipArchive::new(file)?;
-                    let mut out = Vec::new();
-                    let mut skipped_trash = 0u64;
-                    let mut buf = [0u8; 64 * 1024];
+        let (batch_entries, batch_skipped_trash, returned_seen) = tokio::task::spawn_blocking(
+            move || -> Result<(Vec<ScannedEntry>, u64, HashSet<String>)> {
+                let file = File::open(&zip_path_owned)?;
+                let mut archive = ZipArchive::new(file)?;
+                let mut out = Vec::new();
+                let mut skipped_trash = 0u64;
+                let mut buf = [0u8; 64 * 1024];
 
-                    for i in 0..archive.len() {
-                        if state_for_blocking.is_stopping() {
+                for i in 0..archive.len() {
+                    if state_for_blocking.is_stopping() {
+                        break;
+                    }
+                    if let Some(rem) = remaining_limit {
+                        if out.len() as u64 >= rem {
                             break;
                         }
-                        if let Some(rem) = remaining_limit {
-                            if out.len() as u64 >= rem {
-                                break;
-                            }
-                        }
-
-                        let (entry_name, filename, parent_path, ts) = {
-                            let Ok(zf) = archive.by_index_raw(i) else {
-                                continue;
-                            };
-                            if zf.is_dir() {
-                                continue;
-                            }
-                            let entry_name = zf.name().to_string();
-                            let path_obj = Path::new(&entry_name);
-                            let filename = path_obj
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(&entry_name)
-                                .to_string();
-                            if is_takeout_photos_trash_or_failed(&entry_name) {
-                                skipped_trash += 1;
-                                continue;
-                            }
-                            if is_takeout_system_entry(&entry_name, &filename) {
-                                continue;
-                            }
-                            if !local_seen.insert(entry_name.clone()) {
-                                continue;
-                            }
-                            let parent = path_obj
-                                .parent()
-                                .and_then(|p| p.to_str())
-                                .map(normalize_takeout_parent_path)
-                                .unwrap_or_else(|| "/".to_string());
-                            let ts = zip_datetime_to_rfc3339(zf.last_modified());
-                            (entry_name, filename, parent, ts)
-                        };
-
-                        let target_type = if db_nc_ref.contains(&entry_name) {
-                            if enable_nextcloud {
-                                TargetType::Nextcloud
-                            } else {
-                                continue;
-                            }
-                        } else {
-                            match TargetRouter::classify(&filename, enable_nextcloud) {
-                                Some(tt) => tt,
-                                None => continue,
-                            }
-                        };
-
-                        let (sha1_hash, final_size) = {
-                            let mut zf = archive.by_index(i)?;
-                            let mut hasher = Sha1::new();
-                            let mut total = 0i64;
-                            loop {
-                                let n = zf.read(&mut buf)?;
-                                if n == 0 {
-                                    break;
-                                }
-                                hasher.update(&buf[..n]);
-                                total += n as i64;
-                            }
-                            (hex::encode(hasher.finalize()), total)
-                        };
-
-                        let has_sidecar = target_type == TargetType::Immich
-                            && GoogleTakeoutProvider::has_sidecar_for_entry(&idx_ref, &entry_name);
-                        let is_year_folder = is_takeout_photos_year_folder(&entry_name);
-
-                        out.push(ScannedEntry {
-                            resource_id: entry_name,
-                            zip_name: zip_name.clone(),
-                            name: filename,
-                            parent_path,
-                            size: final_size,
-                            created_time: ts.clone(),
-                            modified_time: ts,
-                            sha1_hash,
-                            target_type,
-                            has_sidecar,
-                            is_year_folder,
-                        });
-                        state_for_blocking
-                            .processed_files
-                            .fetch_add(1, Ordering::SeqCst);
                     }
 
-                    Ok((out, skipped_trash, local_seen))
-                },
-            )
-            .await
-            .map_err(|e| anyhow!("Takeout 스트리밍 해시 스레드 오류: {}", e))??;
+                    let (entry_name, filename, parent_path, ts) = {
+                        let Ok(zf) = archive.by_index_raw(i) else {
+                            continue;
+                        };
+                        if zf.is_dir() {
+                            continue;
+                        }
+                        let entry_name = zf.name().to_string();
+                        let path_obj = Path::new(&entry_name);
+                        let filename = path_obj
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&entry_name)
+                            .to_string();
+                        if is_takeout_photos_trash_or_failed(&entry_name) {
+                            skipped_trash += 1;
+                            continue;
+                        }
+                        if is_takeout_system_entry(&entry_name, &filename) {
+                            continue;
+                        }
+                        if !local_seen.insert(entry_name.clone()) {
+                            continue;
+                        }
+                        let parent = path_obj
+                            .parent()
+                            .and_then(|p| p.to_str())
+                            .map(normalize_takeout_parent_path)
+                            .unwrap_or_else(|| "/".to_string());
+                        let ts = zip_datetime_to_rfc3339(zf.last_modified());
+                        (entry_name, filename, parent, ts)
+                    };
+
+                    let target_type = if db_nc_ref.contains(&entry_name) {
+                        if enable_nextcloud {
+                            TargetType::Nextcloud
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        match TargetRouter::classify(&filename, enable_nextcloud) {
+                            Some(tt) => tt,
+                            None => continue,
+                        }
+                    };
+
+                    let (sha1_hash, final_size) = {
+                        let mut zf = archive.by_index(i)?;
+                        let mut hasher = Sha1::new();
+                        let mut total = 0i64;
+                        loop {
+                            let n = zf.read(&mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                            total += n as i64;
+                        }
+                        (hex::encode(hasher.finalize()), total)
+                    };
+
+                    let has_sidecar = target_type == TargetType::Immich
+                        && GoogleTakeoutProvider::has_sidecar_for_entry(&idx_ref, &entry_name);
+                    let is_year_folder = is_takeout_photos_year_folder(&entry_name);
+
+                    out.push(ScannedEntry {
+                        resource_id: entry_name,
+                        zip_name: zip_name.clone(),
+                        name: filename,
+                        parent_path,
+                        size: final_size,
+                        created_time: ts.clone(),
+                        modified_time: ts,
+                        sha1_hash,
+                        target_type,
+                        has_sidecar,
+                        is_year_folder,
+                    });
+                    state_for_blocking
+                        .processed_files
+                        .fetch_add(1, Ordering::SeqCst);
+                }
+
+                Ok((out, skipped_trash, local_seen))
+            },
+        )
+        .await
+        .map_err(|e| anyhow!("Takeout 스트리밍 해시 스레드 오류: {}", e))??;
 
         seen_entries = returned_seen;
         summary.skipped_trash_folder += batch_skipped_trash;
@@ -1003,15 +1005,17 @@ async fn scan_takeout_for_reconcile(
 
             for (group, candidate_winner_ids) in accepted_groups {
                 if !candidate_winner_ids.is_empty() {
-                    if candidate_winner_ids
-                        .iter()
-                        .any(|wid| matches!(winner_statuses.get(wid), Some(VerifyStatus::Present { .. })))
-                    {
+                    if candidate_winner_ids.iter().any(|wid| {
+                        matches!(winner_statuses.get(wid), Some(VerifyStatus::Present { .. }))
+                    }) {
                         summary.covered_by_merged_winner += 1;
                         continue;
                     }
                     if let Some(trashed_wid) = candidate_winner_ids.iter().find(|wid| {
-                        matches!(winner_statuses.get(*wid), Some(VerifyStatus::TrashedOnTarget))
+                        matches!(
+                            winner_statuses.get(*wid),
+                            Some(VerifyStatus::TrashedOnTarget)
+                        )
                     }) {
                         summary.in_immich_trash += 1;
                         entries.push(TakeoutReconcileEntry {
@@ -1034,13 +1038,15 @@ async fn scan_takeout_for_reconcile(
                         continue;
                     }
                     if let Some((err_wid, err_msg)) =
-                        candidate_winner_ids.iter().find_map(|wid| match winner_statuses.get(wid) {
-                            Some(VerifyStatus::TargetError(err)) => {
-                                Some((wid.as_str(), err.as_str()))
-                            }
-                            None => Some((wid.as_str(), "상태 조회 응답 없음")),
-                            _ => None,
-                        })
+                        candidate_winner_ids
+                            .iter()
+                            .find_map(|wid| match winner_statuses.get(wid) {
+                                Some(VerifyStatus::TargetError(err)) => {
+                                    Some((wid.as_str(), err.as_str()))
+                                }
+                                None => Some((wid.as_str(), "상태 조회 응답 없음")),
+                                _ => None,
+                            })
                     {
                         summary.failed += 1;
                         entries.push(TakeoutReconcileEntry {
@@ -1115,7 +1121,13 @@ async fn upload_single_missing_entry(
     entry: &TakeoutReconcileEntry,
     chosen_tmp: &Path,
     fallback_dir: &Path,
-) -> Result<(String, TargetType, String, i64, crate::targets::UploadOutcome)> {
+) -> Result<(
+    String,
+    TargetType,
+    String,
+    i64,
+    crate::targets::UploadOutcome,
+)> {
     let downloaded = match provider
         .download_to_temp(&entry.resource_id, &entry.name, chosen_tmp)
         .await
@@ -1186,10 +1198,8 @@ async fn upload_single_missing_entry(
         .flatten();
 
         if let Some(extracted) = extracted_opt {
-            let created_with_zip = pick_older_timestamp(
-                &resolved_created,
-                extracted.timestamp_override.as_deref(),
-            );
+            let created_with_zip =
+                pick_older_timestamp(&resolved_created, extracted.timestamp_override.as_deref());
             let img_ts = extract_timestamp_from_filename(&extracted.image_filename);
             let final_created = pick_older_timestamp(&created_with_zip, img_ts.as_deref());
             let outcome = immich_target
@@ -1374,8 +1384,8 @@ async fn persist_report(
     *state.takeout_reconcile_report.write().await = Some(report.clone());
     let path = config.takeout_reconcile_report_path();
     let cloned = report.clone();
-    let _ = tokio::task::spawn_blocking(move || save_takeout_reconcile_report(&path, &cloned))
-        .await;
+    let _ =
+        tokio::task::spawn_blocking(move || save_takeout_reconcile_report(&path, &cloned)).await;
 }
 
 pub async fn execute_single_takeout_trash_restore(
@@ -1411,7 +1421,8 @@ pub async fn execute_single_takeout_trash_restore(
                     && entry.immich_asset_id.as_deref() == Some(asset_id)
                 {
                     entry.resolution = TakeoutReconcileResolution::Restored;
-                    entry.reason = "사용자 요청으로 Immich 휴지통에서 사진첩으로 복원됨".to_string();
+                    entry.reason =
+                        "사용자 요청으로 Immich 휴지통에서 사진첩으로 복원됨".to_string();
                     restored_entries += 1;
                     rep.summary.restored_from_trash += 1;
                     rep.summary.in_immich_trash = rep.summary.in_immich_trash.saturating_sub(1);
@@ -1424,8 +1435,8 @@ pub async fn execute_single_takeout_trash_restore(
     };
     if let Some(rep) = report_to_save {
         let path = cfg.takeout_reconcile_report_path();
-        let _ = tokio::task::spawn_blocking(move || save_takeout_reconcile_report(&path, &rep))
-            .await;
+        let _ =
+            tokio::task::spawn_blocking(move || save_takeout_reconcile_report(&path, &rep)).await;
     }
 
     let current_state = *state.job_state.read().await;

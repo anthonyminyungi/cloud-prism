@@ -3,15 +3,14 @@ use crate::limiter::RateLimiter;
 use crate::state::{AppState, JobState, LogLevel};
 use crate::targets::immich::{
     asset_capture_epoch_secs, asset_capture_iso, asset_exif_capture_iso, format_quality_tier,
-    has_camera_exif, normalize_filename_stem, normalized_asset_media_kind,
-    ImmichDuplicateAssetDto, ImmichTarget, SmartSearchOutcome,
+    has_camera_exif, normalize_filename_stem, normalized_asset_media_kind, ImmichDuplicateAssetDto,
+    ImmichTarget, SmartSearchOutcome,
 };
 pub use crate::visual::{
     build_ordered_stack_asset_ids, burst_frame_sort_key, compare_signatures,
-    decode_high_res_image_signature, decode_image_signature,
-    detect_burst_metadata_mismatch, detect_burst_metadata_mismatch_with_exif,
-    evaluate_burst_sequence_candidate, is_aspect_ratio_compatible,
-    verify_pair_high_res_preview, verify_ultra_strict_burst_override,
+    decode_high_res_image_signature, decode_image_signature, detect_burst_metadata_mismatch,
+    detect_burst_metadata_mismatch_with_exif, evaluate_burst_sequence_candidate,
+    is_aspect_ratio_compatible, verify_pair_high_res_preview, verify_ultra_strict_burst_override,
     verify_visual_duplicate_pair, verify_visual_duplicate_video_pair, BurstFrameInput,
     HighResPreviewOutcome, ImageSignature, VisualSimilarity,
 };
@@ -45,7 +44,6 @@ const DUP_ID_REVIEW_MIN_RGB_CORRELATION: f32 = 0.70;
 const RESOLUTION_DOWNGRADE_RATIO: f64 = 1.15;
 
 pub const TRASH_AUDIT_POLICY_VERSION: u32 = 4;
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -699,7 +697,8 @@ async fn evaluate_single_trashed_image(
     let trashed_summary = TrashAuditAssetSummary::from_dto(trashed);
     let trashed_epoch = asset_capture_epoch_secs(trashed);
     let trashed_stem = normalize_filename_stem(&trashed.original_file_name);
-    let trashed_aspect_ratio = asset_aspect_ratio_opt(trashed_summary.width, trashed_summary.height);
+    let trashed_aspect_ratio =
+        asset_aspect_ratio_opt(trashed_summary.width, trashed_summary.height);
 
     let mut candidates: Vec<(ActiveImageMeta, CandidateSource)> = Vec::new();
     let mut seen_cand_ids: HashSet<String> = HashSet::new();
@@ -2365,19 +2364,20 @@ mod tests {
     #[test]
     fn test_prioritize_duplicate_id_candidates_ranks_stem_and_time_first() {
         let mut active_index = ActiveImageIndex::new();
-        let make_meta = |id: &str, name: &str, epoch: Option<i64>, w: i64, h: i64| ActiveImageMeta {
-            id: id.to_string(),
-            original_file_name: name.to_string(),
-            width: Some(w),
-            height: Some(h),
-            file_size: Some(1_000_000),
-            capture_time: None,
-            exif_capture_time: None,
-            has_camera_exif: false,
-            capture_epoch: epoch,
-            duplicate_id: Some("mega-dup".to_string()),
-            format_tier: 1,
-        };
+        let make_meta =
+            |id: &str, name: &str, epoch: Option<i64>, w: i64, h: i64| ActiveImageMeta {
+                id: id.to_string(),
+                original_file_name: name.to_string(),
+                width: Some(w),
+                height: Some(h),
+                file_size: Some(1_000_000),
+                capture_time: None,
+                exif_capture_time: None,
+                has_camera_exif: false,
+                capture_epoch: epoch,
+                duplicate_id: Some("mega-dup".to_string()),
+                format_tier: 1,
+            };
 
         // Insert 8 unrelated earlier members into the same mega-group
         for i in 0..8 {
@@ -2483,7 +2483,8 @@ mod tests {
 
         let sig_a = decode_image_signature(&png_bytes).unwrap();
         let sig_b = decode_image_signature(&jpg_bytes).unwrap();
-        let sim = verify_visual_duplicate_pair(&sig_a, &sig_b).expect("same screenshot reencoded must pass");
+        let sim = verify_visual_duplicate_pair(&sig_a, &sig_b)
+            .expect("same screenshot reencoded must pass");
         assert!(
             sim.max_patch_mae <= SAFE_MAX_PATCH_MAE,
             "expected max_patch_mae <= {}, got {}",
@@ -2555,7 +2556,10 @@ mod tests {
             "P20231007_130343984_3EA73F58-8BD3-4F50-9295-599D6037F663.JPG",
             Some("2023-10-07T13:03:44Z"),
         );
-        assert!(ms_burst.as_deref().unwrap_or("").contains("파일명 촬영시각"));
+        assert!(ms_burst
+            .as_deref()
+            .unwrap_or("")
+            .contains("파일명 촬영시각"));
 
         // 3. Fine capture-time delta (5 seconds) -> caught
         let time_burst = detect_burst_metadata_mismatch(
@@ -2624,16 +2628,21 @@ mod tests {
         .is_none());
 
         // 8. Single-letter DCF prefixes (Panasonic/Ricoh/Leica), Samsung minute rollover, Pixel ms bursts -> caught
-        assert!(detect_burst_metadata_mismatch("P1010001.JPG", None, "P1010002.JPG", None)
-            .as_deref()
-            .unwrap_or("")
-            .contains("연번 파일명"));
         assert!(
-            detect_burst_metadata_mismatch("20231007_130359.jpg", None, "20231007_130400.jpg", None)
+            detect_burst_metadata_mismatch("P1010001.JPG", None, "P1010002.JPG", None)
                 .as_deref()
                 .unwrap_or("")
-                .contains("1.00초 차이")
+                .contains("연번 파일명")
         );
+        assert!(detect_burst_metadata_mismatch(
+            "20231007_130359.jpg",
+            None,
+            "20231007_130400.jpg",
+            None
+        )
+        .as_deref()
+        .unwrap_or("")
+        .contains("1.00초 차이"));
         assert!(detect_burst_metadata_mismatch(
             "PXL_20231007_130343123.jpg",
             None,

@@ -864,9 +864,24 @@ mod tests {
             }
         };
         report.entries = vec![
-            mk("held", DuplicateMergeVerdict::HeldBack, DuplicateMergeResolution::Pending, false),
-            mk("burst", DuplicateMergeVerdict::HeldBack, DuplicateMergeResolution::Pending, true),
-            mk("partial", DuplicateMergeVerdict::PartialHold, DuplicateMergeResolution::Pending, false),
+            mk(
+                "held",
+                DuplicateMergeVerdict::HeldBack,
+                DuplicateMergeResolution::Pending,
+                false,
+            ),
+            mk(
+                "burst",
+                DuplicateMergeVerdict::HeldBack,
+                DuplicateMergeResolution::Pending,
+                true,
+            ),
+            mk(
+                "partial",
+                DuplicateMergeVerdict::PartialHold,
+                DuplicateMergeResolution::Pending,
+                false,
+            ),
             mk(
                 "partial-burst",
                 DuplicateMergeVerdict::PartialHold,

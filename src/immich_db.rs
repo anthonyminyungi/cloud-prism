@@ -107,12 +107,7 @@ fn whitelist_asset_table(name: &str) -> Result<&'static str> {
 }
 
 fn extract_basename(value: &str) -> &str {
-    value
-        .trim()
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .trim()
+    value.trim().rsplit(['/', '\\']).next().unwrap_or("").trim()
 }
 
 fn extract_alnum_extension(value: &str) -> Option<&str> {
@@ -232,8 +227,8 @@ fn resolve_asset_table_from_columns(
             let has_created_at = cols.iter().any(|(col, _)| *col == "createdAt");
             let checksum_row = cols.iter().find(|(col, _)| *col == "checksum");
             let has_checksum = checksum_row.is_some();
-            let checksum_is_bytea = checksum_row
-                .is_some_and(|(_, dt)| dt.trim().eq_ignore_ascii_case("bytea"));
+            let checksum_is_bytea =
+                checksum_row.is_some_and(|(_, dt)| dt.trim().eq_ignore_ascii_case("bytea"));
             return Ok(ResolvedAssetColumns {
                 table_name: whitelist_asset_table(candidate)?,
                 has_updated_at,
@@ -351,7 +346,9 @@ impl ImmichDbClient {
         .map_err(|_| anyhow!("Immich PostgreSQL 스키마·권한 검증 시간이 초과되었습니다."))??;
 
         let api_status = match immich_target {
-            Some(target) => Self::verify_matches_immich_api(pool, &schema, has_checksum, target).await?,
+            Some(target) => {
+                Self::verify_matches_immich_api(pool, &schema, has_checksum, target).await?
+            }
             None => ApiCrossVerifyStatus::Skipped,
         };
 
@@ -374,15 +371,16 @@ impl ImmichDbClient {
         }
 
         // Equivalent to SHOW transaction_read_only, safe under extended query protocol.
-        let read_only: String = sqlx::query_scalar("SELECT current_setting('transaction_read_only')")
-            .fetch_one(pool)
-            .await
-            .map_err(|e| {
-                anyhow!(
-                    "PostgreSQL 읽기 전용 설정 확인 실패: {}",
-                    redact_sensitive_urls(&e.to_string())
-                )
-            })?;
+        let read_only: String =
+            sqlx::query_scalar("SELECT current_setting('transaction_read_only')")
+                .fetch_one(pool)
+                .await
+                .map_err(|e| {
+                    anyhow!(
+                        "PostgreSQL 읽기 전용 설정 확인 실패: {}",
+                        redact_sensitive_urls(&e.to_string())
+                    )
+                })?;
         if !read_only.trim().eq_ignore_ascii_case("off") {
             bail!("PostgreSQL 세션이 읽기 전용(transaction_read_only) 상태입니다.");
         }
@@ -522,7 +520,9 @@ impl ImmichDbClient {
             );
             let pg_row: Option<Option<String>> = tokio::time::timeout(
                 Duration::from_secs(PG_VERIFY_QUERY_TIMEOUT_SECS),
-                sqlx::query_scalar(&sql).bind(trimmed_id).fetch_optional(pool),
+                sqlx::query_scalar(&sql)
+                    .bind(trimmed_id)
+                    .fetch_optional(pool),
             )
             .await
             .map_err(|_| anyhow!("Immich DB 교차 신원 검증 조회 시간이 초과되었습니다."))?
@@ -540,7 +540,9 @@ impl ImmichDbClient {
             );
             let pg_row: Option<String> = tokio::time::timeout(
                 Duration::from_secs(PG_VERIFY_QUERY_TIMEOUT_SECS),
-                sqlx::query_scalar(&sql).bind(trimmed_id).fetch_optional(pool),
+                sqlx::query_scalar(&sql)
+                    .bind(trimmed_id)
+                    .fetch_optional(pool),
             )
             .await
             .map_err(|_| anyhow!("Immich DB 교차 신원 검증 조회 시간이 초과되었습니다."))?
@@ -750,7 +752,10 @@ mod tests {
     #[test]
     fn test_append_rollback_record_writes_and_reads_jsonl() {
         let dir = TempDir::new().unwrap();
-        let log_path = dir.path().join("nested").join("immich_filename_rollback.jsonl");
+        let log_path = dir
+            .path()
+            .join("nested")
+            .join("immich_filename_rollback.jsonl");
 
         let rec1 = ImmichFilenameRollbackRecord {
             timestamp: "2026-11-29T00:00:00Z".to_string(),
@@ -906,11 +911,7 @@ mod tests {
         assert!(legacy.has_checksum);
         assert!(!legacy.checksum_is_bytea);
 
-        let incomplete = vec![(
-            "asset".to_string(),
-            "id".to_string(),
-            "uuid".to_string(),
-        )];
+        let incomplete = vec![("asset".to_string(), "id".to_string(), "uuid".to_string())];
         assert!(resolve_asset_table_from_columns(&incomplete).is_err());
 
         assert_eq!(whitelist_asset_table("asset").unwrap(), "asset");
@@ -927,7 +928,9 @@ mod tests {
 
         assert!(verify_checksum_sample_match(None, Some(&sha1_hex)).is_err());
         assert!(verify_checksum_sample_match(Some(Some(other_hex)), Some(&sha1_hex)).is_err());
-        assert!(verify_checksum_sample_match(Some(Some(sha1_hex.clone())), Some(&sha1_hex)).is_ok());
+        assert!(
+            verify_checksum_sample_match(Some(Some(sha1_hex.clone())), Some(&sha1_hex)).is_ok()
+        );
         assert!(verify_checksum_sample_match(Some(Some(sha1_b64)), Some(&sha1_hex)).is_ok());
         assert!(verify_checksum_sample_match(Some(None), Some(&sha1_hex)).is_ok());
         assert!(verify_checksum_sample_match(Some(Some(sha1_hex)), None).is_ok());

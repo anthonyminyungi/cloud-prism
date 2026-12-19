@@ -506,7 +506,10 @@ async fn test_takeout_upload_integrity_conflict_warnings_and_manual_zip_cleanup(
         takeout_dir: takeout_dir.to_str().unwrap().to_string(),
         ..AppConfig::default()
     };
-    assert!(!cfg.takeout_auto_delete_zips, "default auto-delete must be false");
+    assert!(
+        !cfg.takeout_auto_delete_zips,
+        "default auto-delete must be false"
+    );
 
     let db = CheckpointDB::connect(&cfg.db_path).await.unwrap();
     let state = AppState::new(db, cfg);
@@ -620,9 +623,12 @@ async fn test_takeout_upload_integrity_conflict_warnings_and_manual_zip_cleanup(
         .await
         .unwrap();
     assert_eq!(cleanup_resp.status(), StatusCode::OK);
-    let cleanup_json: Value =
-        serde_json::from_slice(&to_bytes(cleanup_resp.into_body(), usize::MAX).await.unwrap())
-            .unwrap();
+    let cleanup_json: Value = serde_json::from_slice(
+        &to_bytes(cleanup_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(cleanup_json["deleted_count"], 1);
     assert!(!takeout_dir.join("takeout-2026-001.zip").exists());
 
@@ -705,7 +711,9 @@ async fn test_logs_and_job_runs_api_endpoints() {
     let app = build_router(state.clone());
 
     // 1. Seed an older completed run
-    let older_guard = state.start_job_run("scheduler", "auto", "mybox", false).await;
+    let older_guard = state
+        .start_job_run("scheduler", "auto", "mybox", false)
+        .await;
     state
         .emit_event("mybox", JobState::Syncing, None, "older info log")
         .await;
@@ -843,8 +851,7 @@ async fn test_logs_and_job_runs_api_endpoints() {
         .unwrap();
     assert_eq!(err_resp.status(), StatusCode::OK);
     let err_json: Value =
-        serde_json::from_slice(&to_bytes(err_resp.into_body(), usize::MAX).await.unwrap())
-            .unwrap();
+        serde_json::from_slice(&to_bytes(err_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
     let err_logs = err_json["logs"].as_array().unwrap();
     assert_eq!(err_logs.len(), 1);
     assert_eq!(err_logs[0]["level"], "error");
@@ -1026,7 +1033,10 @@ async fn test_immich_db_connection_verify_disabled_and_repair_sync_preflight() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(disabled_test_json["results"]["immich_db"]["verified"], false);
+    assert_eq!(
+        disabled_test_json["results"]["immich_db"]["verified"],
+        false
+    );
     assert_eq!(disabled_test_json["results"]["immich_db"]["ok"], false);
     assert!(disabled_test_json["results"]["immich_db"]["checked_at"].is_null());
     assert!(disabled_test_json["connections"].get("immich_db").is_none());
@@ -1087,13 +1097,13 @@ async fn test_immich_db_connection_verify_disabled_and_repair_sync_preflight() {
         .await
         .unwrap();
     assert_eq!(status_resp.status(), StatusCode::OK);
-    let status_json: Value = serde_json::from_slice(
-        &to_bytes(status_resp.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(status_json["config_summary"]["enable_immich_db_rename"], true);
+    let status_json: Value =
+        serde_json::from_slice(&to_bytes(status_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        status_json["config_summary"]["enable_immich_db_rename"],
+        true
+    );
     assert_eq!(status_json["config_summary"]["immich_db_configured"], false);
     assert_eq!(status_json["readiness"]["targets_ready"], true);
 
@@ -1155,7 +1165,10 @@ async fn test_immich_db_connection_verify_disabled_and_repair_sync_preflight() {
     .unwrap();
     assert_eq!(save_bad_db_json["verification"]["verified"], true);
     assert_eq!(save_bad_db_json["verification"]["ok"], false);
-    assert_eq!(save_bad_db_json["config_summary"]["immich_db_configured"], true);
+    assert_eq!(
+        save_bad_db_json["config_summary"]["immich_db_configured"],
+        true
+    );
     assert_eq!(
         save_bad_db_json["config_summary"]["immich_db_target_hint"],
         format!("127.0.0.1:{}/immich", dead_pg_port)
@@ -1234,12 +1247,9 @@ async fn test_immich_db_connection_verify_disabled_and_repair_sync_preflight() {
         .await
         .unwrap();
     assert_eq!(logs_resp.status(), StatusCode::OK);
-    let logs_json: Value = serde_json::from_slice(
-        &to_bytes(logs_resp.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let logs_json: Value =
+        serde_json::from_slice(&to_bytes(logs_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
     let disable_log = logs_json["logs"]
         .as_array()
         .unwrap()
@@ -1252,10 +1262,7 @@ async fn test_immich_db_connection_verify_disabled_and_repair_sync_preflight() {
         .expect("disable settings save should emit an [immich_db] log mentioning 비활성화");
     assert_eq!(disable_log["level"], "info");
     assert!(
-        !disable_log["message"]
-            .as_str()
-            .unwrap()
-            .contains("실패"),
+        !disable_log["message"].as_str().unwrap().contains("실패"),
         "disabled log must not say 실패: {}",
         disable_log["message"]
     );
@@ -1371,12 +1378,9 @@ async fn test_takeout_reconcile_api_passes_ignore_merged_winners_and_reports_sta
         .await
         .unwrap();
     assert_eq!(status_resp.status(), StatusCode::OK);
-    let status_json: Value = serde_json::from_slice(
-        &to_bytes(status_resp.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let status_json: Value =
+        serde_json::from_slice(&to_bytes(status_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
     assert_eq!(
         status_json["takeout_info"]["reconcile_ignore_merged_winners"],
         true
@@ -1397,10 +1401,8 @@ async fn test_takeout_reconcile_api_passes_ignore_merged_winners_and_reports_sta
         .await
         .unwrap();
     assert_eq!(rep_resp.status(), StatusCode::OK);
-    let rep_json: Value = serde_json::from_slice(
-        &to_bytes(rep_resp.into_body(), usize::MAX).await.unwrap(),
-    )
-    .unwrap();
+    let rep_json: Value =
+        serde_json::from_slice(&to_bytes(rep_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(rep_json["report"]["ignore_merged_winners"], true);
 }
 

@@ -562,7 +562,11 @@ impl NextcloudTarget {
         Ok(remote_path)
     }
 
-    async fn inspect_path_head(&self, remote_target_path: &str, expected_size: i64) -> VerifyStatus {
+    async fn inspect_path_head(
+        &self,
+        remote_target_path: &str,
+        expected_size: i64,
+    ) -> VerifyStatus {
         let url = self.dav_url(remote_target_path);
         let cookie = self.cookie_header().await;
 
@@ -897,9 +901,10 @@ impl TargetProvider for NextcloudTarget {
                                                     );
                                                 }
                                             }
-                                            if let (Some(exp_sha1), Some(remote_sha1)) =
-                                                (expected_sha1.as_deref(), meta.sha1_checksum.as_deref())
-                                            {
+                                            if let (Some(exp_sha1), Some(remote_sha1)) = (
+                                                expected_sha1.as_deref(),
+                                                meta.sha1_checksum.as_deref(),
+                                            ) {
                                                 if remote_sha1 != exp_sha1 {
                                                     return (
                                                         f.resource_id,
@@ -910,10 +915,10 @@ impl TargetProvider for NextcloudTarget {
                                                     );
                                                 }
                                             }
-                                            let healed_sha1 = meta
-                                                .sha1_checksum
-                                                .clone()
-                                                .filter(|sh| expected_sha1.as_deref() != Some(sh.as_str()));
+                                            let healed_sha1 =
+                                                meta.sha1_checksum.clone().filter(|sh| {
+                                                    expected_sha1.as_deref() != Some(sh.as_str())
+                                                });
                                             VerifyStatus::Present {
                                                 healed_target_id: None,
                                                 healed_sha1,
@@ -953,15 +958,14 @@ impl TargetProvider for NextcloudTarget {
                     }
 
                     out_group.push((first.resource_id.clone(), first_st));
-                    let rest: Vec<(String, VerifyStatus)> =
-                        stream::iter(group.into_iter().skip(1))
-                            .map(|f| async move {
-                                let st = self.inspect_single_file_head(&f).await;
-                                (f.resource_id, st)
-                            })
-                            .buffer_unordered(4)
-                            .collect()
-                            .await;
+                    let rest: Vec<(String, VerifyStatus)> = stream::iter(group.into_iter().skip(1))
+                        .map(|f| async move {
+                            let st = self.inspect_single_file_head(&f).await;
+                            (f.resource_id, st)
+                        })
+                        .buffer_unordered(4)
+                        .collect()
+                        .await;
                     out_group.extend(rest);
                     out_group
                 }

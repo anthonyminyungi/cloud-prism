@@ -911,9 +911,7 @@ impl CheckpointDB {
         actual_size: Option<i64>,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let final_size = actual_size
-            .filter(|&s| s > 0)
-            .unwrap_or(upsert.size);
+        let final_size = actual_size.filter(|&s| s > 0).unwrap_or(upsert.size);
 
         let existing = file_entity::Entity::find()
             .filter(file_entity::Column::SourceType.eq(&upsert.source_type))
@@ -1303,7 +1301,8 @@ impl CheckpointDB {
                 .all(&self.conn)
                 .await?;
             if !matches.is_empty() {
-                if let Some(gdrive_rec) = matches.iter().find(|r| Self::is_gdrive_origin_record(r)) {
+                if let Some(gdrive_rec) = matches.iter().find(|r| Self::is_gdrive_origin_record(r))
+                {
                     return Ok(Some(gdrive_rec.clone()));
                 }
                 if let Some(first) = matches.into_iter().next() {
@@ -1313,7 +1312,10 @@ impl CheckpointDB {
         }
 
         if let Some(dev_id) = device_asset_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let clean_dev_id = dev_id.split_once('#').map(|(base, _)| base).unwrap_or(dev_id);
+            let clean_dev_id = dev_id
+                .split_once('#')
+                .map(|(base, _)| base)
+                .unwrap_or(dev_id);
             if let Some(found) = file_entity::Entity::find()
                 .filter(file_entity::Column::ResourceId.eq(clean_dev_id))
                 .one(&self.conn)
@@ -1332,7 +1334,8 @@ impl CheckpointDB {
                 .all(&self.conn)
                 .await?;
             if !matches.is_empty() {
-                if let Some(gdrive_rec) = matches.iter().find(|r| Self::is_gdrive_origin_record(r)) {
+                if let Some(gdrive_rec) = matches.iter().find(|r| Self::is_gdrive_origin_record(r))
+                {
                     return Ok(Some(gdrive_rec.clone()));
                 }
                 if let Some(first) = matches.into_iter().next() {
@@ -1475,7 +1478,12 @@ impl CheckpointDB {
             .iter()
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .map(|s| s.split_once('#').map(|(base, _)| base).unwrap_or(s).to_string())
+            .map(|s| {
+                s.split_once('#')
+                    .map(|(base, _)| base)
+                    .unwrap_or(s)
+                    .to_string()
+            })
             .collect();
         let clean_loser_hashes: Vec<String> = loser_sha1_hashes
             .iter()
@@ -1876,13 +1884,22 @@ mod tests {
         db.mark_file_deleted("takeout", "Takeout/Drive/Scans/receipt.png")
             .await
             .unwrap();
-        db.mark_file_uploaded("mybox", "mybox_1", "sha1_family", "asset-family-uuid", "created")
-            .await
-            .unwrap();
+        db.mark_file_uploaded(
+            "mybox",
+            "mybox_1",
+            "sha1_family",
+            "asset-family-uuid",
+            "created",
+        )
+        .await
+        .unwrap();
 
         let candidates = db.get_gdrive_immich_staging_candidates().await.unwrap();
         assert_eq!(candidates.len(), 2);
-        assert_eq!(db.count_gdrive_immich_staging_candidates().await.unwrap(), 2);
+        assert_eq!(
+            db.count_gdrive_immich_staging_candidates().await.unwrap(),
+            2
+        );
         assert_eq!(candidates[0].resource_id, "Takeout/Drive/Scans/receipt.png");
         assert_eq!(
             candidates[1].resource_id,
@@ -1933,6 +1950,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(siblings, 1);
-        assert_eq!(db.count_gdrive_immich_staging_candidates().await.unwrap(), 1);
+        assert_eq!(
+            db.count_gdrive_immich_staging_candidates().await.unwrap(),
+            1
+        );
     }
 }

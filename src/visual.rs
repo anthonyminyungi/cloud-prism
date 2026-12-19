@@ -197,13 +197,7 @@ fn decode_image_signature_scaled(bytes: &[u8], high_res: bool) -> Option<ImageSi
 /// Evaluates strict 0-shift `8x8` block max MAE and 98th-percentile per-pixel luma difference.
 /// Zero shift tolerance is intentionally enforced so slight landscape pans and subtle burst pose
 /// changes are caught rather than absorbed.
-fn eval_luma_patch_metrics(
-    a: &[u8],
-    b: &[u8],
-    w: usize,
-    h: usize,
-    delta_mean: f32,
-) -> (f32, f32) {
+fn eval_luma_patch_metrics(a: &[u8], b: &[u8], w: usize, h: usize, delta_mean: f32) -> (f32, f32) {
     let grid_x = w / PATCH_BLOCK_SIZE;
     let grid_y = h / PATCH_BLOCK_SIZE;
     let mut max_mae = 0.0f32;
@@ -257,7 +251,13 @@ fn eval_luma_patch_metrics(
     (max_mae, p98_luma_diff)
 }
 
-fn box_downsample_luma(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
+fn box_downsample_luma(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<u8> {
     if src_w == dst_w && src_h == dst_h {
         return src.to_vec();
     }
@@ -301,13 +301,7 @@ fn compute_patch_metrics(a: &ImageSignature, b: &ImageSignature) -> (f32, f32) {
     let delta_mean = (a.luma_128_mean - b.luma_128_mean) * 255.0;
 
     if a.patch_w == b.patch_w && a.patch_h == b.patch_h {
-        return eval_luma_patch_metrics(
-            &a.luma_128,
-            &b.luma_128,
-            a.patch_w,
-            a.patch_h,
-            delta_mean,
-        );
+        return eval_luma_patch_metrics(&a.luma_128, &b.luma_128, a.patch_w, a.patch_h, delta_mean);
     }
 
     // Symmetric box-averaged fallback onto the shared (min_w, min_h) grid (e.g. 64x128 at 0.65 boundary)
@@ -471,7 +465,10 @@ fn parse_filename_capture_timestamp_ms(stem: &str) -> Option<(&str, i64, bool)> 
         let mm: u32 = stem[time_start + 2..time_start + 4].parse().ok()?;
         let ss: u32 = stem[time_start + 4..time_start + 6].parse().ok()?;
         let (ms, has_ms) = if time_len == 9 {
-            (stem[time_start + 6..time_start + 9].parse::<u32>().ok()?, true)
+            (
+                stem[time_start + 6..time_start + 9].parse::<u32>().ok()?,
+                true,
+            )
         } else {
             (0u32, false)
         };
@@ -584,11 +581,7 @@ fn is_unique_asset_stem(stem: &str) -> bool {
                     && (1900..=2099).contains(&num)
                     && !is_known_camera_counter_prefix(prefix);
                 let is_date_only = digit_len == 8
-                    && chrono::NaiveDate::parse_from_str(
-                        &stem[stem.len() - 8..],
-                        "%Y%m%d",
-                    )
-                    .is_ok();
+                    && chrono::NaiveDate::parse_from_str(&stem[stem.len() - 8..], "%Y%m%d").is_ok();
                 if !is_resolution_suffix && !is_year_only && !is_date_only {
                     return true;
                 }
@@ -607,7 +600,14 @@ pub fn detect_burst_metadata_mismatch(
     name_b: &str,
     capture_iso_b: Option<&str>,
 ) -> Option<String> {
-    detect_burst_metadata_mismatch_with_exif(name_a, capture_iso_a, true, name_b, capture_iso_b, true)
+    detect_burst_metadata_mismatch_with_exif(
+        name_a,
+        capture_iso_a,
+        true,
+        name_b,
+        capture_iso_b,
+        true,
+    )
 }
 
 /// Detects burst/continuous-shot or retake metadata signals between two photos:
@@ -658,10 +658,7 @@ pub fn detect_burst_metadata_mismatch_with_exif(
                     if diff_ms % 1000 == 0 {
                         signals.push(format!("촬영시각 {}초 차이", diff_ms / 1000));
                     } else {
-                        signals.push(format!(
-                            "촬영시각 {:.2}초 차이",
-                            diff_ms as f64 / 1000.0
-                        ));
+                        signals.push(format!("촬영시각 {:.2}초 차이", diff_ms as f64 / 1000.0));
                     }
                 }
             }
@@ -1058,11 +1055,21 @@ pub fn find_longest_stackable_subrun(
         .windows(2)
         .map(|w| {
             let (a, b) = (&frames[w[0]], &frames[w[1]]);
-            let scene = evaluate_stack_pair(a, b, precomputed_hires_sims, SIMILAR_SCENE_STACK_MAX_CAPTURE_DIFF_MS)
-                .is_ok();
+            let scene = evaluate_stack_pair(
+                a,
+                b,
+                precomputed_hires_sims,
+                SIMILAR_SCENE_STACK_MAX_CAPTURE_DIFF_MS,
+            )
+            .is_ok();
             let burst = scene
-                && evaluate_stack_pair(a, b, precomputed_hires_sims, BURST_STACK_MAX_CAPTURE_DIFF_MS)
-                    .is_ok();
+                && evaluate_stack_pair(
+                    a,
+                    b,
+                    precomputed_hires_sims,
+                    BURST_STACK_MAX_CAPTURE_DIFF_MS,
+                )
+                .is_ok();
             (scene, burst)
         })
         .collect();
@@ -1221,10 +1228,7 @@ pub fn verify_visual_duplicate_pair(
     if sim.low_variance_warning {
         return Err((
             sim,
-            format!(
-                "단색 또는 저대비 이미지 (dHash {}/64)",
-                sim.dhash_distance
-            ),
+            format!("단색 또는 저대비 이미지 (dHash {}/64)", sim.dhash_distance),
         ));
     }
 
@@ -1269,7 +1273,9 @@ pub fn verify_visual_duplicate_pair(
 /// signatures to safely override a metadata-only burst warning (e.g. messenger re-saves with
 /// sequential filenames, app re-exports minutes later, or camera EXIF timestamp drift on the
 /// exact same photograph). Any subtle handheld shake, blink, or pose shift exceeds these limits.
-pub fn verify_ultra_strict_burst_override(sim: &VisualSimilarity) -> std::result::Result<(), String> {
+pub fn verify_ultra_strict_burst_override(
+    sim: &VisualSimilarity,
+) -> std::result::Result<(), String> {
     if sim.low_variance_warning {
         return Err(format!(
             "단색 또는 저대비 이미지 (dHash {}/64)",
@@ -1399,8 +1405,7 @@ pub fn verify_visual_duplicate_video_pair(
         (Some(dw), Some(dl)) => {
             let abs_diff = (dw - dl).abs();
             let rel_diff = abs_diff / dw.max(dl).max(1e-6);
-            if abs_diff > VIDEO_MAX_DURATION_ABS_DIFF_SECS
-                && rel_diff > VIDEO_MAX_DURATION_REL_DIFF
+            if abs_diff > VIDEO_MAX_DURATION_ABS_DIFF_SECS && rel_diff > VIDEO_MAX_DURATION_REL_DIFF
             {
                 reasons.push(format!("영상 재생시간 차이 ({:.1}초 ↔ {:.1}초)", dw, dl));
             }
@@ -1637,11 +1642,17 @@ mod tests {
         let base = make_colorful_pattern(320, 240);
         let brighter = shift_channels(&base, 12, 12, 12);
         let hi_a = decode_high_res_image_signature(&encode_rgb(&base, ImageFormat::Png)).unwrap();
-        let hi_b = decode_high_res_image_signature(&encode_rgb(&brighter, ImageFormat::Png)).unwrap();
+        let hi_b =
+            decode_high_res_image_signature(&encode_rgb(&brighter, ImageFormat::Png)).unwrap();
 
         let (sim, err) = verify_visual_duplicate_pair(&hi_a, &hi_b)
             .expect_err("uniform exposure shift must not be treated as an identical duplicate");
-        assert!(err.contains("밝기·노출 차이"), "reason={} sim={:?}", err, sim);
+        assert!(
+            err.contains("밝기·노출 차이"),
+            "reason={} sim={:?}",
+            err,
+            sim
+        );
     }
 
     #[test]
@@ -1654,7 +1665,12 @@ mod tests {
 
         let (sim, err) = verify_visual_duplicate_pair(&hi_a, &hi_b)
             .expect_err("white-balance shifted copy must not be treated as an identical duplicate");
-        assert!(err.contains("색상·채도 차이"), "reason={} sim={:?}", err, sim);
+        assert!(
+            err.contains("색상·채도 차이"),
+            "reason={} sim={:?}",
+            err,
+            sim
+        );
     }
 
     #[test]
@@ -1663,7 +1679,8 @@ mod tests {
         let base = make_colorful_pattern(320, 240);
         let drifted = shift_channels(&base, 4, 2, 1);
         let hi_a = decode_high_res_image_signature(&encode_rgb(&base, ImageFormat::Png)).unwrap();
-        let hi_b = decode_high_res_image_signature(&encode_rgb(&drifted, ImageFormat::Jpeg)).unwrap();
+        let hi_b =
+            decode_high_res_image_signature(&encode_rgb(&drifted, ImageFormat::Jpeg)).unwrap();
 
         verify_visual_duplicate_pair(&hi_a, &hi_b)
             .expect("minor tone drift on a re-encoded copy must still pass");
@@ -1723,7 +1740,11 @@ mod tests {
             Some("2025-05-01T10:00:00.520Z"),
             true,
         );
-        assert!(res.as_deref().unwrap_or("").contains("촬영시각"), "got {:?}", res);
+        assert!(
+            res.as_deref().unwrap_or("").contains("촬영시각"),
+            "got {:?}",
+            res
+        );
 
         // Sub-second boundary: 99ms -> None, 100ms -> Some("촬영시각 0.10초 차이")
         assert!(detect_burst_metadata_mismatch_with_exif(
@@ -1744,7 +1765,10 @@ mod tests {
             true,
         );
         assert!(
-            edge_100ms.as_deref().unwrap_or("").contains("촬영시각 0.10초 차이"),
+            edge_100ms
+                .as_deref()
+                .unwrap_or("")
+                .contains("촬영시각 0.10초 차이"),
             "got {:?}",
             edge_100ms
         );
@@ -1759,7 +1783,10 @@ mod tests {
             true,
         );
         assert!(
-            exact_1s.as_deref().unwrap_or("").contains("촬영시각 1초 차이"),
+            exact_1s
+                .as_deref()
+                .unwrap_or("")
+                .contains("촬영시각 1초 차이"),
             "got {:?}",
             exact_1s
         );
@@ -1981,12 +2008,8 @@ mod tests {
         assert!(err_no_dur.1.contains("재생시간 정보 누락"));
 
         // 4. Matching thumbnail + duration within tolerance -> Pass
-        let ok = verify_visual_duplicate_video_pair(
-            Some(&sig_a),
-            Some(&sig_b),
-            Some(60.0),
-            Some(59.5),
-        );
+        let ok =
+            verify_visual_duplicate_video_pair(Some(&sig_a), Some(&sig_b), Some(60.0), Some(59.5));
         assert!(ok.is_ok());
     }
 
@@ -2027,7 +2050,8 @@ mod tests {
     }
 
     #[test]
-    fn test_evaluate_burst_sequence_candidate_accepts_continuous_burst_and_rejects_copies_or_non_bursts() {
+    fn test_evaluate_burst_sequence_candidate_accepts_continuous_burst_and_rejects_copies_or_non_bursts(
+    ) {
         let frame1 = make_colorful_pattern(160, 120);
         let frame2 = shift_image_horizontal(&frame1, 3);
         let frame3 = shift_image_horizontal(&frame1, 6);
@@ -2176,7 +2200,8 @@ mod tests {
         assert_eq!(kind, StackCandidateKind::SimilarScene);
         assert!(reason.contains("유사 장면"));
         // A genuine burst is still classified in the burst tier.
-        let (kind_burst, _) = evaluate_stack_sequence_candidate(&frames_3, &HashMap::new()).unwrap();
+        let (kind_burst, _) =
+            evaluate_stack_sequence_candidate(&frames_3, &HashMap::new()).unwrap();
         assert_eq!(kind_burst, StackCandidateKind::Burst);
         // Beyond 10 minutes neither tier applies and the reject reason names the gap.
         let frames_too_far = vec![
@@ -2197,12 +2222,19 @@ mod tests {
                 sig: &sig2,
             },
         ];
-        let reject = evaluate_stack_sequence_candidate(&frames_too_far, &HashMap::new()).unwrap_err();
-        assert!(reject.contains("초과"), "reject reason should explain the gap: {reject}");
+        let reject =
+            evaluate_stack_sequence_candidate(&frames_too_far, &HashMap::new()).unwrap_err();
+        assert!(
+            reject.contains("초과"),
+            "reject reason should explain the gap: {reject}"
+        );
         // Identical copies are rejected with an explicit reason.
         let reject_copy =
             evaluate_stack_sequence_candidate(&frames_identical, &HashMap::new()).unwrap_err();
-        assert!(reject_copy.contains("동일 사본"), "unexpected reason: {reject_copy}");
+        assert!(
+            reject_copy.contains("동일 사본"),
+            "unexpected reason: {reject_copy}"
+        );
 
         // Partial-stack diagnostic: a 15s burst pair plus a third shot 20 minutes later.
         let frames_partial = vec![

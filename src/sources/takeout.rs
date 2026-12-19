@@ -81,12 +81,7 @@ pub fn is_takeout_gdrive_entry(entry_name: &str) -> bool {
 
     matches!(
         service_root.to_lowercase().as_str(),
-        "드라이브"
-            | "drive"
-            | "내 드라이브"
-            | "my drive"
-            | "google 드라이브"
-            | "google drive"
+        "드라이브" | "drive" | "내 드라이브" | "my drive" | "google 드라이브" | "google drive"
     )
 }
 
@@ -1063,7 +1058,8 @@ impl SourceProvider for GoogleTakeoutProvider {
                     } else {
                         None
                     };
-                    let created_override = parsed_sidecar.as_ref().and_then(|p| p.timestamp.clone());
+                    let created_override =
+                        parsed_sidecar.as_ref().and_then(|p| p.timestamp.clone());
                     let sidecar_metadata = parsed_sidecar.and_then(|p| p.metadata);
 
                     Ok((
@@ -1376,24 +1372,32 @@ mod tests {
             zip.start_file("Takeout/Google 포토/Photos from 2025/IMG_1234(1).jpg", opts)
                 .unwrap();
             zip.write_all(b"dup_suffix_jpeg").unwrap();
-            zip.start_file("Takeout/Google 포토/Photos from 2025/IMG_1234.jpg(1).json", opts)
-                .unwrap();
+            zip.start_file(
+                "Takeout/Google 포토/Photos from 2025/IMG_1234.jpg(1).json",
+                opts,
+            )
+            .unwrap();
             zip.write_all(
                 br#"{"title":"IMG_1234.jpg","photoTakenTime":{"timestamp":"0"},"creationTime":{"timestamp":"1740000000"},"geoData":{"latitude":0.0,"longitude":0.0},"geoDataExif":{"latitude":33.4996,"longitude":126.5312}}"#,
             )
             .unwrap();
 
             // 3. Edited suffix fallback: IMG_9999-수정됨.jpg -> IMG_9999.jpg.supplemental-metadata.json
-            zip.start_file("Takeout/Google 포토/Photos from 2025/IMG_9999-수정됨.jpg", opts)
-                .unwrap();
+            zip.start_file(
+                "Takeout/Google 포토/Photos from 2025/IMG_9999-수정됨.jpg",
+                opts,
+            )
+            .unwrap();
             zip.write_all(b"edited_jpeg_bytes").unwrap();
             zip.start_file(
                 "Takeout/Google 포토/Photos from 2025/IMG_9999.jpg.supplemental-metadata.json",
                 opts,
             )
             .unwrap();
-            zip.write_all(br#"{"title":"IMG_9999.jpg","photoTakenTime":{"timestamp":"1735689600"}}"#)
-                .unwrap();
+            zip.write_all(
+                br#"{"title":"IMG_9999.jpg","photoTakenTime":{"timestamp":"1735689600"}}"#,
+            )
+            .unwrap();
 
             zip.finish().unwrap();
         }

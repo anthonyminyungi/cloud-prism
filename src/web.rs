@@ -1,7 +1,5 @@
 use crate::config::SettingsUpdateRequest;
-use crate::duplicate_merge::{
-    execute_single_duplicate_merge_action, DuplicateMergeSingleAction,
-};
+use crate::duplicate_merge::{execute_single_duplicate_merge_action, DuplicateMergeSingleAction};
 use crate::immich_db::ImmichDbClient;
 use crate::limiter::{format_error_chain, RateLimiter};
 use crate::pipeline::{
@@ -50,10 +48,26 @@ static UI_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     const JS_MODALS: &str = include_str!("ui/modals.js");
     const JS_BOOT: &str = include_str!("ui/boot.js");
     TEMPLATE
-        .replacen("/*__INLINE_CSS__*/", CSS.trim_end_matches(&['\r', '\n'][..]), 1)
-        .replacen("/*__INLINE_JS_CORE__*/", JS_CORE.trim_end_matches(&['\r', '\n'][..]), 1)
-        .replacen("/*__INLINE_JS_MODALS__*/", JS_MODALS.trim_end_matches(&['\r', '\n'][..]), 1)
-        .replacen("/*__INLINE_JS_BOOT__*/", JS_BOOT.trim_end_matches(&['\r', '\n'][..]), 1)
+        .replacen(
+            "/*__INLINE_CSS__*/",
+            CSS.trim_end_matches(&['\r', '\n'][..]),
+            1,
+        )
+        .replacen(
+            "/*__INLINE_JS_CORE__*/",
+            JS_CORE.trim_end_matches(&['\r', '\n'][..]),
+            1,
+        )
+        .replacen(
+            "/*__INLINE_JS_MODALS__*/",
+            JS_MODALS.trim_end_matches(&['\r', '\n'][..]),
+            1,
+        )
+        .replacen(
+            "/*__INLINE_JS_BOOT__*/",
+            JS_BOOT.trim_end_matches(&['\r', '\n'][..]),
+            1,
+        )
 });
 const RECENT_FAILURES_LIMIT: i64 = 20;
 
@@ -257,18 +271,17 @@ pub async fn verify_single_service(
                     "Immich PostgreSQL URL이 설정되지 않았습니다.".to_string(),
                 )
             } else {
-                let immich_target = if !cfg.immich_url.trim().is_empty()
-                    && !cfg.immich_api_key.trim().is_empty()
-                {
-                    Some(ImmichTarget::new_with_client(
-                        cfg.immich_url.clone(),
-                        cfg.immich_api_key.clone(),
-                        state.http_client.clone(),
-                        limiter,
-                    ))
-                } else {
-                    None
-                };
+                let immich_target =
+                    if !cfg.immich_url.trim().is_empty() && !cfg.immich_api_key.trim().is_empty() {
+                        Some(ImmichTarget::new_with_client(
+                            cfg.immich_url.clone(),
+                            cfg.immich_api_key.clone(),
+                            state.http_client.clone(),
+                            limiter,
+                        ))
+                    } else {
+                        None
+                    };
                 match ImmichDbClient::connect_and_verify(
                     &cfg.immich_db_url,
                     immich_target.as_ref(),
@@ -597,7 +610,10 @@ async fn update_settings(
                     );
                     (level, msg)
                 }
-                _ => (LogLevel::Info, "설정이 저장되어 반영되었습니다.".to_string()),
+                _ => (
+                    LogLevel::Info,
+                    "설정이 저장되어 반영되었습니다.".to_string(),
+                ),
             };
             state
                 .emit_detached_log(log_level, "system", current_state, None, log_msg)
@@ -1249,9 +1265,7 @@ async fn fetch_takeout_url(
                             e
                         )
                     })?
-                    .map_err(|err| {
-                        format!("[takeout] 다운로드된 ZIP 무결성 검증 실패: {}", err)
-                    })?;
+                    .map_err(|err| format!("[takeout] 다운로드된 ZIP 무결성 검증 실패: {}", err))?;
 
                 replace_file_atomically(&part_path, &dest_path)
                     .await
@@ -1756,7 +1770,11 @@ async fn get_trash_audit_report(State(state): State<Arc<AppState>>) -> impl Into
     let guard = state.trash_audit_report.read().await;
     match guard.as_ref() {
         Some(report) => (StatusCode::OK, Json(json!({ "report": report }))).into_response(),
-        None => (StatusCode::OK, Json(json!({ "report": serde_json::Value::Null }))).into_response(),
+        None => (
+            StatusCode::OK,
+            Json(json!({ "report": serde_json::Value::Null })),
+        )
+            .into_response(),
     }
 }
 
@@ -1816,7 +1834,11 @@ async fn get_duplicate_merge_report(State(state): State<Arc<AppState>>) -> impl 
     let guard = state.duplicate_merge_report.read().await;
     match guard.as_ref() {
         Some(report) => (StatusCode::OK, Json(json!({ "report": report }))).into_response(),
-        None => (StatusCode::OK, Json(json!({ "report": serde_json::Value::Null }))).into_response(),
+        None => (
+            StatusCode::OK,
+            Json(json!({ "report": serde_json::Value::Null })),
+        )
+            .into_response(),
     }
 }
 
@@ -1824,7 +1846,11 @@ async fn get_takeout_reconcile_report(State(state): State<Arc<AppState>>) -> imp
     let guard = state.takeout_reconcile_report.read().await;
     match guard.as_ref() {
         Some(report) => (StatusCode::OK, Json(json!({ "report": report }))).into_response(),
-        None => (StatusCode::OK, Json(json!({ "report": serde_json::Value::Null }))).into_response(),
+        None => (
+            StatusCode::OK,
+            Json(json!({ "report": serde_json::Value::Null })),
+        )
+            .into_response(),
     }
 }
 
@@ -1883,7 +1909,10 @@ async fn handle_duplicate_merge_action(
 ) -> impl IntoResponse {
     let duplicate_id = req.duplicate_id.trim();
     if !is_valid_asset_id_param(duplicate_id) {
-        return error_response(StatusCode::BAD_REQUEST, "유효하지 않은 중복 그룹 ID 형식입니다.");
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "유효하지 않은 중복 그룹 ID 형식입니다.",
+        );
     }
 
     let _action_lock = state.trash_action_lock.lock().await;
@@ -2263,7 +2292,12 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = CheckpointDB::connect(":memory:").await.unwrap();
         let cfg = AppConfig {
-            db_path: tmp.path().join("web_audit.db").to_str().unwrap().to_string(),
+            db_path: tmp
+                .path()
+                .join("web_audit.db")
+                .to_str()
+                .unwrap()
+                .to_string(),
             immich_url: mock_server.uri(),
             immich_api_key: "secret-key".to_string(),
             rate_limit_rps: 200.0,
@@ -2373,12 +2407,7 @@ mod tests {
         ] {
             let bad_resp = app
                 .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(bad_uri)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
+                .oneshot(Request::builder().uri(bad_uri).body(Body::empty()).unwrap())
                 .await
                 .unwrap();
             assert_eq!(
@@ -2452,7 +2481,9 @@ mod tests {
             .unwrap();
         assert_eq!(restore_resp.status(), StatusCode::OK);
         let restore_json: serde_json::Value = serde_json::from_slice(
-            &to_bytes(restore_resp.into_body(), usize::MAX).await.unwrap(),
+            &to_bytes(restore_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(restore_json["resolution"], "restored");
@@ -2482,10 +2513,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(delete_resp.status(), StatusCode::OK);
-        let delete_json: serde_json::Value = serde_json::from_slice(
-            &to_bytes(delete_resp.into_body(), usize::MAX).await.unwrap(),
-        )
-        .unwrap();
+        let delete_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(delete_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
         assert_eq!(delete_json["resolution"], "deleted");
         assert_eq!(delete_json["summary"]["deleted_count"], 1);
         assert_eq!(delete_json["summary"]["restored_count"], 1);
@@ -2503,7 +2533,12 @@ mod tests {
         std::fs::create_dir_all(&takeout_dir).unwrap();
 
         let cfg = AppConfig {
-            db_path: tmp.path().join("fetch_run.db").to_str().unwrap().to_string(),
+            db_path: tmp
+                .path()
+                .join("fetch_run.db")
+                .to_str()
+                .unwrap()
+                .to_string(),
             takeout_dir: takeout_dir.to_str().unwrap().to_string(),
             ..Default::default()
         };
@@ -2516,10 +2551,7 @@ mod tests {
         corrupt_bytes.extend_from_slice(&vec![0xAB; 256]);
         Mock::given(method("GET"))
             .and(path("/corrupt.zip"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_raw(corrupt_bytes, "application/zip"),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_raw(corrupt_bytes, "application/zip"))
             .expect(1)
             .mount(&mock_server)
             .await;
@@ -2592,9 +2624,7 @@ mod tests {
 
         Mock::given(method("GET"))
             .and(path("/valid.zip"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_raw(valid_zip, "application/zip"),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_raw(valid_zip, "application/zip"))
             .expect(1)
             .mount(&mock_server)
             .await;
@@ -2640,7 +2670,12 @@ mod tests {
         std::fs::create_dir_all(&takeout_dir).unwrap();
 
         let cfg = AppConfig {
-            db_path: tmp.path().join("start_job.db").to_str().unwrap().to_string(),
+            db_path: tmp
+                .path()
+                .join("start_job.db")
+                .to_str()
+                .unwrap()
+                .to_string(),
             takeout_dir: takeout_dir.to_str().unwrap().to_string(),
             ..Default::default()
         };

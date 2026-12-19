@@ -875,7 +875,6 @@ pub fn resolve_upload_filename_and_mime(
     (final_name, Some(mime))
 }
 
-
 pub fn is_valid_immich_asset_id_candidate(raw: Option<&str>) -> Option<&str> {
     let trimmed = raw?.trim();
     if trimmed.is_empty()
@@ -887,7 +886,6 @@ pub fn is_valid_immich_asset_id_candidate(raw: Option<&str>) -> Option<&str> {
     }
     Some(trimmed)
 }
-
 
 pub fn normalized_asset_media_kind(asset: &ImmichDuplicateAssetDto) -> &'static str {
     if let Some(ref t) = asset.asset_type {
@@ -1015,7 +1013,6 @@ pub fn asset_exif_capture_iso(asset: &ImmichDuplicateAssetDto) -> Option<String>
         .map(|(iso, _)| iso)
 }
 
-
 pub fn find_healthy_duplicate<'a>(
     broken: &ImmichDuplicateAssetDto,
     healthy_by_stem: &'a HashMap<String, Vec<HealthyAssetRef>>,
@@ -1047,4 +1044,3 @@ pub fn find_healthy_duplicate<'a>(
 
     None
 }
-

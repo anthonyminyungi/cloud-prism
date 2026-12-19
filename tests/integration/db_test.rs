@@ -545,7 +545,11 @@ async fn test_repair_candidates_immich_asset_lookup_and_reclassification() {
 
     // 3. Lookup Immich asset by remote_target_id or deviceAssetId and reclassify to Nextcloud
     let matched = db
-        .find_file_for_immich_asset("immich-asset-uuid-icon-1", Some("res_icon_1"), "favicon.png")
+        .find_file_for_immich_asset(
+            "immich-asset-uuid-icon-1",
+            Some("res_icon_1"),
+            "favicon.png",
+        )
         .await
         .unwrap()
         .expect("should find icon record in DB");
@@ -571,7 +575,8 @@ async fn test_repair_candidates_immich_asset_lookup_and_reclassification() {
 }
 
 #[tokio::test]
-async fn test_rescan_preserves_reclassified_uploaded_records_and_heals_targets_and_sibling_hashes() {
+async fn test_rescan_preserves_reclassified_uploaded_records_and_heals_targets_and_sibling_hashes()
+{
     use mybox_immich_sync::router::TargetType;
 
     let db = CheckpointDB::connect(":memory:").await.unwrap();
@@ -647,15 +652,9 @@ async fn test_rescan_preserves_reclassified_uploaded_records_and_heals_targets_a
     )
     .await
     .unwrap();
-    db.mark_file_uploaded(
-        "mybox",
-        "res_lp_zip",
-        "sha_lp_img",
-        "asset_lp_1",
-        "created",
-    )
-    .await
-    .unwrap();
+    db.mark_file_uploaded("mybox", "res_lp_zip", "sha_lp_img", "asset_lp_1", "created")
+        .await
+        .unwrap();
 
     db.mark_file_uploaded(
         "mybox",
@@ -738,9 +737,16 @@ async fn test_rescan_preserves_reclassified_uploaded_records_and_heals_targets_a
 
     // Re-scan with original source filenames & sizes: MUST NOT revert target_type, name, or size!
     db.upsert_files(&scan_payload).await.unwrap();
-    assert!(db.get_pending_files("mybox", 3, 100).await.unwrap().is_empty());
+    assert!(db
+        .get_pending_files("mybox", 3, 100)
+        .await
+        .unwrap()
+        .is_empty());
 
-    let uploaded = db.get_uploaded_files_for_delete("mybox", 100).await.unwrap();
+    let uploaded = db
+        .get_uploaded_files_for_delete("mybox", 100)
+        .await
+        .unwrap();
     let by_id: std::collections::HashMap<_, _> = uploaded
         .into_iter()
         .map(|r| (r.resource_id.clone(), r))
@@ -762,10 +768,7 @@ async fn test_rescan_preserves_reclassified_uploaded_records_and_heals_targets_a
     assert_eq!(legacy.target_type, "nextcloud");
 
     let dup_sib = by_id.get("res_dup_sibling").unwrap();
-    assert_eq!(
-        dup_sib.remote_target_id.as_deref(),
-        Some("winner_asset_99")
-    );
+    assert_eq!(dup_sib.remote_target_id.as_deref(), Some("winner_asset_99"));
     assert_eq!(dup_sib.sha1_hash.as_deref(), Some("winner_sha1_hex"));
 }
 
@@ -838,7 +841,10 @@ async fn test_immich_same_parent_name_does_not_mangle_filename_and_reconciled_up
         .find(|f| f.resource_id == "Takeout/Google 포토/2023/IMG_0001.JPG")
         .unwrap();
     assert_eq!(updated.status, "UPLOADED");
-    assert_eq!(updated.remote_target_id.as_deref(), Some("asset-restored-1"));
+    assert_eq!(
+        updated.remote_target_id.as_deref(),
+        Some("asset-restored-1")
+    );
     assert_eq!(updated.sha1_hash.as_deref(), Some("sha1_restored"));
     assert_eq!(updated.size, 1024);
 }
@@ -936,7 +942,10 @@ async fn test_event_logs_insert_filter_after_id_and_prune() {
         .get_event_logs(Some("error"), None, None, 500)
         .await
         .unwrap();
-    assert_eq!(err_only.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id_3]);
+    assert_eq!(
+        err_only.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![id_3]
+    );
 
     let info_only = db
         .get_event_logs(Some("info"), None, None, 500)

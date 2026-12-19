@@ -1406,7 +1406,12 @@ pub async fn run_restore_immich_trashed_movs_with_limit(
                 "repair",
                 JobState::Syncing,
                 chunk.last().map(|(_, name)| name.clone()),
-                || format!("[{}] .MOV {} / {}건 복원 완료...", mode_tag, restored, total_targets),
+                || {
+                    format!(
+                        "[{}] .MOV {} / {}건 복원 완료...",
+                        mode_tag, restored, total_targets
+                    )
+                },
             )
             .await;
     }

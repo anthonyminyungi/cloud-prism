@@ -517,10 +517,7 @@ mod tests {
                 .unwrap()
                 .expect("must extract Live Photo pair");
         assert_eq!(extracted.image_filename, "IMG_1234.JPG");
-        assert_eq!(
-            extracted.video_filename.as_deref(),
-            Some("IMG_1234.MOV")
-        );
+        assert_eq!(extracted.video_filename.as_deref(), Some("IMG_1234.MOV"));
         assert!(extracted.image_guard.path().exists());
         assert!(extracted.video_guard.as_ref().unwrap().path().exists());
         assert!(extracted

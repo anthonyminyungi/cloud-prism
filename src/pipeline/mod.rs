@@ -413,7 +413,10 @@ impl SyncPipeline {
                 Err(_) => {
                     results.insert(
                         f.resource_id.clone(),
-                        VerifyStatus::TargetError(format!("알 수 없는 타겟 타입: {}", f.target_type)),
+                        VerifyStatus::TargetError(format!(
+                            "알 수 없는 타겟 타입: {}",
+                            f.target_type
+                        )),
                     );
                 }
             }
@@ -733,33 +736,38 @@ impl SyncPipeline {
                         actual_size,
                     )
                     .await;
-                let (final_name, final_target) =
-                    if let Some((new_name, new_target)) = reclassified {
-                        let _ = self
-                            .state
-                            .db
-                            .update_file_reclassified(
-                                src,
-                                &file.resource_id,
-                                &new_name,
-                                new_target,
-                                &outcome.remote_target_id,
-                                &sha1,
-                                actual_size.unwrap_or(file.size),
-                                result_str,
-                            )
-                            .await;
-                        (new_name, new_target.as_str().to_string())
-                    } else {
-                        (file.name.clone(), file.target_type.clone())
-                    };
+                let (final_name, final_target) = if let Some((new_name, new_target)) = reclassified
+                {
+                    let _ = self
+                        .state
+                        .db
+                        .update_file_reclassified(
+                            src,
+                            &file.resource_id,
+                            &new_name,
+                            new_target,
+                            &outcome.remote_target_id,
+                            &sha1,
+                            actual_size.unwrap_or(file.size),
+                            result_str,
+                        )
+                        .await;
+                    (new_name, new_target.as_str().to_string())
+                } else {
+                    (file.name.clone(), file.target_type.clone())
+                };
                 self.state.processed_files.fetch_add(1, Ordering::SeqCst);
                 self.state
                     .emit_progress_throttled(
                         src,
                         JobState::Syncing,
                         Some(final_name.clone()),
-                        || format!("이주 완료 [{} / {}]: {}", final_target, result_str, final_name),
+                        || {
+                            format!(
+                                "이주 완료 [{} / {}]: {}",
+                                final_target, result_str, final_name
+                            )
+                        },
                     )
                     .await;
             }
@@ -1127,7 +1135,10 @@ impl SyncPipeline {
         if self.state.is_stopping() {
             let stats = self.state.db.get_stats(src).await?;
             self.state
-                .finish_job(src, format!("[{}] 삭제 작업이 안전 일시정지되었습니다.", src))
+                .finish_job(
+                    src,
+                    format!("[{}] 삭제 작업이 안전 일시정지되었습니다.", src),
+                )
                 .await;
             return Ok(stats);
         }
@@ -1184,9 +1195,7 @@ impl SyncPipeline {
             let status = verified_map
                 .get(&file.resource_id)
                 .cloned()
-                .unwrap_or_else(|| {
-                    VerifyStatus::TargetError("검증 결과 누락".to_string())
-                });
+                .unwrap_or_else(|| VerifyStatus::TargetError("검증 결과 누락".to_string()));
 
             match status {
                 VerifyStatus::Present { .. } => {
@@ -1395,7 +1404,6 @@ impl SyncPipeline {
     }
 }
 
-
 pub fn spawn_auto_sync_scheduler(state: Arc<AppState>) {
     tokio::spawn(async move {
         loop {
@@ -1443,7 +1451,9 @@ pub fn spawn_auto_sync_scheduler(state: Arc<AppState>) {
                     *js = JobState::Scanning;
                 }
 
-                let run_guard = state.start_job_run("scheduler", "auto", src_key, false).await;
+                let run_guard = state
+                    .start_job_run("scheduler", "auto", src_key, false)
+                    .await;
 
                 state
                     .emit_event(

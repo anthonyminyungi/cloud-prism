@@ -18,9 +18,9 @@ use crate::targets::immich::{
 use crate::visual::{
     decode_high_res_image_signature, decode_image_signature,
     detect_burst_metadata_mismatch_with_exif, evaluate_stack_sequence_candidate,
-    find_longest_stackable_subrun, verify_ultra_strict_burst_override, verify_visual_duplicate_pair,
-    verify_visual_duplicate_video_pair, BurstFrameInput, HighResPreviewOutcome, ImageSignature,
-    StackCandidateKind, VisualSimilarity,
+    find_longest_stackable_subrun, verify_ultra_strict_burst_override,
+    verify_visual_duplicate_pair, verify_visual_duplicate_video_pair, BurstFrameInput,
+    HighResPreviewOutcome, ImageSignature, StackCandidateKind, VisualSimilarity,
 };
 use anyhow::{anyhow, Result};
 use futures::stream::{self, StreamExt};
@@ -47,8 +47,10 @@ async fn fetch_hires_signature(immich_target: &ImmichTarget, asset_id: &str) -> 
     let mut last = HiresSig::Error(String::new());
     for attempt in 0..2 {
         if attempt > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(DUP_MERGE_HIRES_RETRY_DELAY_MS))
-                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(
+                DUP_MERGE_HIRES_RETRY_DELAY_MS,
+            ))
+            .await;
         }
         last = match immich_target.fetch_preview_bytes(asset_id).await {
             Ok(None) => return HiresSig::Unavailable,
@@ -130,7 +132,8 @@ fn plan_hires_prefetch(
             let Some((Some(l_sig), l_hi, l_un)) = sig_of(&loser.id) else {
                 continue;
             };
-            if (w_hi && l_hi) || w_un || l_un || verify_visual_duplicate_pair(w_sig, l_sig).is_err() {
+            if (w_hi && l_hi) || w_un || l_un || verify_visual_duplicate_pair(w_sig, l_sig).is_err()
+            {
                 continue;
             }
             for (id, already_hi) in [(&p.winner.id, w_hi), (&loser.id, l_hi)] {
@@ -337,9 +340,7 @@ pub(crate) async fn preflight_immich_db_client(
     .await
     {
         Ok((client, msg)) => {
-            state
-                .record_connection_result("immich_db", true, msg)
-                .await;
+            state.record_connection_result("immich_db", true, msg).await;
             Ok(Some(client))
         }
         Err(err) => {
@@ -422,8 +423,7 @@ pub async fn execute_duplicate_merge_plan_with_updater(
     }
 
     let mut applied_new_name: Option<String> = None;
-    if let (Some(updater), Some(ref new_name)) =
-        (filename_updater, &plan.merged_original_file_name)
+    if let (Some(updater), Some(ref new_name)) = (filename_updater, &plan.merged_original_file_name)
     {
         match updater
             .rename_asset_original_file_name(
@@ -572,7 +572,10 @@ pub async fn run_merge_immich_duplicates(
     run_merge_immich_duplicates_with_limit(state, config, dry_run, None).await
 }
 
-fn build_merge_immich_target(state: &Arc<AppState>, config: &AppConfig) -> Result<Arc<ImmichTarget>> {
+fn build_merge_immich_target(
+    state: &Arc<AppState>,
+    config: &AppConfig,
+) -> Result<Arc<ImmichTarget>> {
     if config.immich_url.trim().is_empty() || config.immich_api_key.trim().is_empty() {
         return Err(anyhow!(
             "Immich 서버 URL 또는 API Key가 설정되지 않았습니다."
@@ -612,9 +615,7 @@ async fn persist_duplicate_merge_report(
         entries: report_entries,
     };
     report.recompute_summary();
-    if let Err(err) =
-        save_duplicate_merge_report(&config.duplicate_merge_report_path(), &report)
-    {
+    if let Err(err) = save_duplicate_merge_report(&config.duplicate_merge_report_path(), &report) {
         state
             .emit_warn(
                 "repair",
@@ -740,7 +741,11 @@ fn classify_group_stack_candidate(
             None
         };
         let sig = chunk_sigs.get(&asset.id).and_then(|(s, _, _)| s.as_ref());
-        let blocked = blocked.or(if sig.is_none() { Some("썸네일 없음") } else { None });
+        let blocked = blocked.or(if sig.is_none() {
+            Some("썸네일 없음")
+        } else {
+            None
+        });
         match (blocked, sig) {
             (None, Some(sig)) => frame_records.push(BurstFrameRecord {
                 asset,
@@ -818,7 +823,6 @@ async fn run_merge_immich_duplicates_core(
     filename_updater: Option<&dyn ImmichFilenameUpdater>,
     finish_job_on_return: bool,
 ) -> Result<u64> {
-
     let groups = immich_target.get_duplicates().await?;
     let mut plans: Vec<Box<DuplicateMergePlan>> = groups
         .into_iter()
@@ -1066,7 +1070,8 @@ async fn run_merge_immich_duplicates_core(
 
             let winner_kind = normalized_asset_media_kind(&initial_plan.winner);
             let winner_stack = asset_stack_id(&initial_plan.winner);
-            let winner_duration = parse_immich_duration_secs(initial_plan.winner.duration.as_deref());
+            let winner_duration =
+                parse_immich_duration_secs(initial_plan.winner.duration.as_deref());
             let winner_exif_capture_iso = asset_exif_capture_iso(&initial_plan.winner);
             let winner_has_camera_exif = has_camera_exif(&initial_plan.winner);
             let (winner_sig, winner_used_hires, winner_preview_unavail) = chunk_sigs
@@ -1129,7 +1134,8 @@ async fn run_merge_immich_duplicates_core(
                 let Some(w_sig) = winner_sig else {
                     skipped_visual_groups += 1;
                     skipped_visual_losers += initial_plan.losers.len() as u64;
-                    let msg = "Winner 썸네일 시각 검증 불가(Fail-Closed)로 자동 병합 보류".to_string();
+                    let msg =
+                        "Winner 썸네일 시각 검증 불가(Fail-Closed)로 자동 병합 보류".to_string();
                     for loser in &initial_plan.losers {
                         loser_reports.push(loser_entry_from_sim(loser, false, None, msg.clone()));
                     }
@@ -1197,7 +1203,12 @@ async fn run_merge_immich_duplicates_core(
                             "별도 Immich 스택(Stack)에 소속된 자산으로 보류".to_string()
                         };
                         hold_reasons.push(reason.clone());
-                        loser_reports.push(loser_entry_from_sim(loser, false, None, reason.clone()));
+                        loser_reports.push(loser_entry_from_sim(
+                            loser,
+                            false,
+                            None,
+                            reason.clone(),
+                        ));
                         state
                             .emit_warn(
                                 "repair",
@@ -1680,7 +1691,8 @@ async fn run_merge_immich_duplicates_core(
                     }
                 }
             } else if has_non_empty_albums {
-                let winner_albums = match immich_target.get_albums_for_asset(&plan.winner.id).await {
+                let winner_albums = match immich_target.get_albums_for_asset(&plan.winner.id).await
+                {
                     Ok(list) => list,
                     Err(err) => {
                         skipped_visual_groups += 1;
@@ -1815,7 +1827,12 @@ async fn run_merge_immich_duplicates_core(
             {
                 let rem_refs: Vec<&ImmichDuplicateAssetDto> =
                     remaining_held_losers.iter().collect();
-                classify_group_stack_candidate(&plan.winner, &rem_refs, &chunk_sigs, &hires_pair_sims)
+                classify_group_stack_candidate(
+                    &plan.winner,
+                    &rem_refs,
+                    &chunk_sigs,
+                    &hires_pair_sims,
+                )
             } else {
                 StackClassification::default()
             };
@@ -1830,10 +1847,7 @@ async fn run_merge_immich_duplicates_core(
                         hold_reasons.join(" / ")
                     )
                 } else {
-                    format!(
-                        "검증 통과 — {}건 휴지통 이동 예정",
-                        plan.loser_ids.len()
-                    )
+                    format!("검증 통과 — {}건 휴지통 이동 예정", plan.loser_ids.len())
                 };
                 report_entries.push(DuplicateMergeGroupEntry {
                     duplicate_id: plan.duplicate_id.clone(),
@@ -2041,8 +2055,10 @@ async fn run_merge_immich_duplicates_core(
     let stopped_early = state.is_stopping();
     let processed_count = report_entries.len() as u64;
     let burst_candidate_groups = report_entries.iter().filter(|e| e.burst_candidate).count() as u64;
-    let similar_scene_groups =
-        report_entries.iter().filter(|e| e.similar_scene_candidate).count() as u64;
+    let similar_scene_groups = report_entries
+        .iter()
+        .filter(|e| e.similar_scene_candidate)
+        .count() as u64;
     let partial_stack_possible_groups = report_entries
         .iter()
         .filter(|e| e.partial_stack_hint.is_some() && !e.is_stack_candidate())
@@ -2132,11 +2148,10 @@ pub async fn run_stack_immich_bursts_with_limit(
 
     let mut report_opt: Option<DuplicateMergeReport> = if !dry_run {
         let in_mem = state.duplicate_merge_report.read().await.clone();
-        let candidate = in_mem
-            .or_else(|| load_duplicate_merge_report(&config.duplicate_merge_report_path()));
+        let candidate =
+            in_mem.or_else(|| load_duplicate_merge_report(&config.duplicate_merge_report_path()));
         candidate.filter(|r| {
-            normalize_immich_url_key(&r.immich_url)
-                == normalize_immich_url_key(&config.immich_url)
+            normalize_immich_url_key(&r.immich_url) == normalize_immich_url_key(&config.immich_url)
                 && r.summary.pending_burst_groups > 0
         })
     } else {
@@ -2457,7 +2472,12 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = CheckpointDB::connect(":memory:").await.unwrap();
         let cfg = AppConfig {
-            db_path: tmp.path().join("burst_pipe.db").to_str().unwrap().to_string(),
+            db_path: tmp
+                .path()
+                .join("burst_pipe.db")
+                .to_str()
+                .unwrap()
+                .to_string(),
             immich_url: server.uri(),
             immich_api_key: "test-key".to_string(),
             rate_limit_rps: 200.0,
@@ -2774,11 +2794,24 @@ mod tests {
             .unwrap();
         let dry = state.duplicate_merge_report.read().await.clone().unwrap();
         assert_eq!(dry.policy_version, DUPLICATE_MERGE_POLICY_VERSION);
-        let dry_burst = dry.entries.iter().find(|e| e.duplicate_id == "dup-burst").unwrap().clone();
-        let dry_unrel = dry.entries.iter().find(|e| e.duplicate_id == "dup-unrelated").unwrap().clone();
+        let dry_burst = dry
+            .entries
+            .iter()
+            .find(|e| e.duplicate_id == "dup-burst")
+            .unwrap()
+            .clone();
+        let dry_unrel = dry
+            .entries
+            .iter()
+            .find(|e| e.duplicate_id == "dup-unrelated")
+            .unwrap()
+            .clone();
         assert!(dry_burst.burst_candidate && dry_burst.fingerprint.is_some());
         assert!(!dry_unrel.is_stack_candidate());
-        assert!(dry_unrel.stack_reject_reason.is_some(), "held image group must record why it is not a stack candidate");
+        assert!(
+            dry_unrel.stack_reject_reason.is_some(),
+            "held image group must record why it is not a stack candidate"
+        );
         assert!(dry_unrel.fingerprint.is_some());
 
         // 2. Execute with thumbnails unavailable: unchanged groups are carried over verbatim
@@ -2789,8 +2822,16 @@ mod tests {
             .await
             .unwrap();
         let exec = state.duplicate_merge_report.read().await.clone().unwrap();
-        let ex_burst = exec.entries.iter().find(|e| e.duplicate_id == "dup-burst").unwrap();
-        let ex_unrel = exec.entries.iter().find(|e| e.duplicate_id == "dup-unrelated").unwrap();
+        let ex_burst = exec
+            .entries
+            .iter()
+            .find(|e| e.duplicate_id == "dup-burst")
+            .unwrap();
+        let ex_unrel = exec
+            .entries
+            .iter()
+            .find(|e| e.duplicate_id == "dup-unrelated")
+            .unwrap();
         assert!(ex_burst.burst_candidate);
         assert_eq!(ex_burst.burst_reason, dry_burst.burst_reason);
         assert_eq!(ex_unrel.reason, dry_unrel.reason);
@@ -2804,15 +2845,29 @@ mod tests {
             .await
             .unwrap();
         let exec2 = state.duplicate_merge_report.read().await.clone().unwrap();
-        let ex2_unrel = exec2.entries.iter().find(|e| e.duplicate_id == "dup-unrelated").unwrap();
+        let ex2_unrel = exec2
+            .entries
+            .iter()
+            .find(|e| e.duplicate_id == "dup-unrelated")
+            .unwrap();
         assert!(
             ex2_unrel.reason.contains("Winner 썸네일"),
             "changed group must be re-verified: {}",
             ex2_unrel.reason
         );
-        assert!(ex2_unrel.fingerprint.is_none(), "transient thumbnail holds are never reusable");
-        let ex2_burst = exec2.entries.iter().find(|e| e.duplicate_id == "dup-burst").unwrap();
-        assert!(ex2_burst.burst_candidate, "unchanged group stays carried over");
+        assert!(
+            ex2_unrel.fingerprint.is_none(),
+            "transient thumbnail holds are never reusable"
+        );
+        let ex2_burst = exec2
+            .entries
+            .iter()
+            .find(|e| e.duplicate_id == "dup-burst")
+            .unwrap();
+        assert!(
+            ex2_burst.burst_candidate,
+            "unchanged group stays carried over"
+        );
     }
 
     #[tokio::test]
@@ -2839,7 +2894,12 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = CheckpointDB::connect(":memory:").await.unwrap();
         let cfg = AppConfig {
-            db_path: tmp.path().join("hires_once.db").to_str().unwrap().to_string(),
+            db_path: tmp
+                .path()
+                .join("hires_once.db")
+                .to_str()
+                .unwrap()
+                .to_string(),
             immich_url: server.uri(),
             immich_api_key: "test-key".to_string(),
             rate_limit_rps: 200.0,
@@ -2947,7 +3007,12 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = CheckpointDB::connect(":memory:").await.unwrap();
         let cfg = AppConfig {
-            db_path: tmp.path().join("hires_fail.db").to_str().unwrap().to_string(),
+            db_path: tmp
+                .path()
+                .join("hires_fail.db")
+                .to_str()
+                .unwrap()
+                .to_string(),
             immich_url: server.uri(),
             immich_api_key: "test-key".to_string(),
             rate_limit_rps: 200.0,
@@ -3017,7 +3082,10 @@ mod tests {
             .stack_reject_reason
             .as_deref()
             .is_some_and(|r| r.contains("동일 사본")));
-        assert!(report.entries[0].fingerprint.is_none(), "transient holds are never reusable");
+        assert!(
+            report.entries[0].fingerprint.is_none(),
+            "transient holds are never reusable"
+        );
     }
 
     #[tokio::test]
@@ -3062,7 +3130,12 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let db = CheckpointDB::connect(":memory:").await.unwrap();
         let cfg = AppConfig {
-            db_path: tmp.path().join("partial_burst.db").to_str().unwrap().to_string(),
+            db_path: tmp
+                .path()
+                .join("partial_burst.db")
+                .to_str()
+                .unwrap()
+                .to_string(),
             immich_url: server.uri(),
             immich_api_key: "test-key".to_string(),
             rate_limit_rps: 200.0,
@@ -3158,16 +3231,27 @@ mod tests {
             .unwrap();
         {
             let rep = state.duplicate_merge_report.read().await.clone().unwrap();
-            let partial = rep.entries.iter().find(|e| e.duplicate_id == "dup-partial").unwrap();
+            let partial = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-partial")
+                .unwrap();
             assert_eq!(partial.verdict, DuplicateMergeVerdict::PartialHold);
             assert!(partial.burst_candidate);
             assert!(partial.awaits_merge_before_stack());
             assert_eq!(rep.summary.burst_candidate_groups, 2);
             assert_eq!(rep.summary.pending_burst_groups, 1);
             assert_eq!(rep.summary.partial_hold_groups, 0);
-            let gone = rep.entries.iter().find(|e| e.duplicate_id == "dup-gone-in-immich").unwrap();
+            let gone = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-gone-in-immich")
+                .unwrap();
             assert!(gone.burst_candidate);
-            assert!(gone.fingerprint.is_some(), "deterministic hold must be fingerprinted for reuse");
+            assert!(
+                gone.fingerprint.is_some(),
+                "deterministic hold must be fingerprinted for reuse"
+            );
         }
 
         // 2. Execute merge: p-exact is trashed -> dup-partial becomes PartiallyMerged AND burst_candidate!
@@ -3178,8 +3262,15 @@ mod tests {
             let rep = state.duplicate_merge_report.read().await.clone().unwrap();
             assert_eq!(rep.summary.trashed_assets, 1);
             assert_eq!(rep.summary.pending_burst_groups, 2);
-            let partial = rep.entries.iter().find(|e| e.duplicate_id == "dup-partial").unwrap();
-            assert_eq!(partial.resolution, DuplicateMergeResolution::PartiallyMerged);
+            let partial = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-partial")
+                .unwrap();
+            assert_eq!(
+                partial.resolution,
+                DuplicateMergeResolution::PartiallyMerged
+            );
             assert!(partial.burst_candidate);
         }
 
@@ -3238,9 +3329,20 @@ mod tests {
         assert_eq!(stacked_limit1, 0);
         {
             let rep = state.duplicate_merge_report.read().await.clone().unwrap();
-            assert_eq!(rep.entries.len(), 2, "limit=1 must reuse full report without truncating entries");
-            let gone = rep.entries.iter().find(|e| e.duplicate_id == "dup-gone-in-immich").unwrap();
-            assert!(!gone.burst_candidate, "missing live group must clear stale burst_candidate");
+            assert_eq!(
+                rep.entries.len(),
+                2,
+                "limit=1 must reuse full report without truncating entries"
+            );
+            let gone = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-gone-in-immich")
+                .unwrap();
+            assert!(
+                !gone.burst_candidate,
+                "missing live group must clear stale burst_candidate"
+            );
             assert_eq!(rep.summary.pending_burst_groups, 1);
         }
 

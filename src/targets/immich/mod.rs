@@ -6,16 +6,11 @@ mod tests;
 pub use dto::{
     AssetMetadataUpdateRequest, DuplicateGroupEvaluation, DuplicateMergePlan, HealthyAssetRef,
     ImmichAlbumAsset, ImmichAlbumDetailDto, ImmichAlbumSummaryDto, ImmichAssetStackDto,
-    ImmichCreatedStackDto, ImmichDuplicateAssetDto, ImmichDuplicateGroupDto,
-    ImmichExifInfoDto, ImmichTagDto, SmartSearchOutcome, ThumbnailHealth, TrashedAssetIndex,
+    ImmichCreatedStackDto, ImmichDuplicateAssetDto, ImmichDuplicateGroupDto, ImmichExifInfoDto,
+    ImmichTagDto, SmartSearchOutcome, ThumbnailHealth, TrashedAssetIndex,
 };
 pub use merge_rules::*;
 
-use dto::{
-    decode_json_response, AssetUploadResponse, BulkUploadCheckItem, BulkUploadCheckRequest,
-    BulkUploadCheckResponse, ImmichAssetStatusDto, ImmichFullSearchMetadataResponse,
-    ImmichSearchMetadataResponse, ImmichTimeBucketSummary,
-};
 use crate::config::normalize_base_url;
 use crate::db::FileRecord;
 use crate::limiter::RateLimiter;
@@ -27,6 +22,11 @@ use crate::sources::{
 use crate::targets::{TargetProvider, UploadContext, UploadOutcome, VerifyStatus};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
+use dto::{
+    decode_json_response, AssetUploadResponse, BulkUploadCheckItem, BulkUploadCheckRequest,
+    BulkUploadCheckResponse, ImmichAssetStatusDto, ImmichFullSearchMetadataResponse,
+    ImmichSearchMetadataResponse, ImmichTimeBucketSummary,
+};
 use futures::stream::{self, StreamExt};
 use reqwest::multipart::{Form, Part};
 use serde_json::json;
@@ -48,7 +48,6 @@ const ENDPOINT_TIMELINE_BUCKET: &str = "/api/timeline/bucket";
 const HEADER_API_KEY: &str = "x-api-key";
 pub const IMMICH_SYNC_DEVICE_ID: &str = "mybox-immich-sync";
 const DEVICE_ID: &str = IMMICH_SYNC_DEVICE_ID;
-
 
 pub struct ImmichTarget {
     base_url: String,
@@ -1562,7 +1561,6 @@ impl ImmichTarget {
         Ok(())
     }
 }
-
 
 impl ImmichTarget {
     pub async fn fetch_trashed_asset_index(&self) -> Result<TrashedAssetIndex> {
