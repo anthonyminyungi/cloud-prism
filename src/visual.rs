@@ -42,6 +42,8 @@ const BURST_MAX_MS_TIMESTAMP_DIFF: i64 = 600_000;
 const PLAUSIBLE_MIN_EPOCH_MS: i64 = 315_532_800_000; // 1980-01-01T00:00:00Z
 
 const BURST_STACK_MAX_CAPTURE_DIFF_MS: i64 = 15_000;
+/// Upper bound on adjacent-frame capture gap for the separate "similar scene (retake)" stack tier.
+const SIMILAR_SCENE_STACK_MAX_CAPTURE_DIFF_MS: i64 = 600_000;
 const BURST_STACK_MIN_EXIF_DIFF_MS: i64 = 100;
 const BURST_STACK_MAX_ASPECT_RATIO_DIFF: f64 = 0.03;
 const BURST_STACK_MIN_RGB_CORRELATION: f32 = 0.78;
@@ -766,9 +768,10 @@ pub fn build_ordered_stack_asset_ids(
     ids
 }
 
-/// Tighter metadata continuity check used specifically for classifying burst sequences.
-/// Enforces a hard 15s upper bound on comparable EXIF capture deltas so shots taken minutes apart
-/// are never auto-grouped into a burst stack even if filenames happen to be sequential.
+/// Tighter metadata continuity check used specifically for classifying stack sequences.
+/// Enforces a hard `max_gap_ms` upper bound on comparable EXIF / filename capture deltas so shots
+/// taken further apart are never auto-grouped even if filenames happen to be sequential.
+/// Returns `Err(reason)` describing why the pair lacks continuity.
 fn detect_tight_burst_pair_metadata(
     name_a: &str,
     exif_capture_iso_a: Option<&str>,
@@ -776,13 +779,27 @@ fn detect_tight_burst_pair_metadata(
     name_b: &str,
     exif_capture_iso_b: Option<&str>,
     has_camera_exif_b: bool,
-) -> Option<String> {
+    max_gap_ms: i64,
+) -> std::result::Result<String, String> {
     let stem_a = normalize_filename_stem(name_a);
     let stem_b = normalize_filename_stem(name_b);
     let same_unique_stem = !stem_a.is_empty() && stem_a == stem_b && is_unique_asset_stem(&stem_a);
     if same_unique_stem {
-        return None;
+        return Err(format!(
+            "동일 파일명 사본 ({} ↔ {})",
+            name_a.trim(),
+            name_b.trim()
+        ));
     }
+    let gap_exceeded = |diff_ms: i64| {
+        format!(
+            "촬영시각 간격 {:.1}초가 기준 {}초 초과 ({} ↔ {})",
+            diff_ms as f64 / 1000.0,
+            max_gap_ms / 1000,
+            name_a.trim(),
+            name_b.trim()
+        )
+    };
 
     let exif_diff_ms = if has_camera_exif_a == has_camera_exif_b {
         if let (Some(iso_a), Some(iso_b)) = (exif_capture_iso_a, exif_capture_iso_b) {
@@ -801,13 +818,13 @@ fn detect_tight_burst_pair_metadata(
         None
     };
 
-    if exif_diff_ms.is_some_and(|d| d > BURST_STACK_MAX_CAPTURE_DIFF_MS) {
-        return None;
+    if let Some(d) = exif_diff_ms.filter(|&d| d > max_gap_ms) {
+        return Err(gap_exceeded(d));
     }
 
     let mut signals: Vec<String> = Vec::new();
     if let Some(diff_ms) = exif_diff_ms {
-        if (BURST_STACK_MIN_EXIF_DIFF_MS..=BURST_STACK_MAX_CAPTURE_DIFF_MS).contains(&diff_ms) {
+        if (BURST_STACK_MIN_EXIF_DIFF_MS..=max_gap_ms).contains(&diff_ms) {
             signals.push(format!("촬영시각 {:.1}초 간격", diff_ms as f64 / 1000.0));
         }
     }
@@ -820,9 +837,9 @@ fn detect_tight_burst_pair_metadata(
         ) {
             let diff_ms = (ms_a - ms_b).abs();
             // Hard upper bound on filename capture timestamps as well so BURST tokens cannot
-            // bypass the 15s limit when EXIF is absent or asymmetric.
-            if diff_ms > BURST_STACK_MAX_CAPTURE_DIFF_MS {
-                return None;
+            // bypass the gap limit when EXIF is absent or asymmetric.
+            if diff_ms > max_gap_ms {
+                return Err(gap_exceeded(diff_ms));
             }
             let min_diff_ms = if has_ms_a && has_ms_b {
                 BURST_MIN_MS_TIMESTAMP_DIFF
@@ -831,7 +848,7 @@ fn detect_tight_burst_pair_metadata(
             } else {
                 BURST_STACK_MIN_EXIF_DIFF_MS
             };
-            if (min_diff_ms..=BURST_STACK_MAX_CAPTURE_DIFF_MS).contains(&diff_ms) {
+            if (min_diff_ms..=max_gap_ms).contains(&diff_ms) {
                 signals.push(format!(
                     "파일명 촬영시각 {:.2}초 간격 ({} ↔ {})",
                     diff_ms as f64 / 1000.0,
@@ -868,9 +885,13 @@ fn detect_tight_burst_pair_metadata(
     }
 
     if signals.is_empty() {
-        None
+        Err(format!(
+            "촬영시각·연번 파일명 연속 촬영 신호 없음 ({} ↔ {})",
+            name_a.trim(),
+            name_b.trim()
+        ))
     } else {
-        Some(signals.join(", "))
+        Ok(signals.join(", "))
     }
 }
 
@@ -881,6 +902,15 @@ pub struct BurstFrameInput<'a> {
     pub fallback_capture_iso: Option<&'a str>,
     pub has_camera_exif: bool,
     pub sig: &'a ImageSignature,
+}
+
+/// Kind of non-destructive stack candidate detected for a held duplicate group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackCandidateKind {
+    /// Continuous shooting: adjacent frames within 15s.
+    Burst,
+    /// Retakes of the same scene: adjacent frames within 10 minutes.
+    SimilarScene,
 }
 
 /// Evaluates a chronologically ordered sequence of candidate images to determine whether they form
@@ -895,10 +925,40 @@ pub fn evaluate_burst_sequence_candidate(
     frames: &[BurstFrameInput<'_>],
     precomputed_hires_sims: &HashMap<(String, String), VisualSimilarity>,
 ) -> Option<String> {
-    if frames.len() < 2 {
-        return None;
-    }
+    evaluate_sequence_with_gap(
+        frames,
+        precomputed_hires_sims,
+        BURST_STACK_MAX_CAPTURE_DIFF_MS,
+        "연속 촬영(연사) 판별",
+    )
+    .ok()
+}
 
+/// Classifies a frame sequence into the burst tier (adjacent gaps <= 15s) or, failing that, the
+/// similar-scene retake tier (adjacent gaps <= 10min). Both tiers share the same visual
+/// non-identity and scene-continuity gates. Returns `Err(reason)` explaining why neither applies.
+pub fn evaluate_stack_sequence_candidate(
+    frames: &[BurstFrameInput<'_>],
+    precomputed_hires_sims: &HashMap<(String, String), VisualSimilarity>,
+) -> std::result::Result<(StackCandidateKind, String), String> {
+    if let Ok(reason) = evaluate_sequence_with_gap(
+        frames,
+        precomputed_hires_sims,
+        BURST_STACK_MAX_CAPTURE_DIFF_MS,
+        "연속 촬영(연사) 판별",
+    ) {
+        return Ok((StackCandidateKind::Burst, reason));
+    }
+    evaluate_sequence_with_gap(
+        frames,
+        precomputed_hires_sims,
+        SIMILAR_SCENE_STACK_MAX_CAPTURE_DIFF_MS,
+        "유사 장면(재촬영) 판별",
+    )
+    .map(|reason| (StackCandidateKind::SimilarScene, reason))
+}
+
+fn chronological_frame_order(frames: &[BurstFrameInput<'_>]) -> Vec<usize> {
     let mut ordered_indices: Vec<usize> = (0..frames.len()).collect();
     ordered_indices.sort_by_key(|&idx| {
         let f = &frames[idx];
@@ -909,6 +969,159 @@ pub fn evaluate_burst_sequence_candidate(
             f.asset_id,
         )
     });
+    ordered_indices
+}
+
+/// Evaluates one chronologically adjacent frame pair: metadata continuity within `max_gap_ms`,
+/// visual non-identity, and scene continuity. Returns `(metadata signal, similarity)`.
+fn evaluate_stack_pair(
+    a: &BurstFrameInput<'_>,
+    b: &BurstFrameInput<'_>,
+    precomputed_hires_sims: &HashMap<(String, String), VisualSimilarity>,
+    max_gap_ms: i64,
+) -> std::result::Result<(String, VisualSimilarity), String> {
+    let meta_signal = detect_tight_burst_pair_metadata(
+        a.file_name,
+        a.exif_capture_iso,
+        a.has_camera_exif,
+        b.file_name,
+        b.exif_capture_iso,
+        b.has_camera_exif,
+        max_gap_ms,
+    )?;
+
+    // Use high-res preview similarity when available (winner<->loser pairs); non-winner
+    // adjacent pairs in 3+ frame bursts evaluate against chunk signatures.
+    let sim = precomputed_hires_sims
+        .get(&(a.asset_id.to_string(), b.asset_id.to_string()))
+        .or_else(|| precomputed_hires_sims.get(&(b.asset_id.to_string(), a.asset_id.to_string())))
+        .cloned()
+        .unwrap_or_else(|| compare_signatures(a.sig, b.sig));
+
+    // Reject if adjacent frames are visually identical copies (should be merged, not stacked)
+    if verify_ultra_strict_burst_override(&sim).is_ok() {
+        return Err(format!(
+            "인접 프레임이 동일 사본 수준(병합 대상) ({} ↔ {})",
+            a.file_name.trim(),
+            b.file_name.trim()
+        ));
+    }
+
+    // Adjacent-frame scene continuity gate
+    if sim.low_variance_warning
+        || sim.aspect_ratio_diff > BURST_STACK_MAX_ASPECT_RATIO_DIFF
+        || sim.rgb_correlation < BURST_STACK_MIN_RGB_CORRELATION
+        || sim.dhash_distance > BURST_STACK_MAX_DHASH_DISTANCE
+        || sim.chroma_mae > BURST_STACK_MAX_CHROMA_MAE
+        || sim.color_mae > BURST_STACK_MAX_COLOR_MAE
+    {
+        return Err(format!(
+            "인접 프레임 장면 연속성 미달 ({} ↔ {}: 유사도 {:.1}%, dHash {}/64, 종횡비차 {:.1}%, 색상차 {:.3}, 밝기차 {:.3}{})",
+            a.file_name.trim(),
+            b.file_name.trim(),
+            sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+            sim.dhash_distance,
+            sim.aspect_ratio_diff * 100.0,
+            sim.chroma_mae,
+            sim.color_mae,
+            if sim.low_variance_warning { ", 저대비" } else { "" }
+        ));
+    }
+    Ok((meta_signal, sim))
+}
+
+/// Diagnostic-only result: the longest chronologically contiguous run of frames inside a rejected
+/// group that would itself qualify as a stack candidate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartialStackHint {
+    pub frame_count: usize,
+    pub total_frames: usize,
+    pub kind: StackCandidateKind,
+    pub file_names: Vec<String>,
+}
+
+/// Finds the longest run of >= 2 chronologically adjacent frames whose every adjacent pair passes
+/// the stack gates (burst tier if all pairs are within 15s, otherwise the 10-minute similar-scene
+/// tier). Returns `None` unless the run is a strict subset of `total_frames` (the whole group,
+/// including assets that were ineligible and excluded from `frames`). Never changes stacking.
+pub fn find_longest_stackable_subrun(
+    frames: &[BurstFrameInput<'_>],
+    precomputed_hires_sims: &HashMap<(String, String), VisualSimilarity>,
+    total_frames: usize,
+) -> Option<PartialStackHint> {
+    if frames.len() < 2 {
+        return None;
+    }
+    let order = chronological_frame_order(frames);
+    // (passes similar-scene tier, also passes burst tier) for each adjacent pair
+    let pair_ok: Vec<(bool, bool)> = order
+        .windows(2)
+        .map(|w| {
+            let (a, b) = (&frames[w[0]], &frames[w[1]]);
+            let scene = evaluate_stack_pair(a, b, precomputed_hires_sims, SIMILAR_SCENE_STACK_MAX_CAPTURE_DIFF_MS)
+                .is_ok();
+            let burst = scene
+                && evaluate_stack_pair(a, b, precomputed_hires_sims, BURST_STACK_MAX_CAPTURE_DIFF_MS)
+                    .is_ok();
+            (scene, burst)
+        })
+        .collect();
+
+    // best = (pair_count, all_burst, start_pair_index)
+    let mut best: Option<(usize, bool, usize)> = None;
+    let mut i = 0;
+    while i < pair_ok.len() {
+        if !pair_ok[i].0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut all_burst = true;
+        while i < pair_ok.len() && pair_ok[i].0 {
+            all_burst &= pair_ok[i].1;
+            i += 1;
+        }
+        let len = i - start;
+        let better = match best {
+            None => true,
+            Some((b_len, b_burst, _)) => len > b_len || (len == b_len && all_burst && !b_burst),
+        };
+        if better {
+            best = Some((len, all_burst, start));
+        }
+    }
+
+    let (pairs, all_burst, start) = best?;
+    let frame_count = pairs + 1;
+    if frame_count >= total_frames {
+        return None;
+    }
+    Some(PartialStackHint {
+        frame_count,
+        total_frames,
+        kind: if all_burst {
+            StackCandidateKind::Burst
+        } else {
+            StackCandidateKind::SimilarScene
+        },
+        file_names: order[start..=start + pairs]
+            .iter()
+            .map(|&idx| frames[idx].file_name.trim().to_string())
+            .collect(),
+    })
+}
+
+fn evaluate_sequence_with_gap(
+    frames: &[BurstFrameInput<'_>],
+    precomputed_hires_sims: &HashMap<(String, String), VisualSimilarity>,
+    max_gap_ms: i64,
+    label: &str,
+) -> std::result::Result<String, String> {
+    if frames.len() < 2 {
+        return Err("비교할 프레임 부족".to_string());
+    }
+
+    let ordered_indices = chronological_frame_order(frames);
 
     let mut first_meta_signal: Option<String> = None;
     let mut min_rgb_corr = f32::INFINITY;
@@ -917,41 +1130,12 @@ pub fn evaluate_burst_sequence_candidate(
     let mut pair_count = 0usize;
 
     for pair in ordered_indices.windows(2) {
-        let a = &frames[pair[0]];
-        let b = &frames[pair[1]];
-
-        let meta_signal = detect_tight_burst_pair_metadata(
-            a.file_name,
-            a.exif_capture_iso,
-            a.has_camera_exif,
-            b.file_name,
-            b.exif_capture_iso,
-            b.has_camera_exif,
+        let (meta_signal, sim) = evaluate_stack_pair(
+            &frames[pair[0]],
+            &frames[pair[1]],
+            precomputed_hires_sims,
+            max_gap_ms,
         )?;
-
-        // Use high-res preview similarity when available (winner<->loser pairs); non-winner
-        // adjacent pairs in 3+ frame bursts evaluate against chunk signatures.
-        let sim = precomputed_hires_sims
-            .get(&(a.asset_id.to_string(), b.asset_id.to_string()))
-            .or_else(|| precomputed_hires_sims.get(&(b.asset_id.to_string(), a.asset_id.to_string())))
-            .cloned()
-            .unwrap_or_else(|| compare_signatures(a.sig, b.sig));
-
-        // Reject if adjacent frames are visually identical copies (should be merged, not stacked)
-        if verify_ultra_strict_burst_override(&sim).is_ok() {
-            return None;
-        }
-
-        // Adjacent-frame scene continuity gate
-        if sim.low_variance_warning
-            || sim.aspect_ratio_diff > BURST_STACK_MAX_ASPECT_RATIO_DIFF
-            || sim.rgb_correlation < BURST_STACK_MIN_RGB_CORRELATION
-            || sim.dhash_distance > BURST_STACK_MAX_DHASH_DISTANCE
-            || sim.chroma_mae > BURST_STACK_MAX_CHROMA_MAE
-            || sim.color_mae > BURST_STACK_MAX_COLOR_MAE
-        {
-            return None;
-        }
 
         if first_meta_signal.is_none() {
             first_meta_signal = Some(meta_signal);
@@ -968,9 +1152,10 @@ pub fn evaluate_burst_sequence_candidate(
         pair_count += 1;
     }
 
-    let meta_summary = first_meta_signal?;
-    Some(format!(
-        "연속 촬영(연사) 판별 — {} · 인접 {}쌍 연속 유사(최소 유사도 {:.1}%, 최대 dHash {}/64, 최대 상위2%차 {:.1}%)",
+    let meta_summary = first_meta_signal.ok_or_else(|| "비교할 프레임 부족".to_string())?;
+    Ok(format!(
+        "{} — {} · 인접 {}쌍 연속 유사(최소 유사도 {:.1}%, 최대 dHash {}/64, 최대 상위2%차 {:.1}%)",
+        label,
         meta_summary,
         pair_count,
         min_rgb_corr.clamp(0.0, 1.0) * 100.0,
@@ -1985,6 +2170,84 @@ mod tests {
             evaluate_burst_sequence_candidate(&frames_far_apart, &HashMap::new()).is_none(),
             "shots taken >15s apart must not be classified as burst"
         );
+        // ...but the same 2-minute retake qualifies for the separate similar-scene tier.
+        let (kind, reason) =
+            evaluate_stack_sequence_candidate(&frames_far_apart, &HashMap::new()).unwrap();
+        assert_eq!(kind, StackCandidateKind::SimilarScene);
+        assert!(reason.contains("유사 장면"));
+        // A genuine burst is still classified in the burst tier.
+        let (kind_burst, _) = evaluate_stack_sequence_candidate(&frames_3, &HashMap::new()).unwrap();
+        assert_eq!(kind_burst, StackCandidateKind::Burst);
+        // Beyond 10 minutes neither tier applies and the reject reason names the gap.
+        let frames_too_far = vec![
+            BurstFrameInput {
+                asset_id: "tf-1",
+                file_name: "IMG_6369.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "tf-2",
+                file_name: "IMG_6370.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:12:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig2,
+            },
+        ];
+        let reject = evaluate_stack_sequence_candidate(&frames_too_far, &HashMap::new()).unwrap_err();
+        assert!(reject.contains("초과"), "reject reason should explain the gap: {reject}");
+        // Identical copies are rejected with an explicit reason.
+        let reject_copy =
+            evaluate_stack_sequence_candidate(&frames_identical, &HashMap::new()).unwrap_err();
+        assert!(reject_copy.contains("동일 사본"), "unexpected reason: {reject_copy}");
+
+        // Partial-stack diagnostic: a 15s burst pair plus a third shot 20 minutes later.
+        let frames_partial = vec![
+            BurstFrameInput {
+                asset_id: "pt-1",
+                file_name: "IMG_6369.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "pt-3",
+                file_name: "IMG_6371.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:20:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig3,
+            },
+            BurstFrameInput {
+                asset_id: "pt-2",
+                file_name: "IMG_6370.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:02Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig2,
+            },
+        ];
+        assert!(evaluate_stack_sequence_candidate(&frames_partial, &HashMap::new()).is_err());
+        let hint = find_longest_stackable_subrun(&frames_partial, &HashMap::new(), 3)
+            .expect("contiguous burst pair should be reported");
+        assert_eq!(hint.frame_count, 2);
+        assert_eq!(hint.total_frames, 3);
+        assert_eq!(hint.kind, StackCandidateKind::Burst);
+        assert_eq!(hint.file_names, vec!["IMG_6369.HEIC", "IMG_6370.HEIC"]);
+        // An ineligible extra asset (excluded from frames) still makes the run a strict subset.
+        let two_frames = &frames_partial[..1]
+            .iter()
+            .chain(frames_partial[2..].iter())
+            .map(|f| BurstFrameInput { ..*f })
+            .collect::<Vec<_>>();
+        assert!(find_longest_stackable_subrun(two_frames, &HashMap::new(), 3).is_some());
+        assert!(find_longest_stackable_subrun(two_frames, &HashMap::new(), 2).is_none());
+        // A fully qualifying group is not a partial hint.
+        assert!(find_longest_stackable_subrun(&frames_3, &HashMap::new(), 3).is_none());
 
         // 6. Subtle burst recognized via precomputed high-res preview similarity
         let mut hires_sims = HashMap::new();

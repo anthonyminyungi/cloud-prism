@@ -7264,7 +7264,9 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
         .clone()
         .unwrap();
     assert_eq!(report.summary.ready_groups, 7);
-    assert_eq!(report.summary.held_back_groups, 2);
+    // dup-real-seq-burst is a burst candidate and is no longer double-counted as held back.
+    assert_eq!(report.summary.held_back_groups, 1);
+    assert_eq!(report.summary.burst_candidate_groups, 1);
 
     for ready_id in [
         "dup-same-unique-stem",
@@ -7288,6 +7290,7 @@ async fn test_duplicate_merge_allows_same_unique_stem_and_exif_stripped_time_del
         .find(|e| e.duplicate_id == "dup-real-seq-burst")
         .unwrap();
     assert_eq!(burst_entry.verdict, DuplicateMergeVerdict::HeldBack);
+    assert!(burst_entry.burst_candidate);
     assert!(burst_entry.reason.contains("연번 파일명"));
     assert!(burst_entry.reason.contains("고해상도 초고정밀 미달"));
 

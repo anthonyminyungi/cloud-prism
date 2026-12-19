@@ -18,6 +18,10 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
+/// Bump whenever verification or stack-candidate classification rules change so stale holds are
+/// never carried over into an execution run.
+pub const DUPLICATE_MERGE_POLICY_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DuplicateMergeVerdict {
@@ -101,8 +105,22 @@ pub struct DuplicateMergeGroupEntry {
     pub renamed_from: Option<String>,
     #[serde(default)]
     pub burst_candidate: bool,
+    /// Explanation for the detected stack candidate (burst or similar-scene tier).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub burst_reason: Option<String>,
+    /// Retake tier: adjacent frames within 10 minutes (mutually exclusive with `burst_candidate`).
+    #[serde(default)]
+    pub similar_scene_candidate: bool,
+    /// Diagnostic: why a held image group did not qualify as a stack candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_reject_reason: Option<String>,
+    /// Diagnostic: a contiguous sub-run of a rejected 3+ asset group that would qualify for
+    /// stacking on its own. Informational only; stacking still requires the whole group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_stack_hint: Option<String>,
+    /// Group composition fingerprint; set only for deterministic holds so execution can reuse them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stacked_id: Option<String>,
     #[serde(default)]
@@ -126,6 +144,12 @@ pub struct DuplicateMergeSummary {
     pub pending_burst_groups: u64,
     #[serde(default)]
     pub stacked_groups: u64,
+    #[serde(default)]
+    pub similar_scene_groups: u64,
+    #[serde(default)]
+    pub pending_similar_scene_groups: u64,
+    #[serde(default)]
+    pub partial_stack_possible_groups: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,8 +157,23 @@ pub struct DuplicateMergeReport {
     pub generated_at: String,
     pub immich_url: String,
     pub dry_run: bool,
+    /// Classification policy version; reports from older policies are never reused.
+    #[serde(default)]
+    pub policy_version: u32,
     pub summary: DuplicateMergeSummary,
     pub entries: Vec<DuplicateMergeGroupEntry>,
+}
+
+impl DuplicateMergeGroupEntry {
+    pub fn is_stack_candidate(&self) -> bool {
+        self.burst_candidate || self.similar_scene_candidate
+    }
+
+    /// A predicted candidate whose verified copies are not merged yet must be merged before stacking.
+    pub fn awaits_merge_before_stack(&self) -> bool {
+        self.verdict == DuplicateMergeVerdict::PartialHold
+            && self.resolution == DuplicateMergeResolution::Pending
+    }
 }
 
 impl DuplicateMergeReport {
@@ -150,20 +189,42 @@ impl DuplicateMergeReport {
         let mut burst_candidate_groups = 0u64;
         let mut pending_burst_groups = 0u64;
         let mut stacked_groups = 0u64;
+        let mut similar_scene_groups = 0u64;
+        let mut pending_similar_scene_groups = 0u64;
+        let mut partial_stack_possible_groups = 0u64;
 
         for entry in &self.entries {
+            if entry.partial_stack_hint.is_some()
+                && !entry.is_stack_candidate()
+                && entry.resolution == DuplicateMergeResolution::Pending
+            {
+                partial_stack_possible_groups += 1;
+            }
+            // Stack candidates are classified exclusively as candidates, not as held/partial-hold.
             match entry.verdict {
                 DuplicateMergeVerdict::ReadyToMerge => ready_groups += 1,
-                DuplicateMergeVerdict::PartialHold => partial_hold_groups += 1,
-                DuplicateMergeVerdict::HeldBack => held_back_groups += 1,
+                DuplicateMergeVerdict::PartialHold if !entry.is_stack_candidate() => {
+                    partial_hold_groups += 1
+                }
+                DuplicateMergeVerdict::HeldBack if !entry.is_stack_candidate() => {
+                    held_back_groups += 1
+                }
+                _ => {}
             }
+            let stack_pending = matches!(
+                entry.resolution,
+                DuplicateMergeResolution::Pending | DuplicateMergeResolution::PartiallyMerged
+            ) && !entry.awaits_merge_before_stack();
             if entry.burst_candidate {
                 burst_candidate_groups += 1;
-                if matches!(
-                    entry.resolution,
-                    DuplicateMergeResolution::Pending | DuplicateMergeResolution::PartiallyMerged
-                ) {
+                if stack_pending {
                     pending_burst_groups += 1;
+                }
+            }
+            if entry.similar_scene_candidate {
+                similar_scene_groups += 1;
+                if stack_pending {
+                    pending_similar_scene_groups += 1;
                 }
             }
             match entry.resolution {
@@ -215,6 +276,9 @@ impl DuplicateMergeReport {
             burst_candidate_groups,
             pending_burst_groups,
             stacked_groups,
+            similar_scene_groups,
+            pending_similar_scene_groups,
+            partial_stack_possible_groups,
         };
     }
 }
@@ -752,6 +816,72 @@ mod tests {
         assert_eq!(report.summary.held_back_losers, 1);
     }
 
+    #[test]
+    fn test_burst_candidates_are_not_counted_as_held_back_or_partial_hold() {
+        let base = json!({
+            "generated_at": "2026-01-01T00:00:00Z",
+            "immich_url": "http://localhost:2283",
+            "dry_run": true,
+            "summary": {
+                "total_groups": 0, "ready_groups": 0, "partial_hold_groups": 0,
+                "held_back_groups": 0, "pending_groups": 0, "merged_groups": 0,
+                "dismissed_groups": 0, "trashed_assets": 0, "held_back_losers": 0
+            },
+            "entries": []
+        });
+        let mut report: DuplicateMergeReport = serde_json::from_value(base).unwrap();
+        let mk = |id: &str, verdict: DuplicateMergeVerdict, resolution, burst: bool| {
+            let asset = DuplicateMergeAssetSummary {
+                id: format!("{id}-w"),
+                original_file_name: "IMG_0001.HEIC".to_string(),
+                media_kind: "IMAGE".to_string(),
+                width: None,
+                height: None,
+                file_size: None,
+                capture_time: None,
+                duration_secs: None,
+                is_offline: false,
+                stack_id: None,
+            };
+            DuplicateMergeGroupEntry {
+                duplicate_id: id.to_string(),
+                winner: asset,
+                losers: Vec::new(),
+                verdict,
+                resolution,
+                absorbed_summary: String::new(),
+                reason: String::new(),
+                target_file_name: None,
+                renamed_from: None,
+                burst_candidate: burst,
+                burst_reason: burst.then(|| "연사".to_string()),
+                stacked_id: None,
+                stack_dismiss_failed: false,
+                similar_scene_candidate: false,
+                stack_reject_reason: None,
+                partial_stack_hint: None,
+                fingerprint: None,
+            }
+        };
+        report.entries = vec![
+            mk("held", DuplicateMergeVerdict::HeldBack, DuplicateMergeResolution::Pending, false),
+            mk("burst", DuplicateMergeVerdict::HeldBack, DuplicateMergeResolution::Pending, true),
+            mk("partial", DuplicateMergeVerdict::PartialHold, DuplicateMergeResolution::Pending, false),
+            mk(
+                "partial-burst",
+                DuplicateMergeVerdict::PartialHold,
+                DuplicateMergeResolution::PartiallyMerged,
+                true,
+            ),
+        ];
+        report.recompute_summary();
+        assert_eq!(report.summary.total_groups, 4);
+        assert_eq!(report.summary.held_back_groups, 1);
+        assert_eq!(report.summary.partial_hold_groups, 1);
+        assert_eq!(report.summary.burst_candidate_groups, 2);
+        assert_eq!(report.summary.pending_burst_groups, 2);
+    }
+
     #[tokio::test]
     async fn test_single_stack_action_creates_stack_dismisses_dup_and_rejects_existing_stack() {
         let server = MockServer::start().await;
@@ -863,6 +993,7 @@ mod tests {
             generated_at: "2026-01-01T00:00:00Z".to_string(),
             immich_url: server.uri(),
             dry_run: true,
+            policy_version: DUPLICATE_MERGE_POLICY_VERSION,
             summary: DuplicateMergeSummary::default(),
             entries: vec![DuplicateMergeGroupEntry {
                 duplicate_id: "dup-burst-1".to_string(),
@@ -889,6 +1020,10 @@ mod tests {
                 burst_reason: Some("연속 촬영".to_string()),
                 stacked_id: None,
                 stack_dismiss_failed: false,
+                similar_scene_candidate: false,
+                stack_reject_reason: None,
+                partial_stack_hint: None,
+                fingerprint: None,
             }],
         };
         *state.duplicate_merge_report.write().await = Some(seeded_report);
@@ -976,6 +1111,7 @@ mod tests {
             generated_at: "2026-01-01T00:00:00Z".to_string(),
             immich_url: server.uri(),
             dry_run: true,
+            policy_version: DUPLICATE_MERGE_POLICY_VERSION,
             summary: DuplicateMergeSummary::default(),
             entries: vec![DuplicateMergeGroupEntry {
                 duplicate_id: "dup-partial-dismiss".to_string(),
@@ -1002,6 +1138,10 @@ mod tests {
                 burst_reason: Some("연속 촬영".to_string()),
                 stacked_id: None,
                 stack_dismiss_failed: false,
+                similar_scene_candidate: false,
+                stack_reject_reason: None,
+                partial_stack_hint: None,
+                fingerprint: None,
             }],
         };
         *state.duplicate_merge_report.write().await = Some(seeded);

@@ -3,6 +3,7 @@ use crate::duplicate_merge::{
     load_duplicate_merge_report, save_duplicate_merge_report, stack_verified_duplicate_group,
     DuplicateMergeAssetSummary, DuplicateMergeGroupEntry, DuplicateMergeLoserEntry,
     DuplicateMergeReport, DuplicateMergeResolution, DuplicateMergeSummary, DuplicateMergeVerdict,
+    DUPLICATE_MERGE_POLICY_VERSION,
 };
 use crate::immich_db::{ImmichDbClient, ImmichDbRenameError, ImmichFilenameUpdater};
 use crate::limiter::RateLimiter;
@@ -16,10 +17,10 @@ use crate::targets::immich::{
 };
 use crate::visual::{
     decode_high_res_image_signature, decode_image_signature,
-    detect_burst_metadata_mismatch_with_exif, evaluate_burst_sequence_candidate,
-    verify_pair_high_res_preview, verify_ultra_strict_burst_override, verify_visual_duplicate_pair,
+    detect_burst_metadata_mismatch_with_exif, evaluate_stack_sequence_candidate,
+    find_longest_stackable_subrun, verify_ultra_strict_burst_override, verify_visual_duplicate_pair,
     verify_visual_duplicate_video_pair, BurstFrameInput, HighResPreviewOutcome, ImageSignature,
-    VisualSimilarity,
+    StackCandidateKind, VisualSimilarity,
 };
 use anyhow::{anyhow, Result};
 use futures::stream::{self, StreamExt};
@@ -30,6 +31,141 @@ use std::sync::Arc;
 
 const DUP_MERGE_VERIFY_CHUNK_SIZE: usize = 8;
 const DUP_MERGE_VERIFY_CONCURRENCY: usize = 4;
+const DUP_MERGE_HIRES_RETRY_DELAY_MS: u64 = 500;
+
+/// Per-asset 2nd-pass high-res (`size=preview`) signature, fetched once per chunk and shared by
+/// every pair that needs it (a winner is no longer re-downloaded for each of its losers).
+enum HiresSig {
+    Ready(ImageSignature),
+    Unavailable,
+    Error(String),
+}
+
+/// Fetches and decodes one asset's high-res preview, retrying once on transient
+/// server/network/decode errors. HTTP 404/400/422 (`Ok(None)`) is a genuine unavailability.
+async fn fetch_hires_signature(immich_target: &ImmichTarget, asset_id: &str) -> HiresSig {
+    let mut last = HiresSig::Error(String::new());
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(DUP_MERGE_HIRES_RETRY_DELAY_MS))
+                .await;
+        }
+        last = match immich_target.fetch_preview_bytes(asset_id).await {
+            Ok(None) => return HiresSig::Unavailable,
+            Ok(Some((bytes, _))) => {
+                match tokio::task::spawn_blocking(move || decode_high_res_image_signature(&bytes))
+                    .await
+                {
+                    Ok(Some(sig)) => return HiresSig::Ready(sig),
+                    _ => HiresSig::Error(
+                        "고해상도 프리뷰 이미지 디코딩 실패(Fail-Closed)".to_string(),
+                    ),
+                }
+            }
+            Err(err) => HiresSig::Error(format!("고해상도 프리뷰 조회 오류(Fail-Closed): {}", err)),
+        };
+    }
+    last
+}
+
+/// Resolves the 2nd-pass outcome for a pair from chunk signatures that are already high-res, or
+/// from the per-chunk high-res cache. A missing cache entry fails closed as a transient error.
+fn resolve_hires_outcome(
+    winner_id: &str,
+    loser_id: &str,
+    chunk_sigs: &HashMap<String, (Option<ImageSignature>, bool, bool)>,
+    hires_cache: &HashMap<String, HiresSig>,
+) -> HighResPreviewOutcome {
+    fn lookup<'a>(
+        id: &str,
+        chunk_sigs: &'a HashMap<String, (Option<ImageSignature>, bool, bool)>,
+        hires_cache: &'a HashMap<String, HiresSig>,
+    ) -> std::result::Result<&'a ImageSignature, HighResPreviewOutcome> {
+        if let Some((Some(sig), true, _)) = chunk_sigs.get(id) {
+            return Ok(sig);
+        }
+        match hires_cache.get(id) {
+            Some(HiresSig::Ready(sig)) => Ok(sig),
+            Some(HiresSig::Unavailable) => Err(HighResPreviewOutcome::PreviewUnavailable),
+            Some(HiresSig::Error(msg)) => Err(HighResPreviewOutcome::TransientError(msg.clone())),
+            None => Err(HighResPreviewOutcome::TransientError(
+                "고해상도 프리뷰 미조회(Fail-Closed)".to_string(),
+            )),
+        }
+    }
+    let hi_w = match lookup(winner_id, chunk_sigs, hires_cache) {
+        Ok(sig) => sig,
+        Err(outcome) => return outcome,
+    };
+    let hi_l = match lookup(loser_id, chunk_sigs, hires_cache) {
+        Ok(sig) => sig,
+        Err(outcome) => return outcome,
+    };
+    match verify_visual_duplicate_pair(hi_w, hi_l) {
+        Ok(sim) => HighResPreviewOutcome::Passed(sim),
+        Err((sim, reason)) => HighResPreviewOutcome::Rejected(sim, reason),
+    }
+}
+
+/// Asset IDs whose high-res preview the 2nd pass will need in this chunk: image pairs that pass
+/// the 1st-pass thumbnail check but were not both already inspected at high resolution.
+fn plan_hires_prefetch(
+    chunk: &[Box<DuplicateMergePlan>],
+    chunk_sigs: &HashMap<String, (Option<ImageSignature>, bool, bool)>,
+) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let sig_of = |id: &str| chunk_sigs.get(id).map(|(s, hi, un)| (s.as_ref(), *hi, *un));
+    for p in chunk {
+        if p.winner.is_offline || normalized_asset_media_kind(&p.winner) != "IMAGE" {
+            continue;
+        }
+        let Some((Some(w_sig), w_hi, w_un)) = sig_of(&p.winner.id) else {
+            continue;
+        };
+        for loser in &p.losers {
+            if normalized_asset_media_kind(loser) != "IMAGE" || asset_stack_id(loser).is_some() {
+                continue;
+            }
+            let Some((Some(l_sig), l_hi, l_un)) = sig_of(&loser.id) else {
+                continue;
+            };
+            if (w_hi && l_hi) || w_un || l_un || verify_visual_duplicate_pair(w_sig, l_sig).is_err() {
+                continue;
+            }
+            for (id, already_hi) in [(&p.winner.id, w_hi), (&loser.id, l_hi)] {
+                if !already_hi && seen.insert(id.clone()) {
+                    ids.push(id.clone());
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Stable fingerprint of a duplicate group's composition (winner + every asset's identity, content
+/// checksum, and state). Any asset change, addition, removal, or winner flip changes the value.
+fn duplicate_plan_fingerprint(plan: &DuplicateMergePlan) -> String {
+    let mut assets: Vec<&ImmichDuplicateAssetDto> = std::iter::once(&plan.winner)
+        .chain(plan.losers.iter())
+        .collect();
+    assets.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut parts: Vec<String> = Vec::with_capacity(assets.len() + 1);
+    parts.push(format!("w={}", plan.winner.id.trim()));
+    for a in assets {
+        parts.push(format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            a.id.trim(),
+            a.checksum.as_deref().unwrap_or(""),
+            a.is_offline,
+            asset_stack_id(a).unwrap_or(""),
+            normalized_asset_media_kind(a),
+            a.file_modified_at.as_deref().unwrap_or(""),
+            a.original_file_name.trim()
+        ));
+    }
+    parts.join(";")
+}
 
 fn should_prefer_preview_for_asset(asset: &ImmichDuplicateAssetDto) -> bool {
     if normalized_asset_media_kind(asset) != "IMAGE" {
@@ -471,6 +607,7 @@ async fn persist_duplicate_merge_report(
         generated_at: chrono::Utc::now().to_rfc3339(),
         immich_url: config.immich_url.clone(),
         dry_run,
+        policy_version: DUPLICATE_MERGE_POLICY_VERSION,
         summary: DuplicateMergeSummary::default(),
         entries: report_entries,
     };
@@ -536,26 +673,43 @@ pub async fn run_merge_immich_duplicates_with_updater(
         .await
 }
 
-fn classify_group_burst_candidate(
+/// Outcome of classifying a held image group as a non-destructive stack candidate.
+#[derive(Debug, Default)]
+struct StackClassification {
+    burst: bool,
+    similar_scene: bool,
+    reason: Option<String>,
+    reject_reason: Option<String>,
+    partial_stack_hint: Option<String>,
+}
+
+impl StackClassification {
+    fn rejected(reason: impl Into<String>) -> Self {
+        Self {
+            reject_reason: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    fn apply_to(self, entry: &mut DuplicateMergeGroupEntry) {
+        entry.burst_candidate = self.burst;
+        entry.similar_scene_candidate = self.similar_scene;
+        entry.burst_reason = self.reason;
+        entry.stack_reject_reason = self.reject_reason;
+        entry.partial_stack_hint = self.partial_stack_hint;
+    }
+}
+
+/// Stacking is reversible, so unlike merge it does not fail closed on missing/erroring high-res
+/// previews: pairs without a high-res similarity are evaluated on the chunk (thumbnail) signatures.
+fn classify_group_stack_candidate(
     winner: &ImmichDuplicateAssetDto,
     remaining_losers: &[&ImmichDuplicateAssetDto],
     chunk_sigs: &HashMap<String, (Option<ImageSignature>, bool, bool)>,
     hires_pair_sims: &HashMap<(String, String), VisualSimilarity>,
-    hires_uncertain_losers: &HashSet<String>,
-) -> (bool, Option<String>) {
-    if winner.is_offline
-        || normalized_asset_media_kind(winner) != "IMAGE"
-        || asset_stack_id(winner).is_some()
-        || remaining_losers.is_empty()
-    {
-        return (false, None);
-    }
-
-    if remaining_losers
-        .iter()
-        .any(|l| hires_uncertain_losers.contains(&l.id))
-    {
-        return (false, None);
+) -> StackClassification {
+    if remaining_losers.is_empty() {
+        return StackClassification::default();
     }
 
     struct BurstFrameRecord<'a> {
@@ -566,37 +720,46 @@ fn classify_group_burst_candidate(
         sig: &'a ImageSignature,
     }
 
-    let mut frame_records: Vec<BurstFrameRecord<'_>> =
-        Vec::with_capacity(1 + remaining_losers.len());
-
-    let Some(w_sig) = chunk_sigs.get(&winner.id).and_then(|(s, _, _)| s.as_ref()) else {
-        return (false, None);
-    };
-    frame_records.push(BurstFrameRecord {
-        asset: winner,
-        exif_iso: asset_exif_capture_iso(winner),
-        fallback_iso: asset_capture_iso(winner),
-        has_camera_exif: has_camera_exif(winner),
-        sig: w_sig,
-    });
-
-    for &loser in remaining_losers {
-        if loser.is_offline
-            || normalized_asset_media_kind(loser) != "IMAGE"
-            || asset_stack_id(loser).is_some()
-        {
-            return (false, None);
-        }
-        let Some(l_sig) = chunk_sigs.get(&loser.id).and_then(|(s, _, _)| s.as_ref()) else {
-            return (false, None);
+    // Ineligible assets block the whole-group candidate but are only excluded (not fatal) for
+    // the diagnostic partial-stack hint.
+    let total_frames = 1 + remaining_losers.len();
+    let mut ineligible_reason: Option<String> = None;
+    let mut frame_records: Vec<BurstFrameRecord<'_>> = Vec::with_capacity(total_frames);
+    for (idx, asset) in std::iter::once(winner)
+        .chain(remaining_losers.iter().copied())
+        .enumerate()
+    {
+        let role = if idx == 0 { "대표 자산" } else { "자산" };
+        let blocked = if asset.is_offline {
+            Some("오프라인(손상)")
+        } else if normalized_asset_media_kind(asset) != "IMAGE" {
+            Some("이미지가 아님")
+        } else if asset_stack_id(asset).is_some() {
+            Some("기존 Immich 스택 소속")
+        } else {
+            None
         };
-        frame_records.push(BurstFrameRecord {
-            asset: loser,
-            exif_iso: asset_exif_capture_iso(loser),
-            fallback_iso: asset_capture_iso(loser),
-            has_camera_exif: has_camera_exif(loser),
-            sig: l_sig,
-        });
+        let sig = chunk_sigs.get(&asset.id).and_then(|(s, _, _)| s.as_ref());
+        let blocked = blocked.or(if sig.is_none() { Some("썸네일 없음") } else { None });
+        match (blocked, sig) {
+            (None, Some(sig)) => frame_records.push(BurstFrameRecord {
+                asset,
+                exif_iso: asset_exif_capture_iso(asset),
+                fallback_iso: asset_capture_iso(asset),
+                has_camera_exif: has_camera_exif(asset),
+                sig,
+            }),
+            (blocked, _) => {
+                if ineligible_reason.is_none() {
+                    ineligible_reason = Some(format!(
+                        "{} {} ({})",
+                        role,
+                        blocked.unwrap_or("썸네일 없음"),
+                        asset.original_file_name
+                    ));
+                }
+            }
+        }
     }
 
     let frames: Vec<BurstFrameInput<'_>> = frame_records
@@ -611,9 +774,38 @@ fn classify_group_burst_candidate(
         })
         .collect();
 
-    match evaluate_burst_sequence_candidate(&frames, hires_pair_sims) {
-        Some(reason) => (true, Some(reason)),
-        None => (false, None),
+    let whole_group = match ineligible_reason {
+        Some(reason) => Err(reason),
+        None => evaluate_stack_sequence_candidate(&frames, hires_pair_sims),
+    };
+    match whole_group {
+        Ok((kind, reason)) => StackClassification {
+            burst: kind == StackCandidateKind::Burst,
+            similar_scene: kind == StackCandidateKind::SimilarScene,
+            reason: Some(reason),
+            ..StackClassification::default()
+        },
+        Err(reject) => {
+            let mut out = StackClassification::rejected(reject);
+            if total_frames >= 3 {
+                out.partial_stack_hint =
+                    find_longest_stackable_subrun(&frames, hires_pair_sims, total_frames).map(
+                        |hint| {
+                            format!(
+                                "부분 스택 가능 {}/{}장 ({}): {}",
+                                hint.frame_count,
+                                hint.total_frames,
+                                match hint.kind {
+                                    StackCandidateKind::Burst => "연사",
+                                    StackCandidateKind::SimilarScene => "유사 장면",
+                                },
+                                hint.file_names.join(", ")
+                            )
+                        },
+                    );
+            }
+            out
+        }
     }
 }
 
@@ -641,6 +833,7 @@ async fn run_merge_immich_duplicates_core(
             generated_at: chrono::Utc::now().to_rfc3339(),
             immich_url: config.immich_url.clone(),
             dry_run,
+            policy_version: DUPLICATE_MERGE_POLICY_VERSION,
             summary: DuplicateMergeSummary::default(),
             entries: Vec::new(),
         };
@@ -683,7 +876,70 @@ async fn run_merge_immich_duplicates_core(
         )
         .await;
 
-    let all_albums = immich_target.list_all_albums().await?;
+    // Execution reuses deterministic holds / stack candidates from the latest same-policy report
+    // when the group's composition fingerprint is unchanged, skipping thumbnail and high-res
+    // re-verification. Ready/partial-hold groups are always re-verified before any trash move.
+    let mut carried_entries: Vec<DuplicateMergeGroupEntry> = Vec::new();
+    if !dry_run {
+        let prior = {
+            let in_mem = state.duplicate_merge_report.read().await.clone();
+            in_mem.or_else(|| load_duplicate_merge_report(&config.duplicate_merge_report_path()))
+        };
+        let carry_map: HashMap<String, DuplicateMergeGroupEntry> = prior
+            .filter(|r| {
+                r.policy_version == DUPLICATE_MERGE_POLICY_VERSION
+                    && normalize_immich_url_key(&r.immich_url)
+                        == normalize_immich_url_key(&config.immich_url)
+            })
+            .map(|r| {
+                r.entries
+                    .into_iter()
+                    .filter(|e| {
+                        e.verdict == DuplicateMergeVerdict::HeldBack
+                            && e.resolution == DuplicateMergeResolution::Pending
+                            && e.fingerprint.is_some()
+                    })
+                    .map(|e| (e.duplicate_id.trim().to_string(), e))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !carry_map.is_empty() {
+            plans.retain(|p| {
+                let Some(prev) = carry_map.get(p.duplicate_id.trim()) else {
+                    return true;
+                };
+                if prev.fingerprint.as_deref() != Some(duplicate_plan_fingerprint(p).as_str()) {
+                    return true;
+                }
+                carried_entries.push(prev.clone());
+                false
+            });
+        }
+        if !carried_entries.is_empty() {
+            state
+                .processed_files
+                .fetch_add(carried_entries.len() as u64, Ordering::SeqCst);
+            state
+                .emit_event(
+                    "repair",
+                    JobState::Syncing,
+                    None,
+                    format!(
+                        "[{}] 구성이 변하지 않은 보류·스택 후보 {}그룹은 직전 리포트 판정을 이월하고, 나머지 {}그룹만 검증합니다.",
+                        mode_tag,
+                        carried_entries.len(),
+                        plans.len()
+                    ),
+                )
+                .await;
+        }
+    }
+
+    let all_albums = if plans.is_empty() {
+        Vec::new()
+    } else {
+        immich_target.list_all_albums().await?
+    };
     let has_non_empty_albums = !all_albums.is_empty();
     let mut album_map: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut albums_preloaded = !has_non_empty_albums;
@@ -728,12 +984,15 @@ async fn run_merge_immich_duplicates_core(
         albums_preloaded = all_ok;
     }
 
-    let total_plans = plans.len() as u64;
+    let total_plans = (plans.len() + carried_entries.len()) as u64;
     let mut merged_groups = 0u64;
     let mut trashed_assets = 0u64;
-    let mut skipped_visual_groups = 0u64;
-    let mut skipped_visual_losers = 0u64;
-    let mut report_entries: Vec<DuplicateMergeGroupEntry> = Vec::with_capacity(plans.len());
+    let mut skipped_visual_groups = carried_entries.len() as u64;
+    let mut skipped_visual_losers: u64 =
+        carried_entries.iter().map(|e| e.losers.len() as u64).sum();
+    let mut report_entries: Vec<DuplicateMergeGroupEntry> =
+        Vec::with_capacity(plans.len() + carried_entries.len());
+    report_entries.append(&mut carried_entries);
 
     // Process in bounded chunks so decoded image signatures (~22 KB each) are dropped immediately
     // after each chunk instead of accumulating in RAM across thousands of duplicate groups.
@@ -785,6 +1044,21 @@ async fn run_merge_immich_duplicates_core(
                 .collect()
                 .await;
 
+        // Prefetch each needed high-res preview once, concurrently, instead of downloading both
+        // previews sequentially for every winner/loser pair inside the per-group loop.
+        let hires_cache: HashMap<String, HiresSig> =
+            stream::iter(plan_hires_prefetch(&chunk, &chunk_sigs))
+                .map(|aid| {
+                    let target = Arc::clone(&immich_target);
+                    async move {
+                        let sig = fetch_hires_signature(&target, &aid).await;
+                        (aid, sig)
+                    }
+                })
+                .buffer_unordered(DUP_MERGE_VERIFY_CONCURRENCY)
+                .collect()
+                .await;
+
         for initial_plan in chunk {
             if state.is_stopping() {
                 break;
@@ -806,7 +1080,9 @@ async fn run_merge_immich_duplicates_core(
                 Vec::with_capacity(initial_plan.losers.len());
             let mut hold_reasons: Vec<String> = Vec::new();
             let mut hires_pair_sims: HashMap<(String, String), VisualSimilarity> = HashMap::new();
-            let mut hires_uncertain_losers: HashSet<String> = HashSet::new();
+            // Holds caused by transient fetch/decode failures are never fingerprinted for reuse.
+            let mut had_transient_hold = false;
+            let plan_fingerprint = duplicate_plan_fingerprint(&initial_plan);
 
             if initial_plan.winner.is_offline {
                 skipped_visual_groups += 1;
@@ -829,6 +1105,10 @@ async fn run_merge_immich_duplicates_core(
                     burst_reason: None,
                     stacked_id: None,
                     stack_dismiss_failed: false,
+                    similar_scene_candidate: false,
+                    stack_reject_reason: None,
+                    partial_stack_hint: None,
+                    fingerprint: Some(plan_fingerprint.clone()),
                 });
                 state
                     .emit_warn(
@@ -867,6 +1147,10 @@ async fn run_merge_immich_duplicates_core(
                         burst_reason: None,
                         stacked_id: None,
                         stack_dismiss_failed: false,
+                        similar_scene_candidate: false,
+                        stack_reject_reason: None,
+                        partial_stack_hint: None,
+                        fingerprint: None,
                     });
                     state
                         .emit_warn(
@@ -957,12 +1241,12 @@ async fn run_merge_immich_duplicates_core(
                                 } else if winner_preview_unavail || loser_preview_unavail {
                                     HighResPreviewOutcome::PreviewUnavailable
                                 } else {
-                                    verify_pair_high_res_preview(
-                                        &immich_target,
+                                    resolve_hires_outcome(
                                         &initial_plan.winner.id,
                                         &loser.id,
+                                        &chunk_sigs,
+                                        &hires_cache,
                                     )
-                                    .await
                                 };
 
                                 match hi_outcome {
@@ -1005,7 +1289,7 @@ async fn run_merge_immich_duplicates_core(
                                             .await;
                                     }
                                     HighResPreviewOutcome::TransientError(err_msg) => {
-                                        hires_uncertain_losers.insert(loser.id.clone());
+                                        had_transient_hold = true;
                                         skipped_visual_losers += 1;
                                         let reason = match burst_reason_opt {
                                             Some(b_reason) => format!("{} · {}", b_reason, err_msg),
@@ -1100,9 +1384,8 @@ async fn run_merge_immich_duplicates_core(
                                     }
                                     HighResPreviewOutcome::PreviewUnavailable => {
                                         if let Some(b_reason) = burst_reason_opt {
-                                            // Fail-closed: never override burst metadata or auto-classify as burst
-                                            // using only a 250px thumbnail when high-res preview is unavailable.
-                                            hires_uncertain_losers.insert(loser.id.clone());
+                                            // Fail-closed: never override burst metadata using only a
+                                            // 250px thumbnail when high-res preview is unavailable.
                                             skipped_visual_losers += 1;
                                             let reason = format!(
                                                 "{} (고해상도 프리뷰 미제공으로 보류 유지)",
@@ -1175,6 +1458,7 @@ async fn run_merge_immich_duplicates_core(
                             }
                         },
                         None => {
+                            had_transient_hold = true;
                             skipped_visual_losers += 1;
                             let reason = match burst_reason_opt {
                                 Some(b_reason) => format!(
@@ -1232,6 +1516,9 @@ async fn run_merge_immich_duplicates_core(
                     }
 
                     let loser_sig = chunk_sigs.get(&loser.id).and_then(|(s, _, _)| s.as_ref());
+                    if winner_sig.is_none() || loser_sig.is_none() {
+                        had_transient_hold = true;
+                    }
                     let loser_duration = parse_immich_duration_secs(loser.duration.as_deref());
                     match verify_visual_duplicate_video_pair(
                         winner_sig,
@@ -1282,25 +1569,24 @@ async fn run_merge_immich_duplicates_core(
 
             if verified_losers.is_empty() {
                 skipped_visual_groups += 1;
-                let (burst_candidate, burst_reason) = if winner_kind == "IMAGE" {
+                let classification = if winner_kind == "IMAGE" {
                     let loser_refs: Vec<&ImmichDuplicateAssetDto> =
                         initial_plan.losers.iter().collect();
-                    classify_group_burst_candidate(
+                    classify_group_stack_candidate(
                         &initial_plan.winner,
                         &loser_refs,
                         &chunk_sigs,
                         &hires_pair_sims,
-                        &hires_uncertain_losers,
                     )
                 } else {
-                    (false, None)
+                    StackClassification::default()
                 };
                 let summary_reason = if hold_reasons.is_empty() {
                     "시각·비율·텍스트 보호 가드로 자동 병합 보류".to_string()
                 } else {
                     hold_reasons.join(" / ")
                 };
-                report_entries.push(DuplicateMergeGroupEntry {
+                let mut entry = DuplicateMergeGroupEntry {
                     duplicate_id: initial_plan.duplicate_id.clone(),
                     winner: DuplicateMergeAssetSummary::from_dto(&initial_plan.winner),
                     losers: loser_reports,
@@ -1310,11 +1596,17 @@ async fn run_merge_immich_duplicates_core(
                     reason: summary_reason,
                     target_file_name: None,
                     renamed_from: None,
-                    burst_candidate,
-                    burst_reason,
+                    burst_candidate: false,
+                    burst_reason: None,
                     stacked_id: None,
                     stack_dismiss_failed: false,
-                });
+                    similar_scene_candidate: false,
+                    stack_reject_reason: None,
+                    partial_stack_hint: None,
+                    fingerprint: (!had_transient_hold).then(|| plan_fingerprint.clone()),
+                };
+                classification.apply_to(&mut entry);
+                report_entries.push(entry);
                 state.processed_files.fetch_add(1, Ordering::SeqCst);
                 continue;
             }
@@ -1359,6 +1651,10 @@ async fn run_merge_immich_duplicates_core(
                             burst_reason: None,
                             stacked_id: None,
                             stack_dismiss_failed: false,
+                            similar_scene_candidate: false,
+                            stack_reject_reason: None,
+                            partial_stack_hint: None,
+                            fingerprint: None,
                         });
                         state.processed_files.fetch_add(1, Ordering::SeqCst);
                         continue;
@@ -1406,6 +1702,10 @@ async fn run_merge_immich_duplicates_core(
                             burst_reason: None,
                             stacked_id: None,
                             stack_dismiss_failed: false,
+                            similar_scene_candidate: false,
+                            stack_reject_reason: None,
+                            partial_stack_hint: None,
+                            fingerprint: None,
                         });
                         state
                             .emit_error(
@@ -1468,6 +1768,10 @@ async fn run_merge_immich_duplicates_core(
                         burst_reason: None,
                         stacked_id: None,
                         stack_dismiss_failed: false,
+                        similar_scene_candidate: false,
+                        stack_reject_reason: None,
+                        partial_stack_hint: None,
+                        fingerprint: None,
                     });
                     state
                         .emit_error(
@@ -1503,6 +1807,19 @@ async fn run_merge_immich_duplicates_core(
                 .map(|l| l.original_file_name.as_str())
                 .collect();
 
+            // Classify remaining held frames once; Dry-Run shows it as a predicted (post-merge)
+            // candidate, execution applies it after the verified copies are trashed.
+            let partial_classification = if had_partial_hold
+                && winner_kind == "IMAGE"
+                && !remaining_held_losers.is_empty()
+            {
+                let rem_refs: Vec<&ImmichDuplicateAssetDto> =
+                    remaining_held_losers.iter().collect();
+                classify_group_stack_candidate(&plan.winner, &rem_refs, &chunk_sigs, &hires_pair_sims)
+            } else {
+                StackClassification::default()
+            };
+
             if dry_run {
                 merged_groups += 1;
                 trashed_assets += plan.loser_ids.len() as u64;
@@ -1536,7 +1853,14 @@ async fn run_merge_immich_duplicates_core(
                     burst_reason: None,
                     stacked_id: None,
                     stack_dismiss_failed: false,
+                    similar_scene_candidate: false,
+                    stack_reject_reason: None,
+                    partial_stack_hint: None,
+                    fingerprint: None,
                 });
+                if let Some(last) = report_entries.last_mut() {
+                    partial_classification.apply_to(last);
+                }
                 state.processed_files.fetch_add(1, Ordering::SeqCst);
                 state
                     .emit_progress_throttled(
@@ -1591,6 +1915,10 @@ async fn run_merge_immich_duplicates_core(
                         burst_reason: None,
                         stacked_id: None,
                         stack_dismiss_failed: false,
+                        similar_scene_candidate: false,
+                        stack_reject_reason: None,
+                        partial_stack_hint: None,
+                        fingerprint: None,
                     });
                     state
                         .emit_error(
@@ -1668,21 +1996,7 @@ async fn run_merge_immich_duplicates_core(
                 (None, None)
             };
             let winner_display_name = winner_summary.original_file_name.clone();
-            let (burst_candidate, burst_reason) =
-                if had_partial_hold && winner_kind == "IMAGE" && !remaining_held_losers.is_empty() {
-                    let rem_refs: Vec<&ImmichDuplicateAssetDto> =
-                        remaining_held_losers.iter().collect();
-                    classify_group_burst_candidate(
-                        &plan.winner,
-                        &rem_refs,
-                        &chunk_sigs,
-                        &hires_pair_sims,
-                        &hires_uncertain_losers,
-                    )
-                } else {
-                    (false, None)
-                };
-            report_entries.push(DuplicateMergeGroupEntry {
+            let mut done_entry = DuplicateMergeGroupEntry {
                 duplicate_id: plan.duplicate_id.clone(),
                 winner: winner_summary,
                 losers: loser_reports,
@@ -1692,11 +2006,17 @@ async fn run_merge_immich_duplicates_core(
                 reason: done_reason,
                 target_file_name,
                 renamed_from,
-                burst_candidate,
-                burst_reason,
+                burst_candidate: false,
+                burst_reason: None,
                 stacked_id: None,
                 stack_dismiss_failed: false,
-            });
+                similar_scene_candidate: false,
+                stack_reject_reason: None,
+                partial_stack_hint: None,
+                fingerprint: None,
+            };
+            partial_classification.apply_to(&mut done_entry);
+            report_entries.push(done_entry);
             state.processed_files.fetch_add(1, Ordering::SeqCst);
             state
                 .emit_progress_throttled(
@@ -1721,6 +2041,19 @@ async fn run_merge_immich_duplicates_core(
     let stopped_early = state.is_stopping();
     let processed_count = report_entries.len() as u64;
     let burst_candidate_groups = report_entries.iter().filter(|e| e.burst_candidate).count() as u64;
+    let similar_scene_groups =
+        report_entries.iter().filter(|e| e.similar_scene_candidate).count() as u64;
+    let partial_stack_possible_groups = report_entries
+        .iter()
+        .filter(|e| e.partial_stack_hint.is_some() && !e.is_stack_candidate())
+        .count() as u64;
+    // Stack-candidate groups are reported separately from protective-guard holds.
+    let (burst_held_groups, burst_held_losers) = report_entries
+        .iter()
+        .filter(|e| e.is_stack_candidate() && e.verdict == DuplicateMergeVerdict::HeldBack)
+        .fold((0u64, 0u64), |(g, l), e| (g + 1, l + e.losers.len() as u64));
+    let skipped_visual_groups = skipped_visual_groups.saturating_sub(burst_held_groups);
+    let skipped_visual_losers = skipped_visual_losers.saturating_sub(burst_held_losers);
 
     // Do not overwrite an existing completed Dry-Run report if stopped early during Dry-Run.
     let should_persist_report = !stopped_early || (!dry_run && !report_entries.is_empty());
@@ -1728,11 +2061,19 @@ async fn run_merge_immich_duplicates_core(
         persist_duplicate_merge_report(&state, &config, mode_tag, dry_run, report_entries).await;
     }
 
-    let burst_suffix = if burst_candidate_groups > 0 {
-        format!(" · 연사 후보 {}그룹", burst_candidate_groups)
-    } else {
-        String::new()
-    };
+    let mut burst_suffix = String::new();
+    if burst_candidate_groups > 0 {
+        burst_suffix.push_str(&format!(" · 연사 후보 {}그룹", burst_candidate_groups));
+    }
+    if similar_scene_groups > 0 {
+        burst_suffix.push_str(&format!(" · 유사 장면 후보 {}그룹", similar_scene_groups));
+    }
+    if partial_stack_possible_groups > 0 {
+        burst_suffix.push_str(&format!(
+            " · 부분 스택 가능 {}그룹(진단)",
+            partial_stack_possible_groups
+        ));
+    }
 
     let finish_msg = if stopped_early {
         format!(
@@ -1826,6 +2167,7 @@ pub async fn run_stack_immich_bursts_with_limit(
         generated_at: chrono::Utc::now().to_rfc3339(),
         immich_url: config.immich_url.clone(),
         dry_run,
+        policy_version: DUPLICATE_MERGE_POLICY_VERSION,
         summary: DuplicateMergeSummary::default(),
         entries: Vec::new(),
     });
@@ -1849,7 +2191,10 @@ pub async fn run_stack_immich_bursts_with_limit(
         .iter()
         .enumerate()
         .filter(|(_, e)| {
+            // Bulk stacking covers only the burst tier; similar-scene candidates are stacked
+            // individually. Predicted partial-hold candidates must be merged first.
             e.burst_candidate
+                && !e.awaits_merge_before_stack()
                 && matches!(
                     e.resolution,
                     DuplicateMergeResolution::Pending | DuplicateMergeResolution::PartiallyMerged
@@ -2318,7 +2663,257 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_hires_transient_error_fails_closed_for_burst_classification() {
+    async fn test_execution_reuses_unchanged_dry_run_holds_and_reverifies_changed_groups() {
+        use image::{ImageFormat, Rgb, RgbImage};
+        use serde_json::json;
+        use std::io::Cursor;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn encode_png(img: &RgbImage) -> Vec<u8> {
+            let mut buf = Vec::new();
+            img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+                .unwrap();
+            buf
+        }
+        let mut base = RgbImage::new(160, 120);
+        for (x, y, p) in base.enumerate_pixels_mut() {
+            *p = Rgb([
+                ((x * 7 + y * 3) % 256) as u8,
+                ((x * 3 + y * 11) % 256) as u8,
+                (((x ^ y) * 13) % 256) as u8,
+            ]);
+        }
+        let mut shifted = RgbImage::new(160, 120);
+        let mut inverted = RgbImage::new(160, 120);
+        for (x, y, p) in base.enumerate_pixels() {
+            shifted.put_pixel(x, y, *base.get_pixel((x + 3) % 160, y));
+            inverted.put_pixel(x, y, Rgb([255 - p[0], 255 - p[1], 255 - p[2]]));
+        }
+
+        let asset = |id: &str, name: &str, size: i64, ts: &str, checksum: &str| {
+            json!({
+                "id": id,
+                "originalFileName": name,
+                "type": "IMAGE",
+                "checksum": checksum,
+                "exifInfo": {
+                    "make": "Apple",
+                    "exifImageWidth": 4000,
+                    "exifImageHeight": 3000,
+                    "fileSizeInByte": size,
+                    "dateTimeOriginal": ts
+                }
+            })
+        };
+        let payload = |u_loser_checksum: &str| {
+            json!([
+                {
+                    "duplicateId": "dup-burst",
+                    "assets": [
+                        asset("b-loser", "IMG_6369.HEIC", 2_000_000, "2025-05-01T10:00:00Z", "c1"),
+                        asset("b-winner", "IMG_6370.DNG", 15_000_000, "2025-05-01T10:00:02Z", "c2")
+                    ]
+                },
+                {
+                    "duplicateId": "dup-unrelated",
+                    "assets": [
+                        asset("u-winner", "scene_a.jpg", 3_000_000, "2025-05-03T12:00:00Z", "c3"),
+                        asset("u-loser", "scene_b.jpg", 2_500_000, "2025-05-03T12:00:02Z", u_loser_checksum)
+                    ]
+                }
+            ])
+        };
+
+        let server = MockServer::start().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = CheckpointDB::connect(":memory:").await.unwrap();
+        let cfg = AppConfig {
+            db_path: tmp.path().join("reuse.db").to_str().unwrap().to_string(),
+            immich_url: server.uri(),
+            immich_api_key: "test-key".to_string(),
+            rate_limit_rps: 200.0,
+            ..Default::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+
+        async fn mount_base(server: &MockServer, dups: serde_json::Value) {
+            Mock::given(method("GET"))
+                .and(path("/api/duplicates"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(dups))
+                .mount(server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/api/albums"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+                .mount(server)
+                .await;
+        }
+
+        mount_base(&server, payload("c4")).await;
+        for (id, img) in [
+            ("b-winner", &base),
+            ("b-loser", &shifted),
+            ("u-winner", &base),
+            ("u-loser", &inverted),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/assets/{}/thumbnail", id)))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "image/png")
+                        .set_body_bytes(encode_png(img)),
+                )
+                .mount(&server)
+                .await;
+        }
+
+        // 1. Dry-run: both groups are deterministic holds and get fingerprints.
+        run_merge_immich_duplicates(state.clone(), cfg.clone(), true)
+            .await
+            .unwrap();
+        let dry = state.duplicate_merge_report.read().await.clone().unwrap();
+        assert_eq!(dry.policy_version, DUPLICATE_MERGE_POLICY_VERSION);
+        let dry_burst = dry.entries.iter().find(|e| e.duplicate_id == "dup-burst").unwrap().clone();
+        let dry_unrel = dry.entries.iter().find(|e| e.duplicate_id == "dup-unrelated").unwrap().clone();
+        assert!(dry_burst.burst_candidate && dry_burst.fingerprint.is_some());
+        assert!(!dry_unrel.is_stack_candidate());
+        assert!(dry_unrel.stack_reject_reason.is_some(), "held image group must record why it is not a stack candidate");
+        assert!(dry_unrel.fingerprint.is_some());
+
+        // 2. Execute with thumbnails unavailable: unchanged groups are carried over verbatim
+        //    (re-verification would have produced a thumbnail fail-closed hold instead).
+        server.reset().await;
+        mount_base(&server, payload("c4")).await;
+        run_merge_immich_duplicates(state.clone(), cfg.clone(), false)
+            .await
+            .unwrap();
+        let exec = state.duplicate_merge_report.read().await.clone().unwrap();
+        let ex_burst = exec.entries.iter().find(|e| e.duplicate_id == "dup-burst").unwrap();
+        let ex_unrel = exec.entries.iter().find(|e| e.duplicate_id == "dup-unrelated").unwrap();
+        assert!(ex_burst.burst_candidate);
+        assert_eq!(ex_burst.burst_reason, dry_burst.burst_reason);
+        assert_eq!(ex_unrel.reason, dry_unrel.reason);
+        assert_eq!(exec.summary.burst_candidate_groups, 1);
+        assert_eq!(exec.summary.held_back_groups, 1);
+
+        // 3. A changed asset checksum invalidates the fingerprint and forces re-verification.
+        server.reset().await;
+        mount_base(&server, payload("c4-edited")).await;
+        run_merge_immich_duplicates(state.clone(), cfg.clone(), false)
+            .await
+            .unwrap();
+        let exec2 = state.duplicate_merge_report.read().await.clone().unwrap();
+        let ex2_unrel = exec2.entries.iter().find(|e| e.duplicate_id == "dup-unrelated").unwrap();
+        assert!(
+            ex2_unrel.reason.contains("Winner 썸네일"),
+            "changed group must be re-verified: {}",
+            ex2_unrel.reason
+        );
+        assert!(ex2_unrel.fingerprint.is_none(), "transient thumbnail holds are never reusable");
+        let ex2_burst = exec2.entries.iter().find(|e| e.duplicate_id == "dup-burst").unwrap();
+        assert!(ex2_burst.burst_candidate, "unchanged group stays carried over");
+    }
+
+    #[tokio::test]
+    async fn test_hires_preview_fetched_once_per_asset_for_multi_loser_group() {
+        use image::{ImageFormat, Rgb, RgbImage};
+        use serde_json::json;
+        use std::io::Cursor;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mut img = RgbImage::new(160, 120);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = Rgb([
+                ((x * 7 + y * 3) % 256) as u8,
+                ((x * 3 + y * 11) % 256) as u8,
+                (((x ^ y) * 13) % 256) as u8,
+            ]);
+        }
+        let mut png = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+
+        let server = MockServer::start().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = CheckpointDB::connect(":memory:").await.unwrap();
+        let cfg = AppConfig {
+            db_path: tmp.path().join("hires_once.db").to_str().unwrap().to_string(),
+            immich_url: server.uri(),
+            immich_api_key: "test-key".to_string(),
+            rate_limit_rps: 200.0,
+            ..Default::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+
+        let asset = |id: &str, name: &str, size: i64| {
+            json!({
+                "id": id,
+                "originalFileName": name,
+                "type": "IMAGE",
+                "exifInfo": {
+                    "make": "Apple",
+                    "exifImageWidth": 4000,
+                    "exifImageHeight": 3000,
+                    "fileSizeInByte": size,
+                    "dateTimeOriginal": "2025-06-01T09:00:00Z"
+                }
+            })
+        };
+        Mock::given(method("GET"))
+            .and(path("/api/duplicates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "duplicateId": "dup-multi",
+                "assets": [
+                    asset("m-winner", "holiday.jpg", 9_000_000),
+                    asset("m-loser1", "holiday_copy.jpg", 2_000_000),
+                    asset("m-loser2", "holiday_export.jpg", 1_500_000)
+                ]
+            }])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/albums"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        for id in ["m-winner", "m-loser1", "m-loser2"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/assets/{}/thumbnail", id)))
+                .and(query_param("size", "thumbnail"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "image/png")
+                        .set_body_bytes(png.clone()),
+                )
+                .mount(&server)
+                .await;
+            // Previously the winner preview was downloaded once per loser (2x here).
+            Mock::given(method("GET"))
+                .and(path(format!("/api/assets/{}/thumbnail", id)))
+                .and(query_param("size", "preview"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "image/png")
+                        .set_body_bytes(png.clone()),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        run_merge_immich_duplicates(state.clone(), cfg.clone(), true)
+            .await
+            .unwrap();
+        let report = state.duplicate_merge_report.read().await.clone().unwrap();
+        assert_eq!(report.summary.ready_groups, 1);
+        assert!(report.entries[0].losers.iter().all(|l| l.verified));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn test_hires_transient_error_never_stacks_thumbnail_identical_copies() {
         use image::{ImageFormat, Rgb, RgbImage};
         use serde_json::json;
         use std::io::Cursor;
@@ -2416,6 +3011,13 @@ mod tests {
         assert_eq!(report.summary.total_groups, 1);
         assert_eq!(report.summary.burst_candidate_groups, 0);
         assert!(!report.entries[0].burst_candidate);
+        // Stack classification falls back to thumbnails on transient preview errors (stacking is
+        // reversible), but thumbnail-identical frames are still rejected as copies, not bursts.
+        assert!(report.entries[0]
+            .stack_reject_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("동일 사본")));
+        assert!(report.entries[0].fingerprint.is_none(), "transient holds are never reusable");
     }
 
     #[tokio::test]
@@ -2549,7 +3151,8 @@ mod tests {
                 .await;
         }
 
-        // 1. Dry-Run: dup-partial is PartialHold and MUST NOT be burst_candidate yet
+        // 1. Dry-Run: dup-partial is PartialHold and shown as a predicted (post-merge) burst
+        //    candidate, but it must NOT be counted as stack-ready until the exact copy is merged.
         run_merge_immich_duplicates(state.clone(), cfg.clone(), true)
             .await
             .unwrap();
@@ -2557,9 +3160,14 @@ mod tests {
             let rep = state.duplicate_merge_report.read().await.clone().unwrap();
             let partial = rep.entries.iter().find(|e| e.duplicate_id == "dup-partial").unwrap();
             assert_eq!(partial.verdict, DuplicateMergeVerdict::PartialHold);
-            assert!(!partial.burst_candidate);
+            assert!(partial.burst_candidate);
+            assert!(partial.awaits_merge_before_stack());
+            assert_eq!(rep.summary.burst_candidate_groups, 2);
+            assert_eq!(rep.summary.pending_burst_groups, 1);
+            assert_eq!(rep.summary.partial_hold_groups, 0);
             let gone = rep.entries.iter().find(|e| e.duplicate_id == "dup-gone-in-immich").unwrap();
             assert!(gone.burst_candidate);
+            assert!(gone.fingerprint.is_some(), "deterministic hold must be fingerprinted for reuse");
         }
 
         // 2. Execute merge: p-exact is trashed -> dup-partial becomes PartiallyMerged AND burst_candidate!

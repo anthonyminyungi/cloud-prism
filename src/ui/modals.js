@@ -626,7 +626,7 @@
 
     function buildDupMergeSummaryKey(genAt, s) {
       if (!s) return '';
-      return `${genAt || ''}|${s.total_groups}|${s.ready_groups}|${s.partial_hold_groups}|${s.held_back_groups}|${s.merged_groups}|${s.dismissed_groups}|${s.burst_candidate_groups || 0}|${s.pending_burst_groups || 0}|${s.stacked_groups || 0}`;
+      return `${genAt || ''}|${s.total_groups}|${s.ready_groups}|${s.partial_hold_groups}|${s.held_back_groups}|${s.merged_groups}|${s.dismissed_groups}|${s.burst_candidate_groups || 0}|${s.pending_burst_groups || 0}|${s.stacked_groups || 0}|${s.similar_scene_groups || 0}|${s.pending_similar_scene_groups || 0}|${s.partial_stack_possible_groups || 0}`;
     }
 
     function renderDupMergeSummaryPills(s, clickable) {
@@ -635,6 +635,7 @@
       const held = Number((s.held_back_groups || 0) + (s.partial_hold_groups || 0)).toLocaleString();
       const ready = Number(s.ready_groups || 0).toLocaleString();
       const bursts = Number(s.burst_candidate_groups || 0).toLocaleString();
+      const scenes = Number(s.similar_scene_groups || 0).toLocaleString();
       const merged = Number(s.merged_groups || 0).toLocaleString();
       const stacked = Number(s.stacked_groups || 0).toLocaleString();
       const dismissed = Number(s.dismissed_groups || 0).toLocaleString();
@@ -645,6 +646,8 @@
         ${pill('all', 'num', `분석 그룹 ${total}건`, '전체 중복 병합 리포트 열기')}
         ${pill('held_back', 'warn num', `보류/부분보류 ${held}건`, '보류된 그룹 목록 열기')}
         ${(s.burst_candidate_groups || 0) > 0 ? pill('burst_candidate', 'ok num', `연사 후보 ${bursts}건`, '연사 후보 그룹 목록 열기') : ''}
+        ${(s.similar_scene_groups || 0) > 0 ? pill('similar_scene', 'ok num', `유사 장면 ${scenes}건`, '유사 장면(재촬영) 스택 후보 목록 열기') : ''}
+        ${(s.partial_stack_possible_groups || 0) > 0 ? `<span class="audit-pill muted num" title="보류된 3장 이상 그룹 중 일부 연속 프레임만 스택 기준을 충족하는 그룹 수 (진단용, 스택은 그룹 단위)">부분 스택 가능 ${Number(s.partial_stack_possible_groups).toLocaleString()}건</span>` : ''}
         ${pill('ready_to_merge', 'ok num', `통과 ${ready}건`, '검증 통과 그룹 목록 열기')}
         ${(s.merged_groups || 0) > 0 ? `<span class="audit-pill ok num">병합됨 ${merged}건</span>` : ''}
         ${(s.stacked_groups || 0) > 0 ? `<span class="audit-pill ok num">스택됨 ${stacked}건</span>` : ''}
@@ -814,7 +817,7 @@
 
     function openDupMergeModal(initialFilter) {
       if (!latestDupMergeSummary && !dupMergeReport) return;
-      const validFilters = ['held_back', 'burst_candidate', 'ready_to_merge', 'all'];
+      const validFilters = ['held_back', 'burst_candidate', 'similar_scene', 'ready_to_merge', 'all'];
       const needsFetch = !dupMergeReport || dupMergeLoadedSummaryKey !== dupMergeSummaryKey || Boolean(dupMergeLoadError);
       if (initialFilter && validFilters.includes(initialFilter)) {
         dupMergeFilter = initialFilter;
@@ -1034,13 +1037,17 @@
 
       const entries = Array.isArray(dupMergeReport.entries) ? dupMergeReport.entries : [];
       const immichUrl = dupMergeReport.immich_url || '';
-      const heldCount = entries.filter(e => e.verdict === 'held_back' || e.verdict === 'partial_hold').length;
+      const isStackCandidate = (e) => Boolean(e.burst_candidate || e.similar_scene_candidate);
+      const isHeldEntry = (e) => (e.verdict === 'held_back' || e.verdict === 'partial_hold') && !isStackCandidate(e);
+      const heldCount = entries.filter(isHeldEntry).length;
       const burstCount = entries.filter(e => Boolean(e.burst_candidate)).length;
+      const sceneCount = entries.filter(e => Boolean(e.similar_scene_candidate)).length;
       const readyCount = entries.filter(e => e.verdict === 'ready_to_merge').length;
 
       const tabs = [
         { key: 'held_back', label: `보류 · 검토 필요 (${heldCount.toLocaleString()})` },
         { key: 'burst_candidate', label: `연사 후보 (${burstCount.toLocaleString()})` },
+        { key: 'similar_scene', label: `유사 장면 후보 (${sceneCount.toLocaleString()})` },
         { key: 'ready_to_merge', label: `검증 통과 (${readyCount.toLocaleString()})` },
         { key: 'all', label: `전체 (${entries.length.toLocaleString()})` }
       ];
@@ -1051,10 +1058,12 @@
       const filtered = dupMergeFilter === 'all'
         ? entries
         : (dupMergeFilter === 'held_back'
-          ? entries.filter(e => e.verdict === 'held_back' || e.verdict === 'partial_hold')
+          ? entries.filter(isHeldEntry)
           : (dupMergeFilter === 'burst_candidate'
             ? entries.filter(e => Boolean(e.burst_candidate))
-            : entries.filter(e => e.verdict === 'ready_to_merge')));
+            : (dupMergeFilter === 'similar_scene'
+              ? entries.filter(e => Boolean(e.similar_scene_candidate))
+              : entries.filter(e => e.verdict === 'ready_to_merge'))));
 
       if (filtered.length === 0) {
         listEl.innerHTML = '<div class="empty-state">선택한 분류에 해당하는 중복 그룹이 없습니다.</div>';
@@ -1100,10 +1109,16 @@
           return rank(a) - rank(b);
         });
         const remainingCount = allLosers.filter(l => !l.trashed).length;
-        const verdictLabel = entry.verdict === 'ready_to_merge'
-          ? '검증 통과'
-          : (entry.verdict === 'partial_hold' ? '일부 보류' : '보호 가드 보류');
-        const verdictClass = entry.verdict === 'ready_to_merge' ? 'ok' : 'warn';
+        const stackKindLabel = entry.burst_candidate ? '연사 후보' : (entry.similar_scene_candidate ? '유사 장면 후보' : '');
+        const awaitsMergeBeforeStack = entry.verdict === 'partial_hold' && entry.resolution === 'pending';
+        const verdictLabel = stackKindLabel
+          ? (entry.verdict === 'partial_hold'
+            ? (awaitsMergeBeforeStack ? `병합 후 ${stackKindLabel}(예상)` : `일부 병합 · ${stackKindLabel}`)
+            : stackKindLabel)
+          : (entry.verdict === 'ready_to_merge'
+            ? '검증 통과'
+            : (entry.verdict === 'partial_hold' ? '일부 보류' : '보호 가드 보류'));
+        const verdictClass = (entry.verdict === 'ready_to_merge' || stackKindLabel) ? 'ok' : 'warn';
 
         const dupIdAttr = escapeHtml(entry.duplicate_id || '');
         const verdictAttr = escapeHtml(entry.verdict || '');
@@ -1130,8 +1145,9 @@
           const disDismiss = isBusy ? 'disabled' : '';
           const disMerge = (isBusy || dbRenameBlocked) ? 'disabled' : '';
           const disStack = (isBusy || hasExistingStack) ? 'disabled' : '';
-          const stackBtnCls = entry.burst_candidate ? 'btn btn-primary dup-single-action-btn' : 'btn dup-single-action-btn';
-          const mergeBtnCls = entry.burst_candidate ? 'btn dup-single-action-btn' : 'btn btn-primary dup-single-action-btn';
+          const stackPreferred = Boolean(stackKindLabel) && !awaitsMergeBeforeStack;
+          const stackBtnCls = stackPreferred ? 'btn btn-primary dup-single-action-btn' : 'btn dup-single-action-btn';
+          const mergeBtnCls = stackPreferred ? 'btn dup-single-action-btn' : 'btn btn-primary dup-single-action-btn';
           const stackTitle = hasExistingStack
             ? '이미 다른 Immich 스택에 소속된 자산이 있어 스택 묶기가 차단되었습니다.'
             : 'Winner를 대표로 시간순 스택으로 묶고 Immich 중복 목록에서 해제합니다.';
@@ -1191,12 +1207,15 @@
               <div class="audit-center">
                 <div>
                   <span class="audit-pill ${verdictClass}">${escapeHtml(verdictLabel)}</span>
-                  ${entry.burst_candidate ? '<span class="audit-pill ok" style="margin-left:4px;">연사 후보</span>' : ''}
                 </div>
                 <div class="audit-metrics num">중복본 총 ${allLosers.length}건 (잔여 ${remainingCount}건)</div>
                 <div class="audit-metrics">${escapeHtml(entry.absorbed_summary || '')}</div>
                 <div class="audit-reason">${escapeHtml(entry.reason || '')}</div>
                 ${entry.burst_candidate && entry.burst_reason ? `<div class="audit-reason" style="border-color:rgba(16,185,129,0.35); color:var(--ok);">${escapeHtml(entry.burst_reason)}</div>` : ''}
+                ${entry.similar_scene_candidate && entry.burst_reason ? `<div class="audit-reason" style="border-color:rgba(16,185,129,0.35); color:var(--ok);">${escapeHtml(entry.burst_reason)}</div>` : ''}
+                ${awaitsMergeBeforeStack && stackKindLabel ? '<div class="audit-reason" style="color:var(--muted);">검증 통과한 완전 중복본을 먼저 병합하면, 남는 프레임을 스택으로 묶을 수 있습니다.</div>' : ''}
+                ${!stackKindLabel && entry.stack_reject_reason && entry.resolution === 'pending' ? `<div class="audit-reason" style="color:var(--muted);">스택 후보 제외 사유: ${escapeHtml(entry.stack_reject_reason)}</div>` : ''}
+                ${!stackKindLabel && entry.partial_stack_hint && entry.resolution === 'pending' ? `<div class="audit-reason" style="color:var(--muted);" title="진단용 정보입니다. 스택은 그룹 전체 단위로만 실행됩니다.">${escapeHtml(entry.partial_stack_hint)}</div>` : ''}
               </div>
               <div>
                 ${losersStackHtml}
@@ -1230,7 +1249,7 @@
         const names = pendingLosers.map(l => l.asset && l.asset.original_file_name).filter(Boolean).join(', ');
         const ok = window.confirm(`보호 가드에서 보류된 그룹입니다.\n유지(Winner): ${(entry && entry.winner && entry.winner.original_file_name) || '-'}\n휴지통 이동 대상(${pendingLosers.length}건): ${names || '-'}\n\n우측의 모든 중복본을 직접 확인하셨고 메타데이터 병합 후 휴지통으로 이동하시겠습니까?`);
         if (!ok) return;
-      } else if (action === 'stack' && !(entry && entry.burst_candidate)) {
+      } else if (action === 'stack' && !(entry && (entry.burst_candidate || entry.similar_scene_candidate) && !(entry.verdict === 'partial_hold' && entry.resolution === 'pending'))) {
         const names = pendingLosers.map(l => l.asset && l.asset.original_file_name).filter(Boolean).join(', ');
         const extraWarn = verdict === 'ready_to_merge'
           ? '이 그룹은 완전 중복(검증 통과)으로 판정된 항목입니다.\n'
