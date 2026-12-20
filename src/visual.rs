@@ -43,19 +43,22 @@ const PLAUSIBLE_MIN_EPOCH_MS: i64 = 315_532_800_000; // 1980-01-01T00:00:00Z
 
 const BURST_STACK_MAX_CAPTURE_DIFF_MS: i64 = 15_000;
 /// Upper bound on adjacent-frame capture gap for the separate "similar scene (retake)" stack tier.
-const SIMILAR_SCENE_STACK_MAX_CAPTURE_DIFF_MS: i64 = 600_000;
+const SIMILAR_SCENE_STACK_MAX_CAPTURE_DIFF_MS: i64 = 1_800_000;
 const BURST_STACK_MIN_EXIF_DIFF_MS: i64 = 100;
+/// Stack-only lower bound for sub-100ms millisecond bursts (merge guards keep `BURST_MIN_MS_TIMESTAMP_DIFF`).
+const BURST_STACK_MIN_FILENAME_MS_DIFF: i64 = 1;
+const PLAUSIBLE_MIN_UNIX_MS: i64 = 1_000_000_000_000; // 2001-09-09T01:46:40Z
+const PLAUSIBLE_MAX_UNIX_MS: i64 = 4_102_444_800_000; // 2100-01-01T00:00:00Z
 const BURST_STACK_MAX_ASPECT_RATIO_DIFF: f64 = 0.03;
 const BURST_STACK_MIN_RGB_CORRELATION: f32 = 0.78;
 const BURST_STACK_MAX_DHASH_DISTANCE: u32 = 18;
 const BURST_STACK_MAX_CHROMA_MAE: f32 = 0.12;
 const BURST_STACK_MAX_COLOR_MAE: f32 = 0.15;
-/// Loose scene-continuity gate for camera photo pairs (both frames carry camera EXIF). Immich has
-/// already grouped them as semantically similar and metadata proves consecutive capture, so pixel
-/// correlation is not required; only gross framing/colour mismatches are rejected. Screenshots and
-/// other non-camera images keep the strict gate (consecutive screenshots differ in content).
-const CAMERA_STACK_MAX_DHASH_DISTANCE: u32 = 32;
-const CAMERA_STACK_MAX_COLOR_MAE: f32 = 0.30;
+/// Sanity bounds for non-screenshot photo stack candidates. Immich has already grouped them as
+/// semantically similar and metadata proves consecutive capture, so rotation, aspect-ratio changes,
+/// pan/zoom, and exposure/WB shifts are allowed while inverted/opposite or low-variance pairs stay blocked.
+const PHOTO_STACK_MAX_DHASH_DISTANCE: u32 = 48;
+const PHOTO_STACK_MIN_RGB_CORRELATION: f32 = -0.2;
 
 const VIDEO_SAFE_MAX_DHASH_DISTANCE: u32 = 10;
 const VIDEO_SAFE_MIN_RGB_CORRELATION: f32 = 0.90;
@@ -425,67 +428,123 @@ fn parse_capture_iso_epoch_ms(iso: &str) -> Option<i64> {
     None
 }
 
+/// Returns `true` for filenames that look like screenshots or screen captures, which must keep
+/// the strict scene-continuity gate so consecutive chats/screens are not stacked together.
+/// Generic `.jpg`/`.heic` photos missing camera EXIF are NOT treated as screenshots.
+fn is_screenshot_like_filename(file_name: &str) -> bool {
+    let lower = file_name.trim().to_ascii_lowercase();
+    lower.ends_with(".png")
+        || [
+            "screenshot",
+            "screen_shot",
+            "screen shot",
+            "screen-shot",
+            "스크린샷",
+            "\u{1109}\u{1173}\u{110f}\u{1173}\u{1105}\u{1175}\u{11ab}\u{1109}\u{1163}\u{11ba}",
+            "화면 캡처",
+            "캡처",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 /// Extracts `(prefix, epoch_ms, has_millis)` from camera/export timestamped filenames such as:
 ///
 /// - MYBOX/iOS: `p20231007_130344367_2d413a51-...`
 /// - Pixel/Android: `pxl_20231007_130343123`, `img_20231007_130343123`, `img_20180531_200017_442`
 /// - Samsung: `20231007_130359`, `img_20231007_130359`
+/// - Dash-separated: `Screenshot_20180330-225921`
+/// - Exact 13-digit Unix epoch ms: `1549248850980`, `1549250897754-2`
 ///
 /// Uses `chrono::NaiveDate` validation so midnight and minute rollovers are handled accurately.
 fn parse_filename_capture_timestamp_ms(stem: &str) -> Option<(&str, i64, bool)> {
     let bytes = stem.as_bytes();
-    if bytes.len() < 15 {
-        return None;
-    }
-    for start in 0..=bytes.len().saturating_sub(15) {
-        // Require a clean token boundary before YYYYMMDD: start of stem, `_`/`-`, or MYBOX leading `p`
-        let valid_boundary = start == 0
-            || bytes[start - 1] == b'_'
-            || bytes[start - 1] == b'-'
-            || (start == 1 && bytes[0] == b'p');
-        if !valid_boundary {
-            continue;
-        }
-        if !bytes[start..start + 8].iter().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        if bytes.get(start + 8) != Some(&b'_') {
-            continue;
-        }
-        let time_start = start + 9;
-        let mut time_end = time_start;
-        while time_end < bytes.len() && bytes[time_end].is_ascii_digit() {
-            time_end += 1;
-        }
-        let time_len = time_end - time_start;
-        if time_len != 6 && time_len != 9 {
-            continue;
-        }
-        if let Some(&next_b) = bytes.get(time_end) {
-            if next_b != b'_' && next_b != b'-' {
+    if bytes.len() >= 15 {
+        for start in 0..=bytes.len().saturating_sub(15) {
+            // Require a clean token boundary before YYYYMMDD: start of stem, `_`/`-`, or MYBOX leading `p`
+            let valid_boundary = start == 0
+                || bytes[start - 1] == b'_'
+                || bytes[start - 1] == b'-'
+                || (start == 1 && bytes[0] == b'p');
+            if !valid_boundary {
                 continue;
             }
+            if !bytes[start..start + 8].iter().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if !matches!(bytes.get(start + 8), Some(b'_' | b'-')) {
+                continue;
+            }
+            let time_start = start + 9;
+            let mut time_end = time_start;
+            while time_end < bytes.len() && bytes[time_end].is_ascii_digit() {
+                time_end += 1;
+            }
+            let time_len = time_end - time_start;
+            if time_len != 6 && time_len != 9 {
+                continue;
+            }
+            if let Some(&next_b) = bytes.get(time_end) {
+                if next_b != b'_' && next_b != b'-' {
+                    continue;
+                }
+            }
+            let date = chrono::NaiveDate::parse_from_str(&stem[start..start + 8], "%Y%m%d").ok()?;
+            let hh: u32 = stem[time_start..time_start + 2].parse().ok()?;
+            let mm: u32 = stem[time_start + 2..time_start + 4].parse().ok()?;
+            let ss: u32 = stem[time_start + 4..time_start + 6].parse().ok()?;
+            let (ms, has_ms) = if time_len == 9 {
+                (
+                    stem[time_start + 6..time_start + 9].parse::<u32>().ok()?,
+                    true,
+                )
+            } else {
+                (0u32, false)
+            };
+            let dt = date.and_hms_milli_opt(hh, mm, ss, ms)?;
+            let epoch_ms = dt.and_utc().timestamp_millis();
+            if epoch_ms < PLAUSIBLE_MIN_EPOCH_MS {
+                continue;
+            }
+            return Some((&stem[..start], epoch_ms, has_ms));
         }
-        let date = chrono::NaiveDate::parse_from_str(&stem[start..start + 8], "%Y%m%d").ok()?;
-        let hh: u32 = stem[time_start..time_start + 2].parse().ok()?;
-        let mm: u32 = stem[time_start + 2..time_start + 4].parse().ok()?;
-        let ss: u32 = stem[time_start + 4..time_start + 6].parse().ok()?;
-        let (ms, has_ms) = if time_len == 9 {
-            (
-                stem[time_start + 6..time_start + 9].parse::<u32>().ok()?,
-                true,
-            )
-        } else {
-            (0u32, false)
-        };
-        let dt = date.and_hms_milli_opt(hh, mm, ss, ms)?;
-        let epoch_ms = dt.and_utc().timestamp_millis();
-        if epoch_ms < PLAUSIBLE_MIN_EPOCH_MS {
-            continue;
+    }
+
+    if bytes.len() >= 13 {
+        for start in 0..=bytes.len().saturating_sub(13) {
+            let valid_left = start == 0 || bytes[start - 1] == b'_' || bytes[start - 1] == b'-';
+            let valid_right =
+                start + 13 == bytes.len() || bytes[start + 13] == b'_' || bytes[start + 13] == b'-';
+            if !valid_left || !valid_right {
+                continue;
+            }
+            if !bytes[start..start + 13].iter().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(epoch_ms) = stem[start..start + 13].parse::<i64>() {
+                if (PLAUSIBLE_MIN_UNIX_MS..=PLAUSIBLE_MAX_UNIX_MS).contains(&epoch_ms) {
+                    return Some((&stem[..start], epoch_ms, true));
+                }
+            }
         }
-        return Some((&stem[..start], epoch_ms, has_ms));
     }
     None
+}
+
+/// Splits a trailing single ASCII digit immediately preceded by `-` or `_`
+/// (e.g. `1549250897754-2` -> `("1549250897754-", 2)`). Used only for stack-tier
+/// same-timestamp sequence checks so `split_trailing_counter` keeps ignoring `_1`/`_2`.
+fn split_separated_single_digit_counter(stem: &str) -> Option<(&str, u64)> {
+    let bytes = stem.as_bytes();
+    if bytes.len() < 3 {
+        return None;
+    }
+    let last = bytes[bytes.len() - 1];
+    let sep = bytes[bytes.len() - 2];
+    if !last.is_ascii_digit() || !matches!(sep, b'-' | b'_') {
+        return None;
+    }
+    Some((&stem[..bytes.len() - 1], (last - b'0') as u64))
 }
 
 fn split_trailing_counter(stem: &str) -> Option<(&str, u64, usize)> {
@@ -783,6 +842,7 @@ fn detect_tight_burst_pair_metadata(
     exif_capture_iso_b: Option<&str>,
     has_camera_exif_b: bool,
     max_gap_ms: i64,
+    allow_same_instant_variant: bool,
 ) -> std::result::Result<String, String> {
     let stem_a = normalize_filename_stem(name_a);
     let stem_b = normalize_filename_stem(name_b);
@@ -804,21 +864,24 @@ fn detect_tight_burst_pair_metadata(
         )
     };
 
-    let exif_diff_ms = if has_camera_exif_a == has_camera_exif_b {
+    let (exif_diff_ms, exif_both_subsec) = if has_camera_exif_a == has_camera_exif_b {
         if let (Some(iso_a), Some(iso_b)) = (exif_capture_iso_a, exif_capture_iso_b) {
             if let (Some(ms_a), Some(ms_b)) = (
                 parse_capture_iso_epoch_ms(iso_a),
                 parse_capture_iso_epoch_ms(iso_b),
             ) {
-                Some((ms_a - ms_b).abs())
+                (
+                    Some((ms_a - ms_b).abs()),
+                    ms_a % 1000 != 0 && ms_b % 1000 != 0,
+                )
             } else {
-                None
+                (None, false)
             }
         } else {
-            None
+            (None, false)
         }
     } else {
-        None
+        (None, false)
     };
 
     if let Some(d) = exif_diff_ms.filter(|&d| d > max_gap_ms) {
@@ -827,13 +890,23 @@ fn detect_tight_burst_pair_metadata(
 
     let mut signals: Vec<String> = Vec::new();
     if let Some(diff_ms) = exif_diff_ms {
-        if (BURST_STACK_MIN_EXIF_DIFF_MS..=max_gap_ms).contains(&diff_ms) {
-            signals.push(format!("촬영시각 {:.1}초 간격", diff_ms as f64 / 1000.0));
+        let min_exif_ms = if exif_both_subsec {
+            BURST_STACK_MIN_FILENAME_MS_DIFF
+        } else {
+            BURST_STACK_MIN_EXIF_DIFF_MS
+        };
+        if (min_exif_ms..=max_gap_ms).contains(&diff_ms) {
+            if diff_ms >= 100 {
+                signals.push(format!("촬영시각 {:.1}초 간격", diff_ms as f64 / 1000.0));
+            } else {
+                signals.push(format!("촬영시각 {:.3}초 간격", diff_ms as f64 / 1000.0));
+            }
         }
     }
 
     if !stem_a.is_empty() && !stem_b.is_empty() && stem_a != stem_b {
         let mut pushed_filename_ts = false;
+        let mut same_filename_ts = false;
         if let (Some((pref_a, ms_a, has_ms_a)), Some((pref_b, ms_b, has_ms_b))) = (
             parse_filename_capture_timestamp_ms(&stem_a),
             parse_filename_capture_timestamp_ms(&stem_b),
@@ -844,25 +917,36 @@ fn detect_tight_burst_pair_metadata(
             if diff_ms > max_gap_ms {
                 return Err(gap_exceeded(diff_ms));
             }
+            same_filename_ts = diff_ms == 0;
             let min_diff_ms = if has_ms_a && has_ms_b {
-                BURST_MIN_MS_TIMESTAMP_DIFF
+                BURST_STACK_MIN_FILENAME_MS_DIFF
             } else if pref_a == pref_b {
                 BURST_MIN_SAME_PREFIX_SEC_DIFF_MS
             } else {
                 BURST_STACK_MIN_EXIF_DIFF_MS
             };
             if (min_diff_ms..=max_gap_ms).contains(&diff_ms) {
-                signals.push(format!(
-                    "파일명 촬영시각 {:.2}초 간격 ({} ↔ {})",
-                    diff_ms as f64 / 1000.0,
-                    name_a.trim(),
-                    name_b.trim()
-                ));
+                if diff_ms >= 100 {
+                    signals.push(format!(
+                        "파일명 촬영시각 {:.2}초 간격 ({} ↔ {})",
+                        diff_ms as f64 / 1000.0,
+                        name_a.trim(),
+                        name_b.trim()
+                    ));
+                } else {
+                    signals.push(format!(
+                        "파일명 촬영시각 {:.3}초 간격 ({} ↔ {})",
+                        diff_ms as f64 / 1000.0,
+                        name_a.trim(),
+                        name_b.trim()
+                    ));
+                }
                 pushed_filename_ts = true;
             }
         }
 
         if !pushed_filename_ts {
+            let mut pushed_counter = false;
             if let (Some((pref_a, num_a, _)), Some((pref_b, num_b, _))) = (
                 split_trailing_counter(&stem_a),
                 split_trailing_counter(&stem_b),
@@ -875,6 +959,24 @@ fn detect_tight_burst_pair_metadata(
                             name_a.trim(),
                             name_b.trim()
                         ));
+                        pushed_counter = true;
+                    }
+                }
+            }
+            if !pushed_counter && same_filename_ts {
+                if let (Some((pref_a, num_a)), Some((pref_b, num_b))) = (
+                    split_separated_single_digit_counter(&stem_a),
+                    split_separated_single_digit_counter(&stem_b),
+                ) {
+                    if pref_a == pref_b {
+                        let delta = num_a.abs_diff(num_b);
+                        if (1..=BURST_MAX_FILENAME_SEQ_DELTA).contains(&delta) {
+                            signals.push(format!(
+                                "연번 파일명 ({} ↔ {})",
+                                name_a.trim(),
+                                name_b.trim()
+                            ));
+                        }
                     }
                 }
             }
@@ -893,6 +995,19 @@ fn detect_tight_burst_pair_metadata(
                 name_b.trim()
             ));
         }
+    }
+
+    if signals.is_empty()
+        && allow_same_instant_variant
+        && exif_diff_ms == Some(0)
+        && !is_screenshot_like_filename(name_a)
+        && !is_screenshot_like_filename(name_b)
+    {
+        signals.push(format!(
+            "동일 시각 파생본(보정·크롭) ({} ↔ {})",
+            name_a.trim(),
+            name_b.trim()
+        ));
     }
 
     if signals.is_empty() {
@@ -938,7 +1053,7 @@ pub struct BurstFrameInput<'a> {
 pub enum StackCandidateKind {
     /// Continuous shooting: adjacent frames within 15s.
     Burst,
-    /// Retakes of the same scene: adjacent frames within 10 minutes.
+    /// Retakes of the same scene: adjacent frames within 30 minutes (or same-instant derivatives / bursts with internal copies).
     SimilarScene,
 }
 
@@ -949,7 +1064,7 @@ pub enum StackCandidateKind {
 /// Requires ALL adjacent frame pairs `(F[i], F[i+1])` to satisfy:
 /// 1. Tight burst metadata continuity (`<= 15s`, distinct non-copy stems)
 /// 2. Visual non-identity (fails `verify_ultra_strict_burst_override`)
-/// 3. Adjacent-frame scene continuity (`aspect_ratio`, `rgb_correlation`, `dHash`, `chroma_mae`, `color_mae`)
+/// 3. Adjacent-frame scene continuity (loose sanity bounds for non-screenshot photos; strict for screenshots)
 pub fn evaluate_burst_sequence_candidate(
     frames: &[BurstFrameInput<'_>],
     precomputed_hires_sims: &HashMap<(String, String), VisualSimilarity>,
@@ -959,13 +1074,16 @@ pub fn evaluate_burst_sequence_candidate(
         precomputed_hires_sims,
         BURST_STACK_MAX_CAPTURE_DIFF_MS,
         "연속 촬영(연사) 판별",
+        false,
+        false,
     )
     .ok()
 }
 
 /// Classifies a frame sequence into the burst tier (adjacent gaps <= 15s) or, failing that, the
-/// similar-scene retake tier (adjacent gaps <= 10min). Both tiers share the same visual
-/// non-identity and scene-continuity gates. Returns `Err(reason)` explaining why neither applies.
+/// similar-scene retake tier (adjacent gaps <= 30min, also allowing same-instant crop/edit
+/// derivatives and multi-frame sequences containing an internal duplicate copy pair).
+/// Returns `Err(reason)` explaining why neither applies.
 pub fn evaluate_stack_sequence_candidate(
     frames: &[BurstFrameInput<'_>],
     precomputed_hires_sims: &HashMap<(String, String), VisualSimilarity>,
@@ -975,6 +1093,8 @@ pub fn evaluate_stack_sequence_candidate(
         precomputed_hires_sims,
         BURST_STACK_MAX_CAPTURE_DIFF_MS,
         "연속 촬영(연사) 판별",
+        false,
+        false,
     ) {
         return Ok((StackCandidateKind::Burst, reason));
     }
@@ -983,8 +1103,15 @@ pub fn evaluate_stack_sequence_candidate(
         precomputed_hires_sims,
         SIMILAR_SCENE_STACK_MAX_CAPTURE_DIFF_MS,
         "유사 장면(재촬영) 판별",
+        true,
+        true,
     )
     .map(|reason| (StackCandidateKind::SimilarScene, reason))
+}
+
+enum StackPairOutcome {
+    Progression(String, VisualSimilarity),
+    InternalCopy(String),
 }
 
 fn chronological_frame_order(frames: &[BurstFrameInput<'_>]) -> Vec<usize> {
@@ -1002,13 +1129,77 @@ fn chronological_frame_order(frames: &[BurstFrameInput<'_>]) -> Vec<usize> {
 }
 
 /// Evaluates one chronologically adjacent frame pair: metadata continuity within `max_gap_ms`,
-/// visual non-identity, and scene continuity. Returns `(metadata signal, similarity)`.
+/// visual non-identity, and scene continuity.
 fn evaluate_stack_pair(
     a: &BurstFrameInput<'_>,
     b: &BurstFrameInput<'_>,
     precomputed_hires_sims: &HashMap<(String, String), VisualSimilarity>,
     max_gap_ms: i64,
-) -> std::result::Result<(String, VisualSimilarity), String> {
+    allow_same_instant_variant: bool,
+    allow_internal_copies: bool,
+) -> std::result::Result<StackPairOutcome, String> {
+    // Use high-res preview similarity when available (winner<->loser pairs); non-winner
+    // adjacent pairs in 3+ frame bursts evaluate against chunk signatures.
+    let sim = precomputed_hires_sims
+        .get(&(a.asset_id.to_string(), b.asset_id.to_string()))
+        .or_else(|| precomputed_hires_sims.get(&(b.asset_id.to_string(), a.asset_id.to_string())))
+        .cloned()
+        .unwrap_or_else(|| compare_signatures(a.sig, b.sig));
+
+    let strict_screenshot =
+        is_screenshot_like_filename(a.file_name) || is_screenshot_like_filename(b.file_name);
+
+    if allow_internal_copies && !strict_screenshot {
+        let stem_a = normalize_filename_stem(a.file_name);
+        let stem_b = normalize_filename_stem(b.file_name);
+        let same_unique_stem =
+            !stem_a.is_empty() && stem_a == stem_b && is_unique_asset_stem(&stem_a);
+        let visually_identical = verify_ultra_strict_burst_override(&sim).is_ok();
+        let comparable_exif_diff_ms = if a.has_camera_exif == b.has_camera_exif {
+            match (a.exif_capture_iso, b.exif_capture_iso) {
+                (Some(iso_a), Some(iso_b)) => {
+                    match (
+                        parse_capture_iso_epoch_ms(iso_a),
+                        parse_capture_iso_epoch_ms(iso_b),
+                    ) {
+                        (Some(ms_a), Some(ms_b)) => Some((ms_a - ms_b).abs()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let fn_diff_ms = match (
+            parse_filename_capture_timestamp_ms(&stem_a),
+            parse_filename_capture_timestamp_ms(&stem_b),
+        ) {
+            (Some((_, ms_a, _)), Some((_, ms_b, _))) => Some((ms_a - ms_b).abs()),
+            _ => None,
+        };
+        if (same_unique_stem || visually_identical)
+            && comparable_exif_diff_ms.is_none_or(|d| d <= max_gap_ms)
+            && fn_diff_ms.is_none_or(|d| d <= max_gap_ms)
+            && passes_stack_scene_continuity(&sim, false)
+        {
+            let msg = if same_unique_stem {
+                format!(
+                    "동일 파일명 사본 ({} ↔ {})",
+                    a.file_name.trim(),
+                    b.file_name.trim()
+                )
+            } else {
+                format!(
+                    "인접 프레임이 동일 사본 수준(병합 대상) ({} ↔ {})",
+                    a.file_name.trim(),
+                    b.file_name.trim()
+                )
+            };
+            return Ok(StackPairOutcome::InternalCopy(msg));
+        }
+    }
+
     let meta_signal = detect_tight_burst_pair_metadata(
         a.file_name,
         a.exif_capture_iso,
@@ -1017,15 +1208,8 @@ fn evaluate_stack_pair(
         b.exif_capture_iso,
         b.has_camera_exif,
         max_gap_ms,
+        allow_same_instant_variant,
     )?;
-
-    // Use high-res preview similarity when available (winner<->loser pairs); non-winner
-    // adjacent pairs in 3+ frame bursts evaluate against chunk signatures.
-    let sim = precomputed_hires_sims
-        .get(&(a.asset_id.to_string(), b.asset_id.to_string()))
-        .or_else(|| precomputed_hires_sims.get(&(b.asset_id.to_string(), a.asset_id.to_string())))
-        .cloned()
-        .unwrap_or_else(|| compare_signatures(a.sig, b.sig));
 
     // Reject if adjacent frames are visually identical copies (should be merged, not stacked)
     if verify_ultra_strict_burst_override(&sim).is_ok() {
@@ -1037,8 +1221,7 @@ fn evaluate_stack_pair(
     }
 
     // Adjacent-frame scene continuity gate
-    let camera_pair = a.has_camera_exif && b.has_camera_exif;
-    if !passes_stack_scene_continuity(&sim, camera_pair) {
+    if !passes_stack_scene_continuity(&sim, strict_screenshot) {
         return Err(format!(
             "인접 프레임 장면 연속성 미달 ({} ↔ {}: 유사도 {:.1}%, dHash {}/64, 종횡비차 {:.1}%, 색상차 {:.3}, 밝기차 {:.3}{}{})",
             a.file_name.trim(),
@@ -1049,27 +1232,27 @@ fn evaluate_stack_pair(
             sim.chroma_mae,
             sim.color_mae,
             if sim.low_variance_warning { ", 저대비" } else { "" },
-            if camera_pair { "" } else { ", 비카메라 이미지 엄격 기준" }
+            if strict_screenshot { ", 스크린샷 엄격 기준" } else { "" }
         ));
     }
-    Ok((meta_signal, sim))
+    Ok(StackPairOutcome::Progression(meta_signal, sim))
 }
 
-/// Scene-continuity gate for stack candidates: loose for camera photo pairs, strict otherwise.
-fn passes_stack_scene_continuity(sim: &VisualSimilarity, camera_pair: bool) -> bool {
-    if sim.low_variance_warning
-        || sim.aspect_ratio_diff > BURST_STACK_MAX_ASPECT_RATIO_DIFF
-        || sim.chroma_mae > BURST_STACK_MAX_CHROMA_MAE
-    {
+/// Scene-continuity gate for stack candidates: strict for screenshots/screen captures, loose sanity
+/// bounds for non-screenshot photos.
+fn passes_stack_scene_continuity(sim: &VisualSimilarity, strict_screenshot: bool) -> bool {
+    if sim.low_variance_warning {
         return false;
     }
-    if camera_pair {
-        sim.dhash_distance <= CAMERA_STACK_MAX_DHASH_DISTANCE
-            && sim.color_mae <= CAMERA_STACK_MAX_COLOR_MAE
-    } else {
-        sim.rgb_correlation >= BURST_STACK_MIN_RGB_CORRELATION
+    if strict_screenshot {
+        sim.aspect_ratio_diff <= BURST_STACK_MAX_ASPECT_RATIO_DIFF
+            && sim.rgb_correlation >= BURST_STACK_MIN_RGB_CORRELATION
             && sim.dhash_distance <= BURST_STACK_MAX_DHASH_DISTANCE
+            && sim.chroma_mae <= BURST_STACK_MAX_CHROMA_MAE
             && sim.color_mae <= BURST_STACK_MAX_COLOR_MAE
+    } else {
+        sim.dhash_distance <= PHOTO_STACK_MAX_DHASH_DISTANCE
+            && sim.rgb_correlation >= PHOTO_STACK_MIN_RGB_CORRELATION
     }
 }
 
@@ -1084,7 +1267,7 @@ pub struct PartialStackHint {
 }
 
 /// Finds the longest run of >= 2 chronologically adjacent frames whose every adjacent pair passes
-/// the stack gates (burst tier if all pairs are within 15s, otherwise the 10-minute similar-scene
+/// the stack gates (burst tier if all pairs are within 15s, otherwise the 30-minute similar-scene
 /// tier). Returns `None` unless the run is a strict subset of `total_frames` (the whole group,
 /// including assets that were ineligible and excluded from `frames`). Never changes stacking.
 pub fn find_longest_stackable_subrun(
@@ -1101,21 +1284,29 @@ pub fn find_longest_stackable_subrun(
         .windows(2)
         .map(|w| {
             let (a, b) = (&frames[w[0]], &frames[w[1]]);
-            let scene = evaluate_stack_pair(
-                a,
-                b,
-                precomputed_hires_sims,
-                SIMILAR_SCENE_STACK_MAX_CAPTURE_DIFF_MS,
-            )
-            .is_ok();
-            let burst = scene
-                && evaluate_stack_pair(
+            let scene = matches!(
+                evaluate_stack_pair(
                     a,
                     b,
                     precomputed_hires_sims,
-                    BURST_STACK_MAX_CAPTURE_DIFF_MS,
-                )
-                .is_ok();
+                    SIMILAR_SCENE_STACK_MAX_CAPTURE_DIFF_MS,
+                    true,
+                    false,
+                ),
+                Ok(StackPairOutcome::Progression(..))
+            );
+            let burst = scene
+                && matches!(
+                    evaluate_stack_pair(
+                        a,
+                        b,
+                        precomputed_hires_sims,
+                        BURST_STACK_MAX_CAPTURE_DIFF_MS,
+                        false,
+                        false,
+                    ),
+                    Ok(StackPairOutcome::Progression(..))
+                );
             (scene, burst)
         })
         .collect();
@@ -1169,6 +1360,8 @@ fn evaluate_sequence_with_gap(
     precomputed_hires_sims: &HashMap<(String, String), VisualSimilarity>,
     max_gap_ms: i64,
     label: &str,
+    allow_same_instant_variant: bool,
+    allow_internal_copies: bool,
 ) -> std::result::Result<String, String> {
     if frames.len() < 2 {
         return Err("비교할 프레임 부족".to_string());
@@ -1177,43 +1370,64 @@ fn evaluate_sequence_with_gap(
     let ordered_indices = chronological_frame_order(frames);
 
     let mut first_meta_signal: Option<String> = None;
+    let mut first_copy_err: Option<String> = None;
+    let mut internal_copy_count = 0usize;
     let mut min_rgb_corr = f32::INFINITY;
     let mut max_dhash_dist = 0u32;
     let mut max_p98_diff = 0.0f32;
     let mut pair_count = 0usize;
 
     for pair in ordered_indices.windows(2) {
-        let (meta_signal, sim) = evaluate_stack_pair(
+        match evaluate_stack_pair(
             &frames[pair[0]],
             &frames[pair[1]],
             precomputed_hires_sims,
             max_gap_ms,
-        )?;
-
-        if first_meta_signal.is_none() {
-            first_meta_signal = Some(meta_signal);
+            allow_same_instant_variant,
+            allow_internal_copies,
+        )? {
+            StackPairOutcome::Progression(meta_signal, sim) => {
+                if first_meta_signal.is_none() {
+                    first_meta_signal = Some(meta_signal);
+                }
+                if sim.rgb_correlation < min_rgb_corr {
+                    min_rgb_corr = sim.rgb_correlation;
+                }
+                if sim.dhash_distance > max_dhash_dist {
+                    max_dhash_dist = sim.dhash_distance;
+                }
+                if sim.p98_luma_diff > max_p98_diff {
+                    max_p98_diff = sim.p98_luma_diff;
+                }
+                pair_count += 1;
+            }
+            StackPairOutcome::InternalCopy(err_msg) => {
+                internal_copy_count += 1;
+                if first_copy_err.is_none() {
+                    first_copy_err = Some(err_msg);
+                }
+            }
         }
-        if sim.rgb_correlation < min_rgb_corr {
-            min_rgb_corr = sim.rgb_correlation;
-        }
-        if sim.dhash_distance > max_dhash_dist {
-            max_dhash_dist = sim.dhash_distance;
-        }
-        if sim.p98_luma_diff > max_p98_diff {
-            max_p98_diff = sim.p98_luma_diff;
-        }
-        pair_count += 1;
     }
 
+    if pair_count == 0 {
+        return Err(first_copy_err.unwrap_or_else(|| "비교할 프레임 부족".to_string()));
+    }
     let meta_summary = first_meta_signal.ok_or_else(|| "비교할 프레임 부족".to_string())?;
+    let copy_suffix = if internal_copy_count > 0 {
+        format!(" · 내부 사본 {}쌍 포함", internal_copy_count)
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{} — {} · 인접 {}쌍 연속 유사(최소 유사도 {:.1}%, 최대 dHash {}/64, 최대 상위2%차 {:.1}%)",
+        "{} — {} · 인접 {}쌍 연속 유사(최소 유사도 {:.1}%, 최대 dHash {}/64, 최대 상위2%차 {:.1}%){}",
         label,
         meta_summary,
         pair_count,
         min_rgb_corr.clamp(0.0, 1.0) * 100.0,
         max_dhash_dist,
-        max_p98_diff * 100.0
+        max_p98_diff * 100.0,
+        copy_suffix
     ))
 }
 
@@ -2191,7 +2405,8 @@ mod tests {
             "unrelated scenes must not be classified as burst"
         );
 
-        // 4. Cropped edit (aspect ratio differs > 3%) -> rejected
+        // 4. Cropped/aspect-ratio-changed photo is accepted for non-screenshot camera pairs,
+        //    while screenshots keep the strict aspect-ratio gate.
         let cropped = make_colorful_pattern(160, 100);
         let sig_crop = decode_image_signature(&encode_rgb(&cropped, ImageFormat::Png)).unwrap();
         let frames_crop = vec![
@@ -2213,8 +2428,30 @@ mod tests {
             },
         ];
         assert!(
-            evaluate_burst_sequence_candidate(&frames_crop, &HashMap::new()).is_none(),
-            "aspect-ratio-mismatched edit must not be classified as burst"
+            evaluate_burst_sequence_candidate(&frames_crop, &HashMap::new()).is_some(),
+            "non-screenshot camera ratio change should be accepted under relaxed photo gate"
+        );
+        let frames_ss_crop = vec![
+            BurstFrameInput {
+                asset_id: "ss-crop-1",
+                file_name: "Screenshot_20250501-100000.png",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "ss-crop-2",
+                file_name: "Screenshot_20250501-100002.png",
+                exif_capture_iso: Some("2025-05-01T10:00:02Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig_crop,
+            },
+        ];
+        assert!(
+            evaluate_burst_sequence_candidate(&frames_ss_crop, &HashMap::new()).is_none(),
+            "screenshot aspect-ratio mismatch must stay rejected under strict gate"
         );
 
         // 5. Same scene taken > 15s apart (2 minutes) -> rejected even with sequential filenames
@@ -2249,7 +2486,29 @@ mod tests {
         let (kind_burst, _) =
             evaluate_stack_sequence_candidate(&frames_3, &HashMap::new()).unwrap();
         assert_eq!(kind_burst, StackCandidateKind::Burst);
-        // Beyond 10 minutes neither tier applies and the reject reason names the gap.
+        // A 20-minute retake qualifies for the extended 30-minute similar-scene tier.
+        let frames_20m = vec![
+            BurstFrameInput {
+                asset_id: "m20-1",
+                file_name: "IMG_6369.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "m20-2",
+                file_name: "IMG_6370.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:20:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig2,
+            },
+        ];
+        let (kind_20m, _) =
+            evaluate_stack_sequence_candidate(&frames_20m, &HashMap::new()).unwrap();
+        assert_eq!(kind_20m, StackCandidateKind::SimilarScene);
+        // Beyond 30 minutes neither tier applies and the reject reason names the gap.
         let frames_too_far = vec![
             BurstFrameInput {
                 asset_id: "tf-1",
@@ -2262,7 +2521,7 @@ mod tests {
             BurstFrameInput {
                 asset_id: "tf-2",
                 file_name: "IMG_6370.HEIC",
-                exif_capture_iso: Some("2025-05-01T10:12:00Z"),
+                exif_capture_iso: Some("2025-05-01T10:35:00Z"),
                 fallback_capture_iso: None,
                 has_camera_exif: true,
                 sig: &sig2,
@@ -2282,7 +2541,7 @@ mod tests {
             "unexpected reason: {reject_copy}"
         );
 
-        // Partial-stack diagnostic: a 15s burst pair plus a third shot 20 minutes later.
+        // Partial-stack diagnostic: a 15s burst pair plus a third shot 40 minutes later (> 30m cap).
         let frames_partial = vec![
             BurstFrameInput {
                 asset_id: "pt-1",
@@ -2295,7 +2554,7 @@ mod tests {
             BurstFrameInput {
                 asset_id: "pt-3",
                 file_name: "IMG_6371.HEIC",
-                exif_capture_iso: Some("2025-05-01T10:20:00Z"),
+                exif_capture_iso: Some("2025-05-01T10:40:00Z"),
                 fallback_capture_iso: None,
                 has_camera_exif: true,
                 sig: &sig3,
@@ -2381,13 +2640,9 @@ mod tests {
             aspect_ratio_diff: 0.0,
             low_variance_warning: false,
         };
-        assert!(passes_stack_scene_continuity(&moving_burst, true));
-        assert!(
-            !passes_stack_scene_continuity(&moving_burst, false),
-            "consecutive screenshots/non-camera images keep the strict gate"
-        );
-        // Gross mismatches stay rejected even for camera pairs.
-        for bad in [
+        // Non-screenshot photos (`strict_screenshot = false`) accept rotation, ratio, pan/zoom, and tone shifts.
+        for ok in [
+            moving_burst,
             VisualSimilarity {
                 dhash_distance: 37,
                 ..moving_burst
@@ -2404,13 +2659,286 @@ mod tests {
                 chroma_mae: 0.2,
                 ..moving_burst
             },
+        ] {
+            assert!(passes_stack_scene_continuity(&ok, false), "{ok:?}");
+            assert!(
+                !passes_stack_scene_continuity(&ok, true),
+                "screenshots must keep the strict gate: {ok:?}"
+            );
+        }
+        // Sanity floor still blocks opposite/inverted or low-variance frames even for photos.
+        for bad in [
+            VisualSimilarity {
+                dhash_distance: 52,
+                ..moving_burst
+            },
+            VisualSimilarity {
+                rgb_correlation: -0.5,
+                ..moving_burst
+            },
             VisualSimilarity {
                 low_variance_warning: true,
                 ..moving_burst
             },
         ] {
-            assert!(!passes_stack_scene_continuity(&bad, true), "{bad:?}");
+            assert!(!passes_stack_scene_continuity(&bad, false), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn test_screenshot_like_filename_detection() {
+        assert!(is_screenshot_like_filename("IMG_0736.PNG"));
+        assert!(is_screenshot_like_filename(
+            "Screenshot_20190116-231818_KakaoTalk.jpg"
+        ));
+        assert!(is_screenshot_like_filename("스크린샷 2022-07-03.jpg"));
+        assert!(is_screenshot_like_filename(
+            "\u{1109}\u{1173}\u{110f}\u{1173}\u{1105}\u{1175}\u{11ab}\u{1109}\u{1163}\u{11ba} 2026-10-04.jpg"
+        ));
+        assert!(is_screenshot_like_filename("화면 캡처 1.jpg"));
+        assert!(!is_screenshot_like_filename("IMG_2890.JPG"));
+        assert!(!is_screenshot_like_filename("20190108_155536.jpg"));
+        assert!(!is_screenshot_like_filename("IMG_8491.heic"));
+    }
+
+    #[test]
+    fn test_sub_100ms_and_epoch_ms_filename_bursts_and_dash_dates() {
+        let frame1 = make_colorful_pattern(160, 120);
+        let frame2 = shift_image_horizontal(&frame1, 3);
+        let sig1 = decode_image_signature(&encode_rgb(&frame1, ImageFormat::Png)).unwrap();
+        let sig2 = decode_image_signature(&encode_rgb(&frame2, ImageFormat::Png)).unwrap();
+
+        // 1. Sub-100ms filename burst (23ms apart) qualifies as Burst for stacking,
+        //    while merge-guard detect_burst_metadata_mismatch_with_exif keeps its 100ms threshold.
+        let sub100 = vec![
+            BurstFrameInput {
+                asset_id: "ms-1",
+                file_name: "P20210413_020255009_5E91BE83.JPG",
+                exif_capture_iso: Some("2021-04-12T17:02:55Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "ms-2",
+                file_name: "P20210413_020255032_A5911D5C.JPG",
+                exif_capture_iso: Some("2021-04-12T17:02:55Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig2,
+            },
+        ];
+        let (kind, reason) = evaluate_stack_sequence_candidate(&sub100, &HashMap::new()).unwrap();
+        assert_eq!(kind, StackCandidateKind::Burst);
+        assert!(reason.contains("0.023초"), "{reason}");
+        assert!(detect_burst_metadata_mismatch_with_exif(
+            "P20210413_020255009_5E91BE83.JPG",
+            Some("2021-04-12T17:02:55Z"),
+            true,
+            "P20210413_020255032_A5911D5C.JPG",
+            Some("2021-04-12T17:02:55Z"),
+            true,
+        )
+        .is_none());
+
+        // 2. 13-digit Unix epoch ms filenames (KakaoTalk / Android exports)
+        let epoch_ms = vec![
+            BurstFrameInput {
+                asset_id: "ep-1",
+                file_name: "1549248850980.JPG",
+                exif_capture_iso: Some("2019-02-01T06:30:48Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "ep-2",
+                file_name: "1549248855034.JPG",
+                exif_capture_iso: Some("2019-02-01T06:30:48Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig2,
+            },
+        ];
+        let (kind_ep, reason_ep) =
+            evaluate_stack_sequence_candidate(&epoch_ms, &HashMap::new()).unwrap();
+        assert_eq!(kind_ep, StackCandidateKind::Burst);
+        assert!(reason_ep.contains("4.05초"), "{reason_ep}");
+
+        let epoch_seq = vec![
+            BurstFrameInput {
+                asset_id: "eps-1",
+                file_name: "1549250897754-2.JPG",
+                exif_capture_iso: Some("2019-02-03T18:28:18Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "eps-2",
+                file_name: "1549250897754-3.JPG",
+                exif_capture_iso: Some("2019-02-03T18:28:18Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig2,
+            },
+        ];
+        let (kind_eps, reason_eps) =
+            evaluate_stack_sequence_candidate(&epoch_seq, &HashMap::new()).unwrap();
+        assert_eq!(kind_eps, StackCandidateKind::Burst);
+        assert!(reason_eps.contains("연번 파일명"), "{reason_eps}");
+
+        // 19-digit ID prefix must NOT match as a 13-digit epoch ms timestamp.
+        assert!(
+            parse_filename_capture_timestamp_ms("3472392193379624237_20231225155639119").is_none()
+        );
+
+        // Dash-separated YYYYMMDD-HHMMSS rejects months-apart screenshots via gap check.
+        let dash_ss = vec![
+            BurstFrameInput {
+                asset_id: "ds-1",
+                file_name: "Screenshot_20180330-225921.jpg",
+                exif_capture_iso: None,
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "ds-2",
+                file_name: "Screenshot_20180712-175305.jpg",
+                exif_capture_iso: None,
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig2,
+            },
+        ];
+        let err = evaluate_stack_sequence_candidate(&dash_ss, &HashMap::new()).unwrap_err();
+        assert!(err.contains("초과"), "{err}");
+    }
+
+    #[test]
+    fn test_same_instant_derivative_and_multiframe_internal_copy() {
+        let frame1 = make_colorful_pattern(160, 120);
+        let frame2 = shift_image_horizontal(&frame1, 3);
+        let frame3 = shift_image_horizontal(&frame1, 6);
+        let cropped = make_colorful_pattern(160, 100);
+        let sig1 = decode_image_signature(&encode_rgb(&frame1, ImageFormat::Png)).unwrap();
+        let sig2 = decode_image_signature(&encode_rgb(&frame2, ImageFormat::Png)).unwrap();
+        let sig3 = decode_image_signature(&encode_rgb(&frame3, ImageFormat::Png)).unwrap();
+        let sig_crop = decode_image_signature(&encode_rgb(&cropped, ImageFormat::Png)).unwrap();
+
+        // 1. Same EXIF instant, distinct non-screenshot stems, visually different (cropped):
+        //    NOT Burst, accepted as SimilarScene.
+        let same_instant = vec![
+            BurstFrameInput {
+                asset_id: "si-1",
+                file_name: "IMG_4895.heic",
+                exif_capture_iso: Some("2021-04-19T11:58:29.208Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "si-2",
+                file_name: "P20210419_205828803_BC548B2F.HEIC",
+                exif_capture_iso: Some("2021-04-19T11:58:29.208Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_crop,
+            },
+        ];
+        assert!(evaluate_burst_sequence_candidate(&same_instant, &HashMap::new()).is_none());
+        let (kind_si, reason_si) =
+            evaluate_stack_sequence_candidate(&same_instant, &HashMap::new()).unwrap();
+        assert_eq!(kind_si, StackCandidateKind::SimilarScene);
+        assert!(reason_si.contains("동일 시각 파생본"), "{reason_si}");
+
+        // Visually identical same-instant pair must still be rejected as a copy.
+        let same_instant_copy = vec![
+            BurstFrameInput {
+                asset_id: "sic-1",
+                file_name: "IMG_4895.heic",
+                exif_capture_iso: Some("2021-04-19T11:58:29.208Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "sic-2",
+                file_name: "P20210419_205828803_BC548B2F.HEIC",
+                exif_capture_iso: Some("2021-04-19T11:58:29.208Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+        ];
+        let err_copy =
+            evaluate_stack_sequence_candidate(&same_instant_copy, &HashMap::new()).unwrap_err();
+        assert!(err_copy.contains("동일 사본"), "{err_copy}");
+
+        // 2. Multi-frame burst containing an internal duplicate copy pair:
+        //    NOT Burst, accepted as SimilarScene with internal-copy note.
+        let with_copy = vec![
+            BurstFrameInput {
+                asset_id: "mc-1",
+                file_name: "IMG_8491.heic",
+                exif_capture_iso: Some("2023-08-12T11:08:16Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "mc-1b",
+                file_name: "IMG_8491.jpg",
+                exif_capture_iso: Some("2023-08-12T11:08:16Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "mc-2",
+                file_name: "IMG_8492.heic",
+                exif_capture_iso: Some("2023-08-12T11:08:21Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig2,
+            },
+            BurstFrameInput {
+                asset_id: "mc-3",
+                file_name: "IMG_8493.heic",
+                exif_capture_iso: Some("2023-08-12T11:08:24Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig3,
+            },
+        ];
+        assert!(evaluate_burst_sequence_candidate(&with_copy, &HashMap::new()).is_none());
+        let (kind_mc, reason_mc) =
+            evaluate_stack_sequence_candidate(&with_copy, &HashMap::new()).unwrap();
+        assert_eq!(kind_mc, StackCandidateKind::SimilarScene);
+        assert!(reason_mc.contains("내부 사본 1쌍 포함"), "{reason_mc}");
+
+        // Pure same-stem copy group must still be rejected.
+        let pure_copy = vec![
+            BurstFrameInput {
+                asset_id: "pc-1",
+                file_name: "IMG_0328.JPG",
+                exif_capture_iso: Some("2019-05-22T04:22:07Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "pc-2",
+                file_name: "IMG_0328(1).JPG",
+                exif_capture_iso: Some("2019-05-22T04:22:07Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig1,
+            },
+        ];
+        let err_pure = evaluate_stack_sequence_candidate(&pure_copy, &HashMap::new()).unwrap_err();
+        assert!(err_pure.contains("동일 파일명 사본"), "{err_pure}");
     }
 
     #[test]
@@ -2430,6 +2958,7 @@ mod tests {
             Some("2023-07-19T03:41:11.453Z"),
             true,
             BURST_STACK_MAX_CAPTURE_DIFF_MS,
+            false,
         )
         .unwrap();
         assert!(sig.contains("원본·편집본"), "{sig}");
