@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 /// Bump whenever verification or stack-candidate classification rules change so stale holds are
 /// never carried over into an execution run.
-pub const DUPLICATE_MERGE_POLICY_VERSION: u32 = 3;
+pub const DUPLICATE_MERGE_POLICY_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

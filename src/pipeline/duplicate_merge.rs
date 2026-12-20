@@ -18,9 +18,10 @@ use crate::targets::immich::{
 use crate::visual::{
     decode_high_res_image_signature, decode_image_signature,
     detect_burst_metadata_mismatch_with_exif, evaluate_stack_sequence_candidate,
-    find_longest_stackable_subrun, verify_ultra_strict_burst_override,
-    verify_visual_duplicate_pair, verify_visual_duplicate_video_pair, BurstFrameInput,
-    HighResPreviewOutcome, ImageSignature, StackCandidateKind, VisualSimilarity,
+    find_longest_stackable_subrun, is_same_unique_asset_stem_pair,
+    verify_ultra_strict_burst_override, verify_visual_duplicate_pair_with_same_stem,
+    verify_visual_duplicate_video_pair, BurstFrameInput, HighResPreviewOutcome, ImageSignature,
+    StackCandidateKind, VisualSimilarity,
 };
 use anyhow::{anyhow, Result};
 use futures::stream::{self, StreamExt};
@@ -75,6 +76,7 @@ async fn fetch_hires_signature(immich_target: &ImmichTarget, asset_id: &str) -> 
 fn resolve_hires_outcome(
     winner_id: &str,
     loser_id: &str,
+    same_unique_stem: bool,
     chunk_sigs: &HashMap<String, (Option<ImageSignature>, bool, bool)>,
     hires_cache: &HashMap<String, HiresSig>,
 ) -> HighResPreviewOutcome {
@@ -103,7 +105,7 @@ fn resolve_hires_outcome(
         Ok(sig) => sig,
         Err(outcome) => return outcome,
     };
-    match verify_visual_duplicate_pair(hi_w, hi_l) {
+    match verify_visual_duplicate_pair_with_same_stem(hi_w, hi_l, same_unique_stem) {
         Ok(sim) => HighResPreviewOutcome::Passed(sim),
         Err((sim, reason)) => HighResPreviewOutcome::Rejected(sim, reason),
     }
@@ -132,7 +134,14 @@ fn plan_hires_prefetch(
             let Some((Some(l_sig), l_hi, l_un)) = sig_of(&loser.id) else {
                 continue;
             };
-            if (w_hi && l_hi) || w_un || l_un || verify_visual_duplicate_pair(w_sig, l_sig).is_err()
+            let same_stem = is_same_unique_asset_stem_pair(
+                &p.winner.original_file_name,
+                &loser.original_file_name,
+            );
+            if (w_hi && l_hi)
+                || w_un
+                || l_un
+                || verify_visual_duplicate_pair_with_same_stem(w_sig, l_sig, same_stem).is_err()
             {
                 continue;
             }
@@ -1242,49 +1251,57 @@ async fn run_merge_immich_duplicates_core(
                         loser_has_camera_exif,
                     );
 
+                    let same_stem = is_same_unique_asset_stem_pair(
+                        &initial_plan.winner.original_file_name,
+                        &loser.original_file_name,
+                    );
                     match loser_sig {
-                        Some(l_sig) => match verify_visual_duplicate_pair(w_sig, l_sig) {
-                            Ok(sim) => {
-                                // 2nd-pass high-res preview verification when 1st pass only inspected 250px thumbnails
-                                let already_hires = winner_used_hires && loser_used_hires;
-                                let hi_outcome = if already_hires {
-                                    HighResPreviewOutcome::Passed(sim)
-                                } else if winner_preview_unavail || loser_preview_unavail {
-                                    HighResPreviewOutcome::PreviewUnavailable
-                                } else {
-                                    resolve_hires_outcome(
-                                        &initial_plan.winner.id,
-                                        &loser.id,
-                                        &chunk_sigs,
-                                        &hires_cache,
-                                    )
-                                };
+                        Some(l_sig) => {
+                            match verify_visual_duplicate_pair_with_same_stem(
+                                w_sig, l_sig, same_stem,
+                            ) {
+                                Ok(sim) => {
+                                    // 2nd-pass high-res preview verification when 1st pass only inspected 250px thumbnails
+                                    let already_hires = winner_used_hires && loser_used_hires;
+                                    let hi_outcome = if already_hires {
+                                        HighResPreviewOutcome::Passed(sim)
+                                    } else if winner_preview_unavail || loser_preview_unavail {
+                                        HighResPreviewOutcome::PreviewUnavailable
+                                    } else {
+                                        resolve_hires_outcome(
+                                            &initial_plan.winner.id,
+                                            &loser.id,
+                                            same_stem,
+                                            &chunk_sigs,
+                                            &hires_cache,
+                                        )
+                                    };
 
-                                match hi_outcome {
-                                    HighResPreviewOutcome::Rejected(hi_sim, hi_reason) => {
-                                        hires_pair_sims.insert(
-                                            (initial_plan.winner.id.clone(), loser.id.clone()),
-                                            hi_sim,
-                                        );
-                                        skipped_visual_losers += 1;
-                                        let reason = match burst_reason_opt {
-                                            Some(b_reason) => format!(
-                                                "{} · 고해상도 프리뷰 정밀 비교 보류: {}",
-                                                b_reason, hi_reason
-                                            ),
-                                            None => format!(
-                                                "고해상도 프리뷰 정밀 비교 보류: {}",
-                                                hi_reason
-                                            ),
-                                        };
-                                        hold_reasons.push(reason.clone());
-                                        loser_reports.push(loser_entry_from_sim(
-                                            loser,
-                                            false,
-                                            Some(hi_sim),
-                                            reason.clone(),
-                                        ));
-                                        state
+                                    match hi_outcome {
+                                        HighResPreviewOutcome::Rejected(hi_sim, hi_reason) => {
+                                            hires_pair_sims.insert(
+                                                (initial_plan.winner.id.clone(), loser.id.clone()),
+                                                hi_sim,
+                                            );
+                                            skipped_visual_losers += 1;
+                                            let reason = match burst_reason_opt {
+                                                Some(b_reason) => format!(
+                                                    "{} · 고해상도 프리뷰 정밀 비교 보류: {}",
+                                                    b_reason, hi_reason
+                                                ),
+                                                None => format!(
+                                                    "고해상도 프리뷰 정밀 비교 보류: {}",
+                                                    hi_reason
+                                                ),
+                                            };
+                                            hold_reasons.push(reason.clone());
+                                            loser_reports.push(loser_entry_from_sim(
+                                                loser,
+                                                false,
+                                                Some(hi_sim),
+                                                reason.clone(),
+                                            ));
+                                            state
                                             .emit_warn(
                                                 "repair",
                                                 JobState::Syncing,
@@ -1298,22 +1315,24 @@ async fn run_merge_immich_duplicates_core(
                                                 ),
                                             )
                                             .await;
-                                    }
-                                    HighResPreviewOutcome::TransientError(err_msg) => {
-                                        had_transient_hold = true;
-                                        skipped_visual_losers += 1;
-                                        let reason = match burst_reason_opt {
-                                            Some(b_reason) => format!("{} · {}", b_reason, err_msg),
-                                            None => err_msg,
-                                        };
-                                        hold_reasons.push(reason.clone());
-                                        loser_reports.push(loser_entry_from_sim(
-                                            loser,
-                                            false,
-                                            Some(sim),
-                                            reason.clone(),
-                                        ));
-                                        state
+                                        }
+                                        HighResPreviewOutcome::TransientError(err_msg) => {
+                                            had_transient_hold = true;
+                                            skipped_visual_losers += 1;
+                                            let reason = match burst_reason_opt {
+                                                Some(b_reason) => {
+                                                    format!("{} · {}", b_reason, err_msg)
+                                                }
+                                                None => err_msg,
+                                            };
+                                            hold_reasons.push(reason.clone());
+                                            loser_reports.push(loser_entry_from_sim(
+                                                loser,
+                                                false,
+                                                Some(sim),
+                                                reason.clone(),
+                                            ));
+                                            state
                                             .emit_warn(
                                                 "repair",
                                                 JobState::Syncing,
@@ -1327,17 +1346,17 @@ async fn run_merge_immich_duplicates_core(
                                                 ),
                                             )
                                             .await;
-                                    }
-                                    HighResPreviewOutcome::Passed(hi_sim) => {
-                                        hires_pair_sims.insert(
-                                            (initial_plan.winner.id.clone(), loser.id.clone()),
-                                            hi_sim,
-                                        );
-                                        if let Some(b_reason) = burst_reason_opt {
-                                            match verify_ultra_strict_burst_override(&hi_sim) {
-                                                Ok(()) => {
-                                                    verified_losers.push(loser.clone());
-                                                    loser_reports.push(loser_entry_from_sim(
+                                        }
+                                        HighResPreviewOutcome::Passed(hi_sim) => {
+                                            hires_pair_sims.insert(
+                                                (initial_plan.winner.id.clone(), loser.id.clone()),
+                                                hi_sim,
+                                            );
+                                            if let Some(b_reason) = burst_reason_opt {
+                                                match verify_ultra_strict_burst_override(&hi_sim) {
+                                                    Ok(()) => {
+                                                        verified_losers.push(loser.clone());
+                                                        loser_reports.push(loser_entry_from_sim(
                                                         loser,
                                                         true,
                                                         Some(hi_sim),
@@ -1349,21 +1368,21 @@ async fn run_merge_immich_duplicates_core(
                                                             hi_sim.p98_luma_diff * 100.0
                                                         ),
                                                     ));
-                                                }
-                                                Err(strict_err) => {
-                                                    skipped_visual_losers += 1;
-                                                    let reason = format!(
-                                                        "{} (고해상도 초고정밀 미달: {})",
-                                                        b_reason, strict_err
-                                                    );
-                                                    hold_reasons.push(reason.clone());
-                                                    loser_reports.push(loser_entry_from_sim(
-                                                        loser,
-                                                        false,
-                                                        Some(hi_sim),
-                                                        reason.clone(),
-                                                    ));
-                                                    state
+                                                    }
+                                                    Err(strict_err) => {
+                                                        skipped_visual_losers += 1;
+                                                        let reason = format!(
+                                                            "{} (고해상도 초고정밀 미달: {})",
+                                                            b_reason, strict_err
+                                                        );
+                                                        hold_reasons.push(reason.clone());
+                                                        loser_reports.push(loser_entry_from_sim(
+                                                            loser,
+                                                            false,
+                                                            Some(hi_sim),
+                                                            reason.clone(),
+                                                        ));
+                                                        state
                                                         .emit_warn(
                                                             "repair",
                                                             JobState::Syncing,
@@ -1377,11 +1396,11 @@ async fn run_merge_immich_duplicates_core(
                                                             ),
                                                         )
                                                         .await;
+                                                    }
                                                 }
-                                            }
-                                        } else {
-                                            verified_losers.push(loser.clone());
-                                            loser_reports.push(loser_entry_from_sim(
+                                            } else {
+                                                verified_losers.push(loser.clone());
+                                                loser_reports.push(loser_entry_from_sim(
                                                 loser,
                                                 true,
                                                 Some(hi_sim),
@@ -1391,25 +1410,25 @@ async fn run_merge_immich_duplicates_core(
                                                     hi_sim.dhash_distance
                                                 ),
                                             ));
+                                            }
                                         }
-                                    }
-                                    HighResPreviewOutcome::PreviewUnavailable => {
-                                        if let Some(b_reason) = burst_reason_opt {
-                                            // Fail-closed: never override burst metadata using only a
-                                            // 250px thumbnail when high-res preview is unavailable.
-                                            skipped_visual_losers += 1;
-                                            let reason = format!(
-                                                "{} (고해상도 프리뷰 미제공으로 보류 유지)",
-                                                b_reason
-                                            );
-                                            hold_reasons.push(reason.clone());
-                                            loser_reports.push(loser_entry_from_sim(
-                                                loser,
-                                                false,
-                                                Some(sim),
-                                                reason.clone(),
-                                            ));
-                                            state
+                                        HighResPreviewOutcome::PreviewUnavailable => {
+                                            if let Some(b_reason) = burst_reason_opt {
+                                                // Fail-closed: never override burst metadata using only a
+                                                // 250px thumbnail when high-res preview is unavailable.
+                                                skipped_visual_losers += 1;
+                                                let reason = format!(
+                                                    "{} (고해상도 프리뷰 미제공으로 보류 유지)",
+                                                    b_reason
+                                                );
+                                                hold_reasons.push(reason.clone());
+                                                loser_reports.push(loser_entry_from_sim(
+                                                    loser,
+                                                    false,
+                                                    Some(sim),
+                                                    reason.clone(),
+                                                ));
+                                                state
                                                 .emit_warn(
                                                     "repair",
                                                     JobState::Syncing,
@@ -1423,9 +1442,9 @@ async fn run_merge_immich_duplicates_core(
                                                     ),
                                                 )
                                                 .await;
-                                        } else {
-                                            verified_losers.push(loser.clone());
-                                            loser_reports.push(loser_entry_from_sim(
+                                            } else {
+                                                verified_losers.push(loser.clone());
+                                                loser_reports.push(loser_entry_from_sim(
                                                 loser,
                                                 true,
                                                 Some(sim),
@@ -1435,24 +1454,24 @@ async fn run_merge_immich_duplicates_core(
                                                     sim.dhash_distance
                                                 ),
                                             ));
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            Err((sim, vis_reason)) => {
-                                skipped_visual_losers += 1;
-                                let reason = match burst_reason_opt {
-                                    Some(b_reason) => format!("{} · {}", b_reason, vis_reason),
-                                    None => vis_reason,
-                                };
-                                hold_reasons.push(reason.clone());
-                                loser_reports.push(loser_entry_from_sim(
-                                    loser,
-                                    false,
-                                    Some(sim),
-                                    reason.clone(),
-                                ));
-                                state
+                                Err((sim, vis_reason)) => {
+                                    skipped_visual_losers += 1;
+                                    let reason = match burst_reason_opt {
+                                        Some(b_reason) => format!("{} · {}", b_reason, vis_reason),
+                                        None => vis_reason,
+                                    };
+                                    hold_reasons.push(reason.clone());
+                                    loser_reports.push(loser_entry_from_sim(
+                                        loser,
+                                        false,
+                                        Some(sim),
+                                        reason.clone(),
+                                    ));
+                                    state
                                     .emit_warn(
                                         "repair",
                                         JobState::Syncing,
@@ -1466,8 +1485,9 @@ async fn run_merge_immich_duplicates_core(
                                         ),
                                     )
                                     .await;
+                                }
                             }
-                        },
+                        }
                         None => {
                             had_transient_hold = true;
                             skipped_visual_losers += 1;
@@ -3356,5 +3376,115 @@ mod tests {
         assert_eq!(rep_final.summary.stacked_groups, 1);
         assert_eq!(rep_final.summary.pending_burst_groups, 0);
         assert_eq!(rep_final.summary.trashed_assets, 1);
+    }
+
+    #[test]
+    fn test_same_unique_stem_hires_prefetch_and_resolution_vs_distinct_filenames() {
+        use image::{ImageFormat, Rgb, RgbImage};
+        use serde_json::json;
+        use std::io::Cursor;
+
+        fn encode_png(img: &RgbImage) -> Vec<u8> {
+            let mut buf = Vec::new();
+            img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+                .unwrap();
+            buf
+        }
+
+        fn make_sharp_1px_pair(size: u32) -> (Vec<u8>, Vec<u8>) {
+            let mut img = RgbImage::new(size, size);
+            let max_i = size - 1;
+            let x0 = size / 2 - 4;
+            let x1 = size / 2 + 4;
+            let y0 = size / 2 - 8;
+            let y1 = size / 2 + 8;
+            for y in 0..size {
+                for x in 0..size {
+                    let r = (x * 255 / max_i) as u8;
+                    let g = (y * 255 / max_i) as u8;
+                    let b = 255u8.saturating_sub(((x + y) * 255 / (2 * max_i)) as u8);
+                    if (x0..x1).contains(&x) && (y0..y1).contains(&y) {
+                        img.put_pixel(x, y, Rgb([250, 250, 250]));
+                    } else {
+                        img.put_pixel(x, y, Rgb([r, g, b]));
+                    }
+                }
+            }
+            let mut shifted = RgbImage::new(size, size);
+            for y in 0..size {
+                for x in 0..size {
+                    shifted.put_pixel(x, y, *img.get_pixel((x + 1).min(max_i), y));
+                }
+            }
+            (encode_png(&img), encode_png(&shifted))
+        }
+
+        // Match Immich's separate thumbnail (128x128) and preview (256x256) grids with an exact
+        // 1px shift on each grid.
+        let (thumb_a, thumb_b) = make_sharp_1px_pair(128);
+        let (prev_a, prev_b) = make_sharp_1px_pair(256);
+        let sig_a = decode_image_signature(&thumb_a).unwrap();
+        let sig_b = decode_image_signature(&thumb_b).unwrap();
+        let hi_a = decode_high_res_image_signature(&prev_a).unwrap();
+        let hi_b = decode_high_res_image_signature(&prev_b).unwrap();
+
+        let make_plan = |dup_id: &str, w_id: &str, w_name: &str, l_id: &str, l_name: &str| {
+            let group: ImmichDuplicateGroupDto = serde_json::from_value(json!({
+                "duplicateId": dup_id,
+                "assets": [
+                    { "id": w_id, "originalFileName": w_name, "type": "IMAGE" },
+                    { "id": l_id, "originalFileName": l_name, "type": "IMAGE" }
+                ]
+            }))
+            .unwrap();
+            match evaluate_duplicate_group(&group) {
+                DuplicateGroupEvaluation::Merge(plan) => plan,
+                other => panic!("expected Merge plan, got {other:?}"),
+            }
+        };
+
+        let same_stem_plan = make_plan(
+            "dup-same-stem",
+            "ss-win",
+            "IMG_7777.HEIC",
+            "ss-lose",
+            "IMG_7777.JPG",
+        );
+        let distinct_plan = make_plan(
+            "dup-distinct",
+            "dt-win",
+            "1525668613687.jpg",
+            "dt-lose",
+            "1531112678965.jpg",
+        );
+
+        let chunk = vec![same_stem_plan, distinct_plan];
+        let mut chunk_sigs: HashMap<String, (Option<ImageSignature>, bool, bool)> = HashMap::new();
+        chunk_sigs.insert("ss-win".to_string(), (Some(sig_a.clone()), false, false));
+        chunk_sigs.insert("ss-lose".to_string(), (Some(sig_b.clone()), false, false));
+        chunk_sigs.insert("dt-win".to_string(), (Some(sig_a), false, false));
+        chunk_sigs.insert("dt-lose".to_string(), (Some(sig_b), false, false));
+
+        let prefetch = plan_hires_prefetch(&chunk, &chunk_sigs);
+        assert_eq!(
+            prefetch,
+            vec!["ss-win".to_string(), "ss-lose".to_string()],
+            "only same-unique-stem pair should pass 1st pass and trigger high-res prefetch"
+        );
+
+        let mut hires_cache: HashMap<String, HiresSig> = HashMap::new();
+        hires_cache.insert("ss-win".to_string(), HiresSig::Ready(hi_a.clone()));
+        hires_cache.insert("ss-lose".to_string(), HiresSig::Ready(hi_b.clone()));
+        hires_cache.insert("dt-win".to_string(), HiresSig::Ready(hi_a));
+        hires_cache.insert("dt-lose".to_string(), HiresSig::Ready(hi_b));
+
+        assert!(matches!(
+            resolve_hires_outcome("ss-win", "ss-lose", true, &chunk_sigs, &hires_cache),
+            HighResPreviewOutcome::Passed(_)
+        ));
+        assert!(matches!(
+            resolve_hires_outcome("dt-win", "dt-lose", false, &chunk_sigs, &hires_cache),
+            HighResPreviewOutcome::Rejected(_, _)
+        ));
     }
 }
