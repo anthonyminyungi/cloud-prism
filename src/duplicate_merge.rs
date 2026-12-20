@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 /// Bump whenever verification or stack-candidate classification rules change so stale holds are
 /// never carried over into an execution run.
-pub const DUPLICATE_MERGE_POLICY_VERSION: u32 = 4;
+pub const DUPLICATE_MERGE_POLICY_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,6 +118,12 @@ pub struct DuplicateMergeGroupEntry {
     /// stacking on its own. Informational only; stacking still requires the whole group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial_stack_hint: Option<String>,
+    /// True when a `NaturalPhoto` pair matches globally with 1–3 localized edits/occlusions;
+    /// kept in manual review (`HeldBack`, never auto-merged or auto-stacked).
+    #[serde(default)]
+    pub partial_edit_candidate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_edit_reason: Option<String>,
     /// Group composition fingerprint; set only for deterministic holds so execution can reuse them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
@@ -150,6 +156,8 @@ pub struct DuplicateMergeSummary {
     pub pending_similar_scene_groups: u64,
     #[serde(default)]
     pub partial_stack_possible_groups: u64,
+    #[serde(default)]
+    pub partial_edit_groups: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,8 +200,12 @@ impl DuplicateMergeReport {
         let mut similar_scene_groups = 0u64;
         let mut pending_similar_scene_groups = 0u64;
         let mut partial_stack_possible_groups = 0u64;
+        let mut partial_edit_groups = 0u64;
 
         for entry in &self.entries {
+            if entry.partial_edit_candidate {
+                partial_edit_groups += 1;
+            }
             if entry.partial_stack_hint.is_some()
                 && !entry.is_stack_candidate()
                 && entry.resolution == DuplicateMergeResolution::Pending
@@ -279,6 +291,7 @@ impl DuplicateMergeReport {
             similar_scene_groups,
             pending_similar_scene_groups,
             partial_stack_possible_groups,
+            partial_edit_groups,
         };
     }
 }
@@ -860,6 +873,8 @@ mod tests {
                 similar_scene_candidate: false,
                 stack_reject_reason: None,
                 partial_stack_hint: None,
+                partial_edit_candidate: false,
+                partial_edit_reason: None,
                 fingerprint: None,
             }
         };
@@ -1038,6 +1053,8 @@ mod tests {
                 similar_scene_candidate: false,
                 stack_reject_reason: None,
                 partial_stack_hint: None,
+                partial_edit_candidate: false,
+                partial_edit_reason: None,
                 fingerprint: None,
             }],
         };
@@ -1156,6 +1173,8 @@ mod tests {
                 similar_scene_candidate: false,
                 stack_reject_reason: None,
                 partial_stack_hint: None,
+                partial_edit_candidate: false,
+                partial_edit_reason: None,
                 fingerprint: None,
             }],
         };

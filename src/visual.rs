@@ -77,6 +77,20 @@ const PATCH_BLOCK_SIZE: usize = 8; // 128x128 (16x16), 64x256 (8x32), 256x64 (32
 const TALL_ASPECT_THRESHOLD: f64 = 0.65;
 const WIDE_ASPECT_THRESHOLD: f64 = 1.54;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentDomain {
+    NaturalPhoto,
+    GraphicOrDocument,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DuplicatePairContext {
+    pub same_unique_stem: bool,
+    pub same_subsec_exif_and_dims: bool,
+    pub domain_a: ContentDomain,
+    pub domain_b: ContentDomain,
+}
+
 #[derive(Debug, Clone)]
 pub struct ImageSignature {
     pub dhash: u64,
@@ -89,6 +103,73 @@ pub struct ImageSignature {
     pub patch_h: usize,
     pub luma_128_mean: f32,
     pub aspect_ratio: f64,
+    pub flat_ratio: f32,
+    pub sharp_edge_ratio: f32,
+    pub top3_luma_bin_ratio: f32,
+}
+
+fn compute_domain_stats(luma: &[u8], w: usize, h: usize) -> (f32, f32, f32) {
+    if w < 2 || h < 2 || luma.len() != w.saturating_mul(h) {
+        return (1.0, 0.0, 1.0);
+    }
+    let mut flat = 0usize;
+    let mut non_flat = 0usize;
+    let mut sharp = 0usize;
+    for y in 1..h {
+        let row = y * w;
+        let prow = (y - 1) * w;
+        for x in 1..w {
+            let v = luma[row + x];
+            let dx = v.abs_diff(luma[row + x - 1]);
+            let dy = v.abs_diff(luma[prow + x]);
+            if dx <= 1 && dy <= 1 {
+                flat += 1;
+            } else {
+                non_flat += 1;
+                if dx.max(dy) >= 35 {
+                    sharp += 1;
+                }
+            }
+        }
+    }
+    let total = (w - 1) * (h - 1);
+    let mut bins = [0u32; 64];
+    for &v in luma {
+        bins[(v >> 2) as usize] += 1;
+    }
+    bins.sort_unstable_by(|a, b| b.cmp(a));
+    let top3: u32 = bins[..3].iter().sum();
+    (
+        flat as f32 / total.max(1) as f32,
+        if non_flat > 0 {
+            sharp as f32 / non_flat as f32
+        } else {
+            0.0
+        },
+        top3 as f32 / luma.len().max(1) as f32,
+    )
+}
+
+pub fn classify_content_domain(
+    file_name: &str,
+    has_camera_exif: bool,
+    sig: &ImageSignature,
+) -> ContentDomain {
+    if is_screenshot_like_filename(file_name) {
+        return ContentDomain::GraphicOrDocument;
+    }
+    if !has_camera_exif {
+        if sig.aspect_ratio < 0.55 || sig.aspect_ratio > 2.1 {
+            return ContentDomain::GraphicOrDocument;
+        }
+        if sig.rgb_valid
+            && sig.top3_luma_bin_ratio >= 0.45
+            && (sig.flat_ratio >= 0.35 || sig.sharp_edge_ratio >= 0.15)
+        {
+            return ContentDomain::GraphicOrDocument;
+        }
+    }
+    ContentDomain::NaturalPhoto
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -194,6 +275,8 @@ fn decode_image_signature_scaled(bytes: &[u8], high_res: bool) -> Option<ImageSi
     let luma_128 = luma_img.into_raw();
     let luma_sum: u64 = luma_128.iter().map(|&v| v as u64).sum();
     let luma_128_mean = (luma_sum as f64 / (luma_128.len().max(1) as f64 * 255.0)) as f32;
+    let (flat_ratio, sharp_edge_ratio, top3_luma_bin_ratio) =
+        compute_domain_stats(&luma_128, patch_w, patch_h);
 
     Some(ImageSignature {
         dhash,
@@ -206,6 +289,9 @@ fn decode_image_signature_scaled(bytes: &[u8], high_res: bool) -> Option<ImageSi
         patch_h,
         luma_128_mean,
         aspect_ratio,
+        flat_ratio,
+        sharp_edge_ratio,
+        top3_luma_bin_ratio,
     })
 }
 
@@ -543,7 +629,7 @@ pub fn compare_signatures(a: &ImageSignature, b: &ImageSignature) -> VisualSimil
     }
 }
 
-fn parse_capture_iso_epoch_ms(iso: &str) -> Option<i64> {
+pub(crate) fn parse_capture_iso_epoch_ms(iso: &str) -> Option<i64> {
     let trimmed = iso.trim();
     if trimmed.is_empty() {
         return None;
@@ -1303,6 +1389,7 @@ fn is_edit_variant_stem_pair(stem_a: &str, stem_b: &str) -> bool {
         .any(|suffix| rest.starts_with(suffix))
 }
 
+#[derive(Clone, Copy)]
 pub struct BurstFrameInput<'a> {
     pub asset_id: &'a str,
     pub file_name: &'a str,
@@ -1410,8 +1497,10 @@ fn evaluate_stack_pair(
         .cloned()
         .unwrap_or_else(|| compare_signatures(a.sig, b.sig));
 
-    let strict_screenshot =
-        is_screenshot_like_filename(a.file_name) || is_screenshot_like_filename(b.file_name);
+    let domain_a = classify_content_domain(a.file_name, a.has_camera_exif, a.sig);
+    let domain_b = classify_content_domain(b.file_name, b.has_camera_exif, b.sig);
+    let strict_screenshot = domain_a == ContentDomain::GraphicOrDocument
+        || domain_b == ContentDomain::GraphicOrDocument;
 
     let stem_a = normalize_filename_stem(a.file_name);
     let stem_b = normalize_filename_stem(b.file_name);
@@ -1487,11 +1576,8 @@ fn evaluate_stack_pair(
         Err(meta_err) => {
             if allow_same_instant_variant
                 && !strict_screenshot
-                && a.has_camera_exif != b.has_camera_exif
-                && matches!(
-                    meta_err,
-                    TightBurstMetaError::NoSignal(_) | TightBurstMetaError::FilenameGapExceeded(_)
-                )
+                && verify_ultra_strict_burst_override(&sim).is_err()
+                && !sim.low_variance_warning
             {
                 let fallback_diff_ms = match (a.fallback_capture_iso, b.fallback_capture_iso) {
                     (Some(iso_a), Some(iso_b)) => {
@@ -1505,16 +1591,76 @@ fn evaluate_stack_pair(
                     }
                     _ => None,
                 };
-                if fallback_diff_ms.is_some_and(|d| d <= ASYMMETRIC_EXIF_VARIANT_MAX_DIFF_MS)
+                if a.has_camera_exif != b.has_camera_exif
+                    && matches!(
+                        meta_err,
+                        TightBurstMetaError::NoSignal(_)
+                            | TightBurstMetaError::FilenameGapExceeded(_)
+                    )
+                    && fallback_diff_ms.is_some_and(|d| d <= ASYMMETRIC_EXIF_VARIANT_MAX_DIFF_MS)
                     && fn_diff_ms.is_none_or(|d| d <= ASYMMETRIC_EXIF_VARIANT_MAX_DIFF_MS)
-                    && verify_ultra_strict_burst_override(&sim).is_err()
-                    && !sim.low_variance_warning
                     && sim.dhash_distance <= ASYMMETRIC_EXIF_VARIANT_MAX_DHASH
                     && sim.rgb_correlation >= ASYMMETRIC_EXIF_VARIANT_MIN_RGB_CORR
                 {
                     return Ok(StackPairOutcome::Progression(
                         format!(
                             "EXIF 미보유 파생본 ({} ↔ {})",
+                            a.file_name.trim(),
+                            b.file_name.trim()
+                        ),
+                        sim,
+                    ));
+                }
+
+                // Visual-first continuity when at least one asset lacks trusted camera EXIF
+                // and no known timestamp gap exceeds the 3h asymmetric derivative window.
+                if !(a.has_camera_exif && b.has_camera_exif)
+                    && fallback_diff_ms.is_none_or(|d| d <= ASYMMETRIC_EXIF_VARIANT_MAX_DIFF_MS)
+                    && fn_diff_ms.is_none_or(|d| d <= ASYMMETRIC_EXIF_VARIANT_MAX_DIFF_MS)
+                    && sim.dhash_distance <= 3
+                    && sim.rgb_correlation >= 0.97
+                    && sim.aspect_ratio_diff <= 0.02
+                    && sim.chroma_mae <= 0.05
+                {
+                    return Ok(StackPairOutcome::Progression(
+                        format!(
+                            "시각 연속 장면 (EXIF 미보유) ({} ↔ {})",
+                            a.file_name.trim(),
+                            b.file_name.trim()
+                        ),
+                        sim,
+                    ));
+                }
+
+                // Color-filter / tone derivative within 72h for natural photos
+                const COLOR_FILTER_DERIVATIVE_MAX_DIFF_MS: i64 = 72 * 3_600 * 1_000;
+                let exif_diff_ms = match (a.exif_capture_iso, b.exif_capture_iso) {
+                    (Some(iso_a), Some(iso_b)) => {
+                        match (
+                            parse_capture_iso_epoch_ms(iso_a),
+                            parse_capture_iso_epoch_ms(iso_b),
+                        ) {
+                            (Some(ms_a), Some(ms_b)) => Some((ms_a - ms_b).abs()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let any_diff_ms = exif_diff_ms.or(fn_diff_ms).or(fallback_diff_ms);
+                if matches!(
+                    meta_err,
+                    TightBurstMetaError::ExifGapExceeded(_)
+                        | TightBurstMetaError::FilenameGapExceeded(_)
+                ) && any_diff_ms.is_some_and(|d| d <= COLOR_FILTER_DERIVATIVE_MAX_DIFF_MS)
+                    && sim.dhash_distance == 0
+                    && sim.rgb_correlation >= 0.985
+                    && sim.aspect_ratio_diff <= 0.01
+                    && sim.max_patch_mae <= 0.08
+                    && sim.p98_luma_diff <= 0.08
+                {
+                    return Ok(StackPairOutcome::Progression(
+                        format!(
+                            "색감·필터 보정 파생본 ({} ↔ {})",
                             a.file_name.trim(),
                             b.file_name.trim()
                         ),
@@ -1670,6 +1816,114 @@ pub fn find_longest_stackable_subrun(
     })
 }
 
+fn frame_timestamp_ms(f: &BurstFrameInput<'_>) -> Option<i64> {
+    f.exif_capture_iso
+        .and_then(parse_capture_iso_epoch_ms)
+        .or_else(|| f.fallback_capture_iso.and_then(parse_capture_iso_epoch_ms))
+        .or_else(|| {
+            let stem = normalize_filename_stem(f.file_name);
+            parse_filename_capture_timestamp_ms(&stem).map(|(_, ms, _, _)| ms)
+        })
+}
+
+/// Pre-deduplicates redundant internal `NaturalPhoto` same-unique-stem copies before
+/// chronological sorting so a single backup copy with a shifted mtime (e.g. +25h) never splits
+/// an otherwise valid burst/retake sequence. Returns `(kept_indices, collapsed_count)`.
+fn pre_dedup_internal_photo_copies(frames: &[BurstFrameInput<'_>]) -> (Vec<usize>, usize) {
+    let mut parent: Vec<usize> = (0..frames.len()).collect();
+    fn find(parent: &mut [usize], i: usize) -> usize {
+        if parent[i] != i {
+            parent[i] = find(parent, parent[i]);
+        }
+        parent[i]
+    }
+    for i in 0..frames.len() {
+        let dom_i = classify_content_domain(
+            frames[i].file_name,
+            frames[i].has_camera_exif,
+            frames[i].sig,
+        );
+        if dom_i != ContentDomain::NaturalPhoto {
+            continue;
+        }
+        for j in (i + 1)..frames.len() {
+            let dom_j = classify_content_domain(
+                frames[j].file_name,
+                frames[j].has_camera_exif,
+                frames[j].sig,
+            );
+            if dom_j != ContentDomain::NaturalPhoto {
+                continue;
+            }
+            if is_same_unique_asset_stem_pair(frames[i].file_name, frames[j].file_name)
+                && verify_visual_duplicate_pair_with_same_stem(frames[i].sig, frames[j].sig, true)
+                    .is_ok()
+            {
+                let ri = find(&mut parent, i);
+                let rj = find(&mut parent, j);
+                if ri != rj {
+                    parent[rj] = ri;
+                }
+            }
+        }
+    }
+
+    let mut clusters: HashMap<usize, Vec<usize>> = HashMap::new();
+    for idx in 0..frames.len() {
+        let root = find(&mut parent, idx);
+        clusters.entry(root).or_default().push(idx);
+    }
+
+    // Preserve deterministic order by smallest index in cluster
+    let mut ordered_clusters: Vec<Vec<usize>> = clusters.into_values().collect();
+    ordered_clusters.sort_by_key(|c| c[0]);
+
+    let mut kept: Vec<usize> = Vec::with_capacity(ordered_clusters.len());
+    let mut collapsed = 0usize;
+    for (ci, members) in ordered_clusters.iter().enumerate() {
+        if members.len() == 1 {
+            kept.push(members[0]);
+            continue;
+        }
+        // Compute median timestamp of OTHER unique clusters
+        let mut other_ts: Vec<i64> = Vec::new();
+        for (cj, other_members) in ordered_clusters.iter().enumerate() {
+            if cj == ci {
+                continue;
+            }
+            for &oi in other_members {
+                if let Some(ts) = frame_timestamp_ms(&frames[oi]) {
+                    other_ts.push(ts);
+                }
+            }
+        }
+        let target_ts = if other_ts.is_empty() {
+            None
+        } else {
+            other_ts.sort_unstable();
+            Some(other_ts[other_ts.len() / 2])
+        };
+
+        let best = *members
+            .iter()
+            .min_by_key(|&&idx| {
+                let ts_dist = match (target_ts, frame_timestamp_ms(&frames[idx])) {
+                    (Some(tgt), Some(ts)) => (ts - tgt).abs(),
+                    (Some(_), None) => i64::MAX / 2,
+                    (None, _) => 0,
+                };
+                let no_exif_rank = if frames[idx].has_camera_exif { 0 } else { 1 };
+                let fallback_ts = frame_timestamp_ms(&frames[idx]).unwrap_or(i64::MAX);
+                (ts_dist, no_exif_rank, fallback_ts, idx)
+            })
+            .unwrap();
+        kept.push(best);
+        collapsed += members.len() - 1;
+    }
+
+    (kept, collapsed)
+}
+
 fn evaluate_sequence_with_gap(
     frames: &[BurstFrameInput<'_>],
     precomputed_hires_sims: &HashMap<(String, String), VisualSimilarity>,
@@ -1682,11 +1936,40 @@ fn evaluate_sequence_with_gap(
         return Err("비교할 프레임 부족".to_string());
     }
 
-    let ordered_indices = chronological_frame_order(frames);
+    let (active_frames, pre_collapsed_copies) = if allow_internal_copies {
+        let (kept_indices, collapsed) = pre_dedup_internal_photo_copies(frames);
+        if collapsed > 0 {
+            let sub: Vec<BurstFrameInput<'_>> = kept_indices
+                .into_iter()
+                .map(|idx| {
+                    let f = &frames[idx];
+                    BurstFrameInput {
+                        asset_id: f.asset_id,
+                        file_name: f.file_name,
+                        exif_capture_iso: f.exif_capture_iso,
+                        fallback_capture_iso: f.fallback_capture_iso,
+                        has_camera_exif: f.has_camera_exif,
+                        sig: f.sig,
+                    }
+                })
+                .collect();
+            (std::borrow::Cow::Owned(sub), collapsed)
+        } else {
+            (std::borrow::Cow::Borrowed(frames), 0)
+        }
+    } else {
+        (std::borrow::Cow::Borrowed(frames), 0)
+    };
+
+    if active_frames.len() < 2 {
+        return Err("모든 프레임이 동일 파일명 사본".to_string());
+    }
+
+    let ordered_indices = chronological_frame_order(&active_frames);
 
     let mut first_meta_signal: Option<String> = None;
     let mut first_copy_err: Option<String> = None;
-    let mut internal_copy_count = 0usize;
+    let mut internal_copy_count = pre_collapsed_copies;
     let mut min_rgb_corr = f32::INFINITY;
     let mut max_dhash_dist = 0u32;
     let mut max_p98_diff = 0.0f32;
@@ -1694,8 +1977,8 @@ fn evaluate_sequence_with_gap(
 
     for pair in ordered_indices.windows(2) {
         match evaluate_stack_pair(
-            &frames[pair[0]],
-            &frames[pair[1]],
+            &active_frames[pair[0]],
+            &active_frames[pair[1]],
             precomputed_hires_sims,
             max_gap_ms,
             allow_same_instant_variant,
@@ -1913,6 +2196,951 @@ pub fn verify_visual_duplicate_pair_with_same_stem(
     }
 
     Err((sim, reason))
+}
+
+fn resample_luma_bilinear(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() != sw.saturating_mul(sh) {
+        return vec![0; dw.saturating_mul(dh)];
+    }
+    let mut out = Vec::with_capacity(dw * dh);
+    let sx_scale = if dw > 1 {
+        (sw - 1) as f32 / (dw - 1) as f32
+    } else {
+        0.0
+    };
+    let sy_scale = if dh > 1 {
+        (sh - 1) as f32 / (dh - 1) as f32
+    } else {
+        0.0
+    };
+    for y in 0..dh {
+        let fy = y as f32 * sy_scale;
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - y0 as f32;
+        for x in 0..dw {
+            let fx = x as f32 * sx_scale;
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx - x0 as f32;
+            let p00 = src[y0 * sw + x0] as f32;
+            let p10 = src[y0 * sw + x1] as f32;
+            let p01 = src[y1 * sw + x0] as f32;
+            let p11 = src[y1 * sw + x1] as f32;
+            let top = p00 + (p10 - p00) * wx;
+            let bot = p01 + (p11 - p01) * wx;
+            let val = (top + (bot - top) * wy).round().clamp(0.0, 255.0) as u8;
+            out.push(val);
+        }
+    }
+    out
+}
+
+fn resample_luma_area_or_bilinear(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+) -> Vec<u8> {
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() != sw.saturating_mul(sh) {
+        return vec![0; dw.saturating_mul(dh)];
+    }
+    if dw >= sw && dh >= sh {
+        return resample_luma_bilinear(src, sw, sh, dw, dh);
+    }
+    let scale_x = sw as f32 / dw as f32;
+    let scale_y = sh as f32 / dh as f32;
+    let mut out = Vec::with_capacity(dw * dh);
+    for dy in 0..dh {
+        let y0_f = dy as f32 * scale_y;
+        let y1_f = ((dy + 1) as f32 * scale_y).min(sh as f32);
+        let y0 = y0_f.floor() as usize;
+        let y1 = y1_f.ceil() as usize;
+        for dx in 0..dw {
+            let x0_f = dx as f32 * scale_x;
+            let x1_f = ((dx + 1) as f32 * scale_x).min(sw as f32);
+            let x0 = x0_f.floor() as usize;
+            let x1 = x1_f.ceil() as usize;
+            let mut sum = 0.0f32;
+            let mut wsum = 0.0f32;
+            for sy in y0..y1.min(sh) {
+                let wy = ((sy + 1) as f32).min(y1_f) - (sy as f32).max(y0_f);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let row = sy * sw;
+                for sx in x0..x1.min(sw) {
+                    let wx = ((sx + 1) as f32).min(x1_f) - (sx as f32).max(x0_f);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let w = wx * wy;
+                    sum += src[row + sx] as f32 * w;
+                    wsum += w;
+                }
+            }
+            let v = if wsum > 0.0 { sum / wsum } else { 0.0 };
+            out.push(v.round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    out
+}
+
+fn eval_luma_patch_metrics_cover_edges(
+    a: &[u8],
+    b: &[u8],
+    w: usize,
+    h: usize,
+    delta_mean: f32,
+) -> (f32, f32) {
+    if w < PATCH_BLOCK_SIZE
+        || h < PATCH_BLOCK_SIZE
+        || a.len() != w.saturating_mul(h)
+        || b.len() != w.saturating_mul(h)
+    {
+        return (0.0, 0.0);
+    }
+
+    let eval_block = |bx0: usize, by0: usize| -> f32 {
+        let mut sum_abs = 0.0f32;
+        for py in 0..PATCH_BLOCK_SIZE {
+            let row = (by0 + py) * w + bx0;
+            for px in 0..PATCH_BLOCK_SIZE {
+                let diff = ((a[row + px] as f32 - b[row + px] as f32) - delta_mean).abs();
+                sum_abs += diff;
+            }
+        }
+        (sum_abs / ((PATCH_BLOCK_SIZE * PATCH_BLOCK_SIZE) as f32 * 255.0)).clamp(0.0, 1.0)
+    };
+
+    let mut xs: Vec<usize> = (0..(w / PATCH_BLOCK_SIZE))
+        .map(|bx| bx * PATCH_BLOCK_SIZE)
+        .collect();
+    if w % PATCH_BLOCK_SIZE != 0 {
+        xs.push(w - PATCH_BLOCK_SIZE);
+    }
+    let mut ys: Vec<usize> = (0..(h / PATCH_BLOCK_SIZE))
+        .map(|by| by * PATCH_BLOCK_SIZE)
+        .collect();
+    if h % PATCH_BLOCK_SIZE != 0 {
+        ys.push(h - PATCH_BLOCK_SIZE);
+    }
+
+    let mut max_mae = 0.0f32;
+    for &by0 in &ys {
+        for &bx0 in &xs {
+            let mae = eval_block(bx0, by0);
+            if mae > max_mae {
+                max_mae = mae;
+            }
+        }
+    }
+
+    // Compute p98 across ALL w * h pixels (including right/bottom border strips)
+    let mut hist = [0u32; 256];
+    let total_px = a.len();
+    for (&va, &vb) in a.iter().zip(b.iter()) {
+        let diff = ((va as f32 - vb as f32) - delta_mean).abs();
+        let bin = (diff.round() as i32).clamp(0, 255) as usize;
+        hist[bin] += 1;
+    }
+    let target = total_px.saturating_mul(98).div_ceil(100);
+    let mut acc = 0usize;
+    let mut p98_bin = 0usize;
+    for (bin, &cnt) in hist.iter().enumerate() {
+        acc += cnt as usize;
+        if acc >= target {
+            p98_bin = bin;
+            break;
+        }
+    }
+    (max_mae, (p98_bin as f32 / 255.0).clamp(0.0, 1.0))
+}
+
+fn rgb16_max_patch_chroma_mae(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != 16 * 16 * 3 || b.len() != 16 * 16 * 3 {
+        return 1.0;
+    }
+    let mut max_patch = 0.0f32;
+    for by in 0..4usize {
+        for bx in 0..4usize {
+            let mut sum = 0.0f64;
+            for py in 0..4usize {
+                for px in 0..4usize {
+                    let base = ((by * 4 + py) * 16 + (bx * 4 + px)) * 3;
+                    let (ra, ga, ba) = (a[base], a[base + 1], a[base + 2]);
+                    let (rb, gb, bb) = (b[base], b[base + 1], b[base + 2]);
+                    let rg_d = ((ra - ga) - (rb - gb)).abs();
+                    let gb_d = ((ga - ba) - (gb - bb)).abs();
+                    let br_d = ((ba - ra) - (bb - rb)).abs();
+                    sum += (rg_d + gb_d + br_d) as f64;
+                }
+            }
+            let mae = (sum / (16.0 * 3.0)) as f32;
+            if mae > max_patch {
+                max_patch = mae;
+            }
+        }
+    }
+    max_patch
+}
+
+fn aspect_dims_for_max(aspect_ratio: f64, max_dim: usize) -> (usize, usize) {
+    let ar = if aspect_ratio.is_finite() && aspect_ratio > 0.0 {
+        aspect_ratio
+    } else {
+        1.0
+    };
+    if ar >= 1.0 {
+        (max_dim, ((max_dim as f64 / ar).round() as usize).max(8))
+    } else {
+        (((max_dim as f64 * ar).round() as usize).max(8), max_dim)
+    }
+}
+
+fn rotate_luma_u8(src: &[u8], w: usize, h: usize, angle_deg: u16) -> (Vec<u8>, usize, usize) {
+    match angle_deg {
+        90 => {
+            let mut out = vec![0u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    out[x * h + (h - 1 - y)] = src[y * w + x];
+                }
+            }
+            (out, h, w)
+        }
+        180 => {
+            let mut out = vec![0u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    out[(h - 1 - y) * w + (w - 1 - x)] = src[y * w + x];
+                }
+            }
+            (out, w, h)
+        }
+        270 => {
+            let mut out = vec![0u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    out[(w - 1 - x) * h + y] = src[y * w + x];
+                }
+            }
+            (out, h, w)
+        }
+        _ => (src.to_vec(), w, h),
+    }
+}
+
+fn rotate_rgb_16(src: &[f32], angle_deg: u16) -> Vec<f32> {
+    let n = 16usize;
+    let mut out = vec![0.0f32; n * n * 3];
+    for y in 0..n {
+        for x in 0..n {
+            let (dx, dy) = match angle_deg {
+                90 => (n - 1 - y, x),
+                180 => (n - 1 - x, n - 1 - y),
+                270 => (y, n - 1 - x),
+                _ => (x, y),
+            };
+            let s = (y * n + x) * 3;
+            let d = (dy * n + dx) * 3;
+            out[d] = src[s];
+            out[d + 1] = src[s + 1];
+            out[d + 2] = src[s + 2];
+        }
+    }
+    out
+}
+
+fn luma_pearson_corr(a: &[u8], b: &[u8]) -> f32 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let n = a.len() as f64;
+    let mean_a: f64 = a.iter().map(|&v| v as f64).sum::<f64>() / n;
+    let mean_b: f64 = b.iter().map(|&v| v as f64).sum::<f64>() / n;
+    let mut num = 0.0f64;
+    let mut da2 = 0.0f64;
+    let mut db2 = 0.0f64;
+    for (&va, &vb) in a.iter().zip(b.iter()) {
+        let da = va as f64 - mean_a;
+        let db = vb as f64 - mean_b;
+        num += da * db;
+        da2 += da * da;
+        db2 += db * db;
+    }
+    let denom = (da2 * db2).sqrt();
+    if denom < 1e-6 {
+        0.0
+    } else {
+        (num / denom).clamp(-1.0, 1.0) as f32
+    }
+}
+
+fn rgb_color_and_chroma_mae(a: &[f32], b: &[f32]) -> (f32, f32) {
+    let pixel_count = a.len().min(b.len()) / 3;
+    if pixel_count == 0 {
+        return (1.0, 1.0);
+    }
+    let mut color_abs_sum = 0.0f64;
+    let mut chroma_abs_sum = 0.0f64;
+    for i in 0..pixel_count {
+        let base = i * 3;
+        let (ra, ga, ba) = (a[base], a[base + 1], a[base + 2]);
+        let (rb, gb, bb) = (b[base], b[base + 1], b[base + 2]);
+        color_abs_sum += ((ra - rb).abs() + (ga - gb).abs() + (ba - bb).abs()) as f64;
+        let rg_diff = ((ra - ga) - (rb - gb)).abs();
+        let gb_diff = ((ga - ba) - (gb - bb)).abs();
+        let br_diff = ((ba - ra) - (bb - rb)).abs();
+        chroma_abs_sum += (rg_diff + gb_diff + br_diff) as f64;
+    }
+    let denom = (pixel_count * 3) as f64;
+    (
+        (color_abs_sum / denom) as f32,
+        (chroma_abs_sum / denom) as f32,
+    )
+}
+
+fn verify_rotated_natural_photo_copy(a: &ImageSignature, b: &ImageSignature) -> bool {
+    if !a.rgb_valid
+        || !b.rgb_valid
+        || a.luma_128.len() != a.patch_w.saturating_mul(a.patch_h)
+        || b.luma_128.len() != b.patch_w.saturating_mul(b.patch_h)
+        || a.rgb_raw.len() != 16 * 16 * 3
+        || b.rgb_raw.len() != 16 * 16 * 3
+    {
+        return false;
+    }
+    let ar_a = a.aspect_ratio;
+    let ar_b = b.aspect_ratio;
+    for angle in [90u16, 180u16, 270u16] {
+        let ar_ok = if angle == 180 {
+            (ar_a - ar_b).abs() / ar_a.max(ar_b).max(1e-6) <= 0.05
+        } else {
+            (ar_a * ar_b - 1.0).abs() <= 0.05
+        };
+        if !ar_ok {
+            continue;
+        }
+        let (rot_a, rw, rh) = rotate_luma_u8(&a.luma_128, a.patch_w, a.patch_h, angle);
+        let common_w = rw.min(b.patch_w);
+        let common_h = rh.min(b.patch_h);
+        if common_w < PATCH_BLOCK_SIZE || common_h < PATCH_BLOCK_SIZE {
+            continue;
+        }
+        let ra = resample_luma_area_or_bilinear(&rot_a, rw, rh, common_w, common_h);
+        let rb =
+            resample_luma_area_or_bilinear(&b.luma_128, b.patch_w, b.patch_h, common_w, common_h);
+        let corr = luma_pearson_corr(&ra, &rb);
+        if corr < 0.992 {
+            continue;
+        }
+        let delta_mean = (a.luma_128_mean - b.luma_128_mean) * 255.0;
+        let (pm, p98) = eval_luma_patch_metrics(&ra, &rb, common_w, common_h, delta_mean);
+        if pm > 0.045 || p98 > 0.06 {
+            continue;
+        }
+        let rot_rgb = rotate_rgb_16(&a.rgb_raw, angle);
+        let (color_mae, chroma_mae) = rgb_color_and_chroma_mae(&rot_rgb, &b.rgb_raw);
+        let max_patch_chroma = rgb16_max_patch_chroma_mae(&rot_rgb, &b.rgb_raw);
+        if color_mae <= 0.045 && chroma_mae <= 0.035 && max_patch_chroma <= 0.08 {
+            return true;
+        }
+    }
+    false
+}
+
+fn sample_rgb16_bilinear(rgb: &[f32], u: f32, v: f32) -> (f32, f32, f32) {
+    let fx = (u * 15.0).clamp(0.0, 15.0);
+    let fy = (v * 15.0).clamp(0.0, 15.0);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(15);
+    let y1 = (y0 + 1).min(15);
+    let wx = fx - x0 as f32;
+    let wy = fy - y0 as f32;
+    let at = |x: usize, y: usize, c: usize| rgb[(y * 16 + x) * 3 + c];
+    let lerp_c = |c: usize| {
+        let top = at(x0, y0, c) + (at(x1, y0, c) - at(x0, y0, c)) * wx;
+        let bot = at(x0, y1, c) + (at(x1, y1, c) - at(x0, y1, c)) * wx;
+        top + (bot - top) * wy
+    };
+    (lerp_c(0), lerp_c(1), lerp_c(2))
+}
+
+fn roi_ncc_and_mae(
+    big: &[u8],
+    big_w: usize,
+    ox: usize,
+    oy: usize,
+    tmpl: &[u8],
+    tw: usize,
+    th: usize,
+    tmpl_mean: f64,
+    tmpl_norm: f64,
+) -> (f32, f32) {
+    let n = (tw * th) as f64;
+    let mut sum_p = 0.0f64;
+    for y in 0..th {
+        let row = (oy + y) * big_w + ox;
+        for x in 0..tw {
+            sum_p += big[row + x] as f64;
+        }
+    }
+    let mean_p = sum_p / n;
+    let mut num = 0.0f64;
+    let mut norm_p2 = 0.0f64;
+    let mut abs_sum = 0.0f64;
+    for y in 0..th {
+        let brow = (oy + y) * big_w + ox;
+        let trow = y * tw;
+        for x in 0..tw {
+            let dp = big[brow + x] as f64 - mean_p;
+            let dt = tmpl[trow + x] as f64 - tmpl_mean;
+            num += dp * dt;
+            norm_p2 += dp * dp;
+            abs_sum += (dp - dt).abs();
+        }
+    }
+    let denom = tmpl_norm * norm_p2.sqrt();
+    if denom < 1e-6 {
+        return (0.0, 1.0);
+    }
+    (
+        (num / denom).clamp(-1.0, 1.0) as f32,
+        (abs_sum / (n * 255.0)).clamp(0.0, 1.0) as f32,
+    )
+}
+
+/// Strictly checks whether `loser` is a cropped / border-trimmed sub-region INSIDE `winner`
+/// (never the reverse, so the uncropped winner is always preserved).
+fn verify_cropped_natural_photo_copy(winner: &ImageSignature, loser: &ImageSignature) -> bool {
+    if !winner.rgb_valid
+        || !loser.rgb_valid
+        || winner.luma_128.len() != winner.patch_w.saturating_mul(winner.patch_h)
+        || loser.luma_128.len() != loser.patch_w.saturating_mul(loser.patch_h)
+        || winner.rgb_raw.len() != 16 * 16 * 3
+        || loser.rgb_raw.len() != 16 * 16 * 3
+    {
+        return false;
+    }
+
+    let ar_diff_rel = (winner.aspect_ratio - loser.aspect_ratio).abs()
+        / winner.aspect_ratio.max(loser.aspect_ratio).max(1e-6);
+
+    let (wh, hh) = aspect_dims_for_max(winner.aspect_ratio, 96);
+    let (lh, lhh) = aspect_dims_for_max(loser.aspect_ratio, 96);
+    let w_hi =
+        resample_luma_area_or_bilinear(&winner.luma_128, winner.patch_w, winner.patch_h, wh, hh);
+    let l_hi =
+        resample_luma_area_or_bilinear(&loser.luma_128, loser.patch_w, loser.patch_h, lh, lhh);
+
+    let same_ar_baseline: Option<(f32, f32)> = if ar_diff_rel <= 0.015 {
+        let base_l = if lh == wh && lhh == hh {
+            std::borrow::Cow::Borrowed(l_hi.as_slice())
+        } else {
+            std::borrow::Cow::Owned(resample_luma_area_or_bilinear(&l_hi, lh, lhh, wh, hh))
+        };
+        let n_base = (wh * hh) as f64;
+        let w_mean = w_hi.iter().map(|&v| v as f64).sum::<f64>() / n_base;
+        let l_mean = base_l.iter().map(|&v| v as f64).sum::<f64>() / n_base;
+        let dm = (w_mean - l_mean) as f32;
+        let orig_mae = w_hi
+            .iter()
+            .zip(base_l.iter())
+            .map(|(&va, &vb)| ((va as f32 - vb as f32) - dm).abs())
+            .sum::<f32>()
+            / (n_base as f32 * 255.0);
+        // Same-aspect images that already agree to <= 1.5% globally at 0-shift are not a
+        // 5–25% border crop (they are a 1px shift or localized edit).
+        if orig_mae <= 0.015 {
+            return false;
+        }
+        let (orig_pm, _) = eval_luma_patch_metrics_cover_edges(&w_hi, &base_l, wh, hh, dm);
+        Some((orig_mae, orig_pm))
+    } else {
+        None
+    };
+
+    let (wc, hc) = aspect_dims_for_max(winner.aspect_ratio, 48);
+    let (lc, lhc) = aspect_dims_for_max(loser.aspect_ratio, 48);
+    let w_coarse =
+        resample_luma_area_or_bilinear(&winner.luma_128, winner.patch_w, winner.patch_h, wc, hc);
+    let l_coarse =
+        resample_luma_area_or_bilinear(&loser.luma_128, loser.patch_w, loser.patch_h, lc, lhc);
+
+    let base_scale = (wc as f32 / lc as f32).min(hc as f32 / lhc as f32);
+    let max_area_ratio = if ar_diff_rel > 0.015 { 0.99 } else { 0.97 };
+
+    let mut best_coarse: Option<(f32, usize, usize, usize, usize, f32)> = None;
+    for &mult in &[1.0f32, 0.95, 0.90, 0.85, 0.80, 0.75] {
+        if mult == 1.0 && ar_diff_rel <= 0.015 {
+            continue;
+        }
+        let sc = base_scale * mult;
+        let tw = (lc as f32 * sc).round().clamp(8.0, wc as f32) as usize;
+        let th = (lhc as f32 * sc).round().clamp(8.0, hc as f32) as usize;
+        let area_ratio = (tw * th) as f32 / (wc * hc) as f32;
+        if !(0.45..=max_area_ratio).contains(&area_ratio) {
+            continue;
+        }
+        let tmpl = resample_luma_area_or_bilinear(&l_coarse, lc, lhc, tw, th);
+        let n = (tw * th) as f64;
+        let tmean = tmpl.iter().map(|&v| v as f64).sum::<f64>() / n;
+        let tnorm = tmpl
+            .iter()
+            .map(|&v| {
+                let d = v as f64 - tmean;
+                d * d
+            })
+            .sum::<f64>()
+            .sqrt();
+        if tnorm < 1e-6 {
+            continue;
+        }
+        let max_ox = wc - tw;
+        let max_oy = hc - th;
+        let step_x = (max_ox / 12).max(1);
+        let step_y = (max_oy / 12).max(1);
+        let mut oy = 0usize;
+        loop {
+            let mut ox = 0usize;
+            loop {
+                let (ncc, _) = roi_ncc_and_mae(&w_coarse, wc, ox, oy, &tmpl, tw, th, tmean, tnorm);
+                if best_coarse.is_none_or(|b| ncc > b.0) {
+                    best_coarse = Some((ncc, ox, oy, tw, th, mult));
+                }
+                if ox >= max_ox {
+                    break;
+                }
+                ox = (ox + step_x).min(max_ox);
+            }
+            if oy >= max_oy {
+                break;
+            }
+            oy = (oy + step_y).min(max_oy);
+        }
+    }
+
+    let Some((coarse_ncc, c_ox, c_oy, _c_tw, _c_th, best_mult)) = best_coarse else {
+        return false;
+    };
+    if coarse_ncc < 0.975 {
+        return false;
+    }
+
+    // Refine on 96-scale aspect-preserving grids in a ±3px window at step=1
+    let hi_base_scale = (wh as f32 / lh as f32).min(hh as f32 / lhh as f32);
+    let tw = (lh as f32 * hi_base_scale * best_mult)
+        .round()
+        .clamp(PATCH_BLOCK_SIZE as f32, wh as f32) as usize;
+    let th = (lhh as f32 * hi_base_scale * best_mult)
+        .round()
+        .clamp(PATCH_BLOCK_SIZE as f32, hh as f32) as usize;
+    let tmpl = resample_luma_area_or_bilinear(&l_hi, lh, lhh, tw, th);
+    let n = (tw * th) as f64;
+    let tmean = tmpl.iter().map(|&v| v as f64).sum::<f64>() / n;
+    let tnorm = tmpl
+        .iter()
+        .map(|&v| {
+            let d = v as f64 - tmean;
+            d * d
+        })
+        .sum::<f64>()
+        .sqrt();
+    if tnorm < 1e-6 {
+        return false;
+    }
+
+    let est_ox = (c_ox as f32 * wh as f32 / wc as f32).round() as usize;
+    let est_oy = (c_oy as f32 * hh as f32 / hc as f32).round() as usize;
+    let max_ox = wh - tw;
+    let max_oy = hh - th;
+    let x_start = est_ox.saturating_sub(3).min(max_ox);
+    let x_end = (est_ox + 3).min(max_ox);
+    let y_start = est_oy.saturating_sub(3).min(max_oy);
+    let y_end = (est_oy + 3).min(max_oy);
+
+    let mut best_ref: Option<(f32, f32, usize, usize)> = None;
+    for oy in y_start..=y_end {
+        for ox in x_start..=x_end {
+            let (ncc, mae) = roi_ncc_and_mae(&w_hi, wh, ox, oy, &tmpl, tw, th, tmean, tnorm);
+            if best_ref.is_none_or(|b| ncc > b.0) {
+                best_ref = Some((ncc, mae, ox, oy));
+            }
+        }
+    }
+
+    let Some((roi_ncc, roi_mae, best_ox, best_oy)) = best_ref else {
+        return false;
+    };
+    if roi_ncc < 0.992 || roi_mae > 0.025 {
+        return false;
+    }
+
+    let mut roi_buf = Vec::with_capacity(tw * th);
+    let mut roi_sum = 0u64;
+    for y in 0..th {
+        let row = (best_oy + y) * wh + best_ox;
+        for x in 0..tw {
+            let v = w_hi[row + x];
+            roi_buf.push(v);
+            roi_sum += v as u64;
+        }
+    }
+    let roi_mean = roi_sum as f64 / n;
+    let roi_var = roi_buf
+        .iter()
+        .map(|&v| {
+            let d = v as f64 - roi_mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    let roi_std = roi_var.sqrt();
+    let tmpl_std = ((tnorm * tnorm) / n).sqrt();
+    if tmpl_std < 1e-6 {
+        return false;
+    }
+    let std_ratio = roi_std / tmpl_std;
+    if !(0.90..=1.11).contains(&std_ratio) {
+        return false;
+    }
+    let delta_mean = (roi_mean - tmean) as f32;
+    let (roi_pm, roi_p98) =
+        eval_luma_patch_metrics_cover_edges(&roi_buf, &tmpl, tw, th, delta_mean);
+    if roi_pm > 0.06 || roi_p98 > 0.07 {
+        return false;
+    }
+    if let Some((orig_mae, orig_pm)) = same_ar_baseline {
+        if roi_mae > orig_mae * 0.6 || roi_pm > orig_pm * 0.5 {
+            return false;
+        }
+    }
+
+    // Check coarse 16x16 RGB color/chroma consistency (including 4x4 local-patch chroma)
+    let u0 = best_ox as f32 / wh as f32;
+    let u1 = (best_ox + tw) as f32 / wh as f32;
+    let v0 = best_oy as f32 / hh as f32;
+    let v1 = (best_oy + th) as f32 / hh as f32;
+    let mut roi_rgb = Vec::with_capacity(16 * 16 * 3);
+    for y in 0..16usize {
+        let vf = v0 + (v1 - v0) * (y as f32 / 15.0);
+        for x in 0..16usize {
+            let uf = u0 + (u1 - u0) * (x as f32 / 15.0);
+            let (ra, ga, ba) = sample_rgb16_bilinear(&winner.rgb_raw, uf, vf);
+            roi_rgb.push(ra);
+            roi_rgb.push(ga);
+            roi_rgb.push(ba);
+        }
+    }
+    let (roi_color_mae, roi_chroma_mae) = rgb_color_and_chroma_mae(&roi_rgb, &loser.rgb_raw);
+    let roi_max_patch_chroma = rgb16_max_patch_chroma_mae(&roi_rgb, &loser.rgb_raw);
+    roi_color_mae <= 0.05 && roi_chroma_mae <= 0.04 && roi_max_patch_chroma <= 0.08
+}
+
+/// Principled duplicate-pair verifier (Policy v5) that enforces strict 0-shift protection on
+/// `GraphicOrDocument` assets while allowing calibrated color-profile conversions, uniform
+/// recompression ringing, and `NaturalPhoto`-only rotation / crop-trim registration.
+pub fn verify_duplicate_pair_advanced(
+    winner: &ImageSignature,
+    loser: &ImageSignature,
+    ctx: DuplicatePairContext,
+) -> std::result::Result<(VisualSimilarity, Option<&'static str>), (VisualSimilarity, String)> {
+    let res = verify_visual_duplicate_pair(winner, loser);
+    let Err((sim, reason)) = res else {
+        return Ok((res.unwrap(), None));
+    };
+
+    // 1. Low-variance / solid identical copy paths
+    if sim.low_variance_warning {
+        let base_ok = sim.aspect_ratio_diff <= 0.01
+            && sim.color_mae <= 0.005
+            && sim.chroma_mae <= 0.005
+            && sim.max_patch_chroma_mae <= 0.02
+            && sim.max_patch_mae <= 0.01
+            && sim.p98_luma_diff <= 0.01;
+        if ctx.same_unique_stem && sim.dhash_distance == 0 && base_ok {
+            return Ok((sim, Some("동일 파일명 저대비 사본")));
+        }
+        if ctx.same_subsec_exif_and_dims && sim.dhash_distance <= 6 && base_ok {
+            return Ok((sim, Some("동일 촬영시각 저대비 사본")));
+        }
+        return Err((sim, reason));
+    }
+
+    // 2. Same-unique-stem paths (Display P3<->sRGB, HEIC gamma, flat-gradient jitter, ±1px shift, line-art ringing)
+    if ctx.same_unique_stem {
+        if sim.dhash_distance == 0
+            && sim.aspect_ratio_diff <= 0.01
+            && sim.max_patch_mae <= 0.035
+            && sim.p98_luma_diff <= 0.035
+            && sim.color_mae <= 0.08
+            && sim.chroma_mae <= 0.14
+            && sim.max_patch_chroma_mae <= sim.chroma_mae * 2.5 + 0.03
+            && sim.rgb_correlation >= 0.97
+        {
+            return Ok((sim, Some("색공간 변환 사본")));
+        }
+
+        let max_color_mae = if sim.rgb_correlation >= 0.998
+            && sim.dhash_distance == 0
+            && sim.chroma_mae <= 0.01
+            && sim.max_patch_chroma_mae <= 0.03
+        {
+            0.045
+        } else {
+            SAFE_MAX_COLOR_MAE
+        };
+        let common_ok = sim.aspect_ratio_diff <= 0.01
+            && sim.color_mae <= max_color_mae
+            && sim.chroma_mae <= 0.025
+            && sim.max_patch_chroma_mae <= 0.06;
+
+        if common_ok {
+            if sim.rgb_correlation >= 0.999
+                && sim.max_patch_mae <= 0.01
+                && sim.p98_luma_diff <= 0.01
+                && sim.chroma_mae <= 0.005
+            {
+                return Ok((sim, Some("동일 파일명 평탄 그라디언트 사본")));
+            }
+            if sim.dhash_distance <= 1 && sim.rgb_correlation >= 0.994 {
+                let (shifted_pm, shifted_p98) = compute_min_shifted_patch_metrics(winner, loser, 1);
+                let (max_pm, max_p98) = if sim.rgb_correlation >= 0.998 && sim.dhash_distance == 0 {
+                    (0.18, 0.22)
+                } else {
+                    (0.12, 0.14)
+                };
+                if (shifted_pm <= SAFE_MAX_PATCH_MAE && shifted_p98 <= SAFE_MAX_P98_LUMA_DIFF)
+                    || (shifted_pm <= max_pm
+                        && shifted_p98 <= max_p98
+                        && shifted_pm <= shifted_p98 * 2.5 + 0.02)
+                {
+                    return Ok((sim, Some("동일 파일명 재압축·미세 정렬 사본")));
+                }
+                if sim.dhash_distance == 0
+                    && sim.chroma_mae <= 0.005
+                    && sim.max_patch_chroma_mae <= 0.01
+                    && shifted_pm <= 0.40
+                    && shifted_p98 <= 0.42
+                    && shifted_pm <= shifted_p98 * 1.15 + 0.01
+                {
+                    return Ok((sim, Some("동일 파일명 라인아트 균일 링잉 사본")));
+                }
+                if sim.dhash_distance == 0
+                    && sim.chroma_mae <= 0.006
+                    && shifted_pm <= 0.18
+                    && shifted_p98 <= 0.22
+                    && shifted_pm <= shifted_p98 * 2.6 + 0.02
+                {
+                    return Ok((sim, Some("동일 파일명 저해상도 경계 크롭 사본")));
+                }
+            }
+        }
+    }
+
+    // 3. Distinct-filename uniform downscale ringing (blocks localized gifticon barcode edits via pm <= p98 * 1.2)
+    if sim.rgb_correlation >= 0.9995
+        && sim.dhash_distance == 0
+        && sim.aspect_ratio_diff <= 0.01
+        && sim.color_mae <= SAFE_MAX_COLOR_MAE
+        && sim.chroma_mae <= 0.02
+        && sim.max_patch_chroma_mae <= 0.05
+        && sim.max_patch_mae <= 0.05
+        && sim.max_patch_mae <= sim.p98_luma_diff * 1.2
+    {
+        return Ok((sim, Some("균일 재압축 사본")));
+    }
+
+    // 4. NaturalPhoto-only geometric registration (rotation and uncropped-winner crop/trim)
+    if ctx.domain_a == ContentDomain::NaturalPhoto && ctx.domain_b == ContentDomain::NaturalPhoto {
+        if verify_rotated_natural_photo_copy(winner, loser) {
+            return Ok((sim, Some("회전 사본")));
+        }
+        if verify_cropped_natural_photo_copy(winner, loser) {
+            return Ok((sim, Some("크롭·테두리 잘림 사본")));
+        }
+    }
+
+    Err((sim, reason))
+}
+
+/// Detects a `NaturalPhoto` pair whose overall scene/background matches almost identically while
+/// 1–3 localized regions were edited, obscured, or painted over (mosaic/sticker/blur/highlighter).
+/// Intentionally keeps these pairs in manual review (`HeldBack`, never auto-merged or stacked).
+pub fn detect_partial_edit_pair(
+    a: &ImageSignature,
+    b: &ImageSignature,
+    domain_a: ContentDomain,
+    domain_b: ContentDomain,
+) -> Option<String> {
+    if domain_a != ContentDomain::NaturalPhoto || domain_b != ContentDomain::NaturalPhoto {
+        return None;
+    }
+    let sim = compare_signatures(a, b);
+    if sim.low_variance_warning
+        || sim.aspect_ratio_diff > 0.01
+        || sim.dhash_distance > 4
+        || sim.rgb_correlation < 0.90
+    {
+        return None;
+    }
+    let len_a = a.patch_w.saturating_mul(a.patch_h);
+    let len_b = b.patch_w.saturating_mul(b.patch_h);
+    if len_a == 0
+        || len_b == 0
+        || a.luma_128.len() != len_a
+        || b.luma_128.len() != len_b
+        || a.patch_w < PATCH_BLOCK_SIZE
+        || a.patch_h < PATCH_BLOCK_SIZE
+        || b.patch_w < PATCH_BLOCK_SIZE
+        || b.patch_h < PATCH_BLOCK_SIZE
+    {
+        return None;
+    }
+
+    let common_w = a.patch_w.min(b.patch_w);
+    let common_h = a.patch_h.min(b.patch_h);
+    let grid_a = if a.patch_w == common_w && a.patch_h == common_h {
+        std::borrow::Cow::Borrowed(a.luma_128.as_slice())
+    } else {
+        std::borrow::Cow::Owned(box_downsample_luma(
+            &a.luma_128,
+            a.patch_w,
+            a.patch_h,
+            common_w,
+            common_h,
+        ))
+    };
+    let grid_b = if b.patch_w == common_w && b.patch_h == common_h {
+        std::borrow::Cow::Borrowed(b.luma_128.as_slice())
+    } else {
+        std::borrow::Cow::Owned(box_downsample_luma(
+            &b.luma_128,
+            b.patch_w,
+            b.patch_h,
+            common_w,
+            common_h,
+        ))
+    };
+
+    let delta_mean = (a.luma_128_mean - b.luma_128_mean) * 255.0;
+    let total_px = grid_a.len();
+    let mut matching_px = 0usize;
+    let mut edited_px = 0usize;
+    for (&va, &vb) in grid_a.iter().zip(grid_b.iter()) {
+        let d = (((va as f32 - vb as f32) - delta_mean).abs()) / 255.0;
+        if d <= 0.03 {
+            matching_px += 1;
+        }
+        if d > 0.06 {
+            edited_px += 1;
+        }
+    }
+    let matching_px_ratio = matching_px as f32 / total_px as f32;
+    let edited_px_ratio = edited_px as f32 / total_px as f32;
+
+    // 8x8 block connected components (4-neighbor BFS)
+    let gx = common_w / PATCH_BLOCK_SIZE;
+    let gy = common_h / PATCH_BLOCK_SIZE;
+    let total_blocks = gx * gy;
+    let mut diff_mask = vec![false; total_blocks];
+    let mut total_diff_blocks = 0usize;
+    for by in 0..gy {
+        for bx in 0..gx {
+            let mut sum_abs = 0.0f32;
+            for py in 0..PATCH_BLOCK_SIZE {
+                let row = (by * PATCH_BLOCK_SIZE + py) * common_w + bx * PATCH_BLOCK_SIZE;
+                for px in 0..PATCH_BLOCK_SIZE {
+                    let va = grid_a[row + px] as f32;
+                    let vb = grid_b[row + px] as f32;
+                    sum_abs += ((va - vb) - delta_mean).abs();
+                }
+            }
+            let mae = sum_abs / ((PATCH_BLOCK_SIZE * PATCH_BLOCK_SIZE) as f32 * 255.0);
+            if mae > 0.04 {
+                diff_mask[by * gx + bx] = true;
+                total_diff_blocks += 1;
+            }
+        }
+    }
+
+    if total_diff_blocks > 0 {
+        let mut visited = vec![false; total_blocks];
+        let mut comp_sizes: Vec<usize> = Vec::new();
+        let mut queue: Vec<(usize, usize)> = Vec::new();
+        for sy in 0..gy {
+            for sx in 0..gx {
+                let start = sy * gx + sx;
+                if !diff_mask[start] || visited[start] {
+                    continue;
+                }
+                visited[start] = true;
+                queue.clear();
+                queue.push((sx, sy));
+                let mut size = 0usize;
+                let mut head = 0usize;
+                while head < queue.len() {
+                    let (cx, cy) = queue[head];
+                    head += 1;
+                    size += 1;
+                    let neighbors = [
+                        (cx.wrapping_sub(1), cy),
+                        (cx + 1, cy),
+                        (cx, cy.wrapping_sub(1)),
+                        (cx, cy + 1),
+                    ];
+                    for (nx, ny) in neighbors {
+                        if nx < gx && ny < gy {
+                            let ni = ny * gx + nx;
+                            if diff_mask[ni] && !visited[ni] {
+                                visited[ni] = true;
+                                queue.push((nx, ny));
+                            }
+                        }
+                    }
+                }
+                comp_sizes.push(size);
+            }
+        }
+        comp_sizes.sort_unstable_by(|x, y| y.cmp(x));
+        let comp_count = comp_sizes.len();
+        let top2: usize = comp_sizes.iter().take(2).sum();
+        let top2_share = top2 as f32 / total_diff_blocks as f32;
+        let diff_block_ratio = total_diff_blocks as f32 / total_blocks.max(1) as f32;
+
+        if matching_px_ratio >= 0.80
+            && (0.002..=0.22).contains(&edited_px_ratio)
+            && (1..=3).contains(&comp_count)
+            && top2_share >= 0.85
+            && diff_block_ratio <= 0.30
+        {
+            return Some(format!(
+                "부분 편집·가림 의심 (배경 {:.1}% 일치 · 국소 변경 {}개 영역, {:.1}%)",
+                matching_px_ratio * 100.0,
+                comp_count,
+                edited_px_ratio * 100.0
+            ));
+        }
+    }
+
+    if matching_px_ratio >= 0.85 && sim.chroma_mae <= 0.03 && sim.max_patch_chroma_mae >= 0.10 {
+        return Some(format!(
+            "부분 색상 편집·마킹 의심 (배경 {:.1}% 일치 · 국소 색차 {:.2})",
+            matching_px_ratio * 100.0,
+            sim.max_patch_chroma_mae
+        ));
+    }
+
+    None
 }
 
 /// Ultra-strict pixel-identity verifier used ONLY on 2nd-pass high-resolution (`size=preview`)
@@ -3915,5 +5143,342 @@ mod tests {
         let (kind, reason) = evaluate_stack_sequence_candidate(&frames, &HashMap::new()).unwrap();
         assert_eq!(kind, StackCandidateKind::SimilarScene, "{reason}");
         assert!(reason.contains("내부 사본 1쌍 포함"), "{reason}");
+    }
+
+    #[test]
+    fn test_content_domain_separates_natural_photos_from_ui_and_gifticons() {
+        // Flat white background + sharp black barcode-like vertical stripes, no camera EXIF -> GraphicOrDocument
+        let mut gifticon = RgbImage::from_pixel(160, 160, Rgb([255, 255, 255]));
+        for y in 110..145 {
+            for x in 20..140 {
+                if (x / 4) % 2 == 0 {
+                    gifticon.put_pixel(x, y, Rgb([0, 0, 0]));
+                }
+            }
+        }
+        let sig_ui = decode_image_signature(&encode_rgb(&gifticon, ImageFormat::Png)).unwrap();
+        assert_eq!(
+            classify_content_domain("1525668613687.jpg", false, &sig_ui),
+            ContentDomain::GraphicOrDocument
+        );
+        // Tall mobile aspect ratio without camera EXIF -> GraphicOrDocument
+        let tall = make_colorful_pattern(120, 260);
+        let sig_tall = decode_image_signature(&encode_rgb(&tall, ImageFormat::Jpeg)).unwrap();
+        assert_eq!(
+            classify_content_domain("photo.jpg", false, &sig_tall),
+            ContentDomain::GraphicOrDocument
+        );
+        // Natural textured pattern -> NaturalPhoto
+        let nat = make_colorful_pattern(240, 180);
+        let sig_nat = decode_image_signature(&encode_rgb(&nat, ImageFormat::Jpeg)).unwrap();
+        assert_eq!(
+            classify_content_domain("DSC_0001.JPG", false, &sig_nat),
+            ContentDomain::NaturalPhoto
+        );
+        // Screenshot filename always -> GraphicOrDocument even with camera EXIF flag
+        assert_eq!(
+            classify_content_domain("IMG_0001.PNG", true, &sig_nat),
+            ContentDomain::GraphicOrDocument
+        );
+    }
+
+    #[test]
+    fn test_advanced_verifier_color_profile_heic_gamma_lowvar_and_uniform_ringing() {
+        let base = make_colorful_pattern(200, 150);
+        let sig_base = decode_image_signature(&encode_rgb(&base, ImageFormat::Png)).unwrap();
+
+        // 1. P3<->sRGB uniform chroma shift on same unique stem passes; localized highlight rejected
+        let mut p3_shift = base.clone();
+        for p in p3_shift.pixels_mut() {
+            // Shift chroma uniformly while keeping luma nearly unchanged
+            let r = (p[0] as i16 + 18).clamp(0, 255) as u8;
+            let g = (p[1] as i16 - 9).clamp(0, 255) as u8;
+            let b = (p[2] as i16 - 9).clamp(0, 255) as u8;
+            *p = Rgb([r, g, b]);
+        }
+        let sig_p3 = decode_image_signature(&encode_rgb(&p3_shift, ImageFormat::Png)).unwrap();
+        let same_ctx = DuplicatePairContext {
+            same_unique_stem: true,
+            same_subsec_exif_and_dims: false,
+            domain_a: ContentDomain::NaturalPhoto,
+            domain_b: ContentDomain::NaturalPhoto,
+        };
+        let distinct_ctx = DuplicatePairContext {
+            same_unique_stem: false,
+            same_subsec_exif_and_dims: false,
+            domain_a: ContentDomain::NaturalPhoto,
+            domain_b: ContentDomain::NaturalPhoto,
+        };
+        assert!(verify_visual_duplicate_pair(&sig_base, &sig_p3).is_err());
+        let (_, tag) = verify_duplicate_pair_advanced(&sig_base, &sig_p3, same_ctx).unwrap();
+        assert_eq!(tag, Some("색공간 변환 사본"));
+
+        // 2. HEIC gamma shift (color_mae ~ 0.039) on same unique stem passes
+        let mut gamma = base.clone();
+        for p in gamma.pixels_mut() {
+            *p = Rgb([
+                p[0].saturating_add(10),
+                p[1].saturating_add(10),
+                p[2].saturating_add(10),
+            ]);
+        }
+        let sig_gamma = decode_image_signature(&encode_rgb(&gamma, ImageFormat::Png)).unwrap();
+        assert!(verify_visual_duplicate_pair(&sig_base, &sig_gamma).is_err());
+        assert!(verify_duplicate_pair_advanced(&sig_base, &sig_gamma, same_ctx).is_ok());
+
+        // 3. Same subsec EXIF + identical dims allows low-variance copy even on distinct filenames
+        let black = RgbImage::from_pixel(160, 120, Rgb([0, 0, 0]));
+        let sig_black = decode_image_signature(&encode_rgb(&black, ImageFormat::Png)).unwrap();
+        let subsec_ctx = DuplicatePairContext {
+            same_unique_stem: false,
+            same_subsec_exif_and_dims: true,
+            domain_a: ContentDomain::NaturalPhoto,
+            domain_b: ContentDomain::NaturalPhoto,
+        };
+        assert!(verify_duplicate_pair_advanced(&sig_black, &sig_black, distinct_ctx).is_err());
+        let (_, lv_tag) =
+            verify_duplicate_pair_advanced(&sig_black, &sig_black, subsec_ctx).unwrap();
+        assert_eq!(lv_tag, Some("동일 촬영시각 저대비 사본"));
+
+        // 4. Distinct-filename uniform downscale ringing (pm <= p98*1.2) passes while localized
+        //    gifticon barcode diff (pm=5.3%, p98=0.8%) stays rejected
+        let mut hc = RgbImage::new(128, 128);
+        for y in 0..128 {
+            for x in 0..128 {
+                let v = if ((x / 16) + (y / 16)) % 2 == 0 {
+                    30u8
+                } else {
+                    225u8
+                };
+                hc.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        let mut hc_ring = hc.clone();
+        for y in 0..128 {
+            for x in 0..128 {
+                let p = hc_ring.get_pixel(x, y);
+                let delta: i16 = if (x + y) % 2 == 0 { 11 } else { -11 };
+                let nv = (p[0] as i16 + delta).clamp(0, 255) as u8;
+                hc_ring.put_pixel(x, y, Rgb([nv, nv, nv]));
+            }
+        }
+        let sig_hc = decode_image_signature(&encode_rgb(&hc, ImageFormat::Png)).unwrap();
+        let sig_hc_ring = decode_image_signature(&encode_rgb(&hc_ring, ImageFormat::Png)).unwrap();
+        assert!(verify_visual_duplicate_pair(&sig_hc, &sig_hc_ring).is_err());
+        let (_, ring_tag) =
+            verify_duplicate_pair_advanced(&sig_hc, &sig_hc_ring, distinct_ctx).unwrap();
+        assert_eq!(ring_tag, Some("균일 재압축 사본"));
+
+        // Localized small barcode-like diff (high pm, near-zero p98) on distinct filenames stays rejected
+        let mut barcode_diff = hc.clone();
+        for y in 56..64 {
+            for x in 56..64 {
+                barcode_diff.put_pixel(x, y, Rgb([120, 120, 120]));
+            }
+        }
+        let sig_bc = decode_image_signature(&encode_rgb(&barcode_diff, ImageFormat::Png)).unwrap();
+        assert!(verify_duplicate_pair_advanced(&sig_hc, &sig_bc, distinct_ctx).is_err());
+    }
+
+    #[test]
+    fn test_advanced_verifier_rotated_and_cropped_natural_photos_block_ui_and_reverse_crop() {
+        let nat = make_colorful_pattern(240, 180);
+        let rot90 = image::imageops::rotate90(&nat);
+        let rot180 = image::imageops::rotate180(&nat);
+        let crop_sq = image::imageops::crop_imm(&nat, 30, 0, 180, 180).to_image();
+
+        let sig_nat = decode_image_signature(&encode_rgb(&nat, ImageFormat::Png)).unwrap();
+        let sig_r90 = decode_image_signature(&encode_rgb(&rot90, ImageFormat::Png)).unwrap();
+        let sig_r180 = decode_image_signature(&encode_rgb(&rot180, ImageFormat::Png)).unwrap();
+        let sig_crop = decode_image_signature(&encode_rgb(&crop_sq, ImageFormat::Png)).unwrap();
+
+        let nat_ctx = DuplicatePairContext {
+            same_unique_stem: false,
+            same_subsec_exif_and_dims: false,
+            domain_a: ContentDomain::NaturalPhoto,
+            domain_b: ContentDomain::NaturalPhoto,
+        };
+        let ui_ctx = DuplicatePairContext {
+            same_unique_stem: false,
+            same_subsec_exif_and_dims: false,
+            domain_a: ContentDomain::GraphicOrDocument,
+            domain_b: ContentDomain::GraphicOrDocument,
+        };
+
+        let rot270 = image::imageops::rotate270(&nat);
+        let sig_r270 = decode_image_signature(&encode_rgb(&rot270, ImageFormat::Png)).unwrap();
+        let (_, tag90) = verify_duplicate_pair_advanced(&sig_nat, &sig_r90, nat_ctx).unwrap();
+        assert_eq!(tag90, Some("회전 사본"));
+        let (_, tag180) = verify_duplicate_pair_advanced(&sig_nat, &sig_r180, nat_ctx).unwrap();
+        assert_eq!(tag180, Some("회전 사본"));
+        let (_, tag270) = verify_duplicate_pair_advanced(&sig_nat, &sig_r270, nat_ctx).unwrap();
+        assert_eq!(tag270, Some("회전 사본"));
+        let (_, tag_crop) = verify_duplicate_pair_advanced(&sig_nat, &sig_crop, nat_ctx).unwrap();
+        assert_eq!(tag_crop, Some("크롭·테두리 잘림 사본"));
+
+        // High-res 2nd-pass preview signatures (256x256 / 512x128) must also pass via area downsampling
+        let hi_nat = decode_high_res_image_signature(&encode_rgb(&nat, ImageFormat::Png)).unwrap();
+        let hi_crop =
+            decode_high_res_image_signature(&encode_rgb(&crop_sq, ImageFormat::Png)).unwrap();
+        let (_, hi_crop_tag) = verify_duplicate_pair_advanced(&hi_nat, &hi_crop, nat_ctx).unwrap();
+        assert_eq!(hi_crop_tag, Some("크롭·테두리 잘림 사본"));
+
+        // Reversed direction (cropped winner, uncropped loser) MUST be rejected to preserve uncropped original
+        assert!(verify_duplicate_pair_advanced(&sig_crop, &sig_nat, nat_ctx).is_err());
+        // GraphicOrDocument NEVER gets rotation/crop registration
+        assert!(verify_duplicate_pair_advanced(&sig_nat, &sig_r90, ui_ctx).is_err());
+        assert!(verify_duplicate_pair_advanced(&sig_nat, &sig_crop, ui_ctx).is_err());
+
+        // Localized equal-luma chroma highlight (highlighter/sticker) MUST be rejected on rotated & cropped copies
+        let mut tinted = nat.clone();
+        for y in 60..110 {
+            for x in 90..150 {
+                let p = tinted.get_pixel(x, y);
+                let r = (p[0] as i16 + 70).clamp(0, 255) as u8;
+                let g = (p[1] as i16 - 35).clamp(0, 255) as u8;
+                let b = (p[2] as i16 - 35).clamp(0, 255) as u8;
+                tinted.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        let tinted_r90 = image::imageops::rotate90(&tinted);
+        let tinted_crop = image::imageops::crop_imm(&tinted, 30, 0, 180, 180).to_image();
+        let sig_tinted_r90 =
+            decode_image_signature(&encode_rgb(&tinted_r90, ImageFormat::Png)).unwrap();
+        let sig_tinted_crop =
+            decode_image_signature(&encode_rgb(&tinted_crop, ImageFormat::Png)).unwrap();
+        assert!(
+            verify_duplicate_pair_advanced(&sig_nat, &sig_tinted_r90, nat_ctx).is_err(),
+            "localized chroma edit on rotated photo must be rejected"
+        );
+        assert!(
+            verify_duplicate_pair_advanced(&sig_nat, &sig_tinted_crop, nat_ctx).is_err(),
+            "localized chroma edit on cropped photo must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_detect_partial_edit_pair_flags_localized_natural_photo_edit_and_ignores_ui_and_bursts()
+    {
+        let mut boxed = make_colorful_pattern(320, 240);
+        let sig_orig =
+            decode_high_res_image_signature(&encode_rgb(&boxed, ImageFormat::Png)).unwrap();
+        for y in 108..124 {
+            for x in 148..164 {
+                boxed.put_pixel(x, y, Rgb([245, 240, 230]));
+            }
+        }
+        let sig_boxed =
+            decode_high_res_image_signature(&encode_rgb(&boxed, ImageFormat::Png)).unwrap();
+
+        let msg = detect_partial_edit_pair(
+            &sig_orig,
+            &sig_boxed,
+            ContentDomain::NaturalPhoto,
+            ContentDomain::NaturalPhoto,
+        )
+        .expect("localized white-box edit on natural photo must be flagged");
+        assert!(msg.contains("부분 편집·가림 의심"), "{msg}");
+
+        // Ignored on GraphicOrDocument
+        assert!(detect_partial_edit_pair(
+            &sig_orig,
+            &sig_boxed,
+            ContentDomain::GraphicOrDocument,
+            ContentDomain::GraphicOrDocument,
+        )
+        .is_none());
+
+        // Ignored on globally shifted burst frames
+        let shifted = shift_image_horizontal(&make_colorful_pattern(320, 240), 12);
+        let sig_shifted =
+            decode_high_res_image_signature(&encode_rgb(&shifted, ImageFormat::Png)).unwrap();
+        assert!(detect_partial_edit_pair(
+            &sig_orig,
+            &sig_shifted,
+            ContentDomain::NaturalPhoto,
+            ContentDomain::NaturalPhoto,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_stack_pre_dedup_internal_copies_with_25h_mtime_and_filter_derivative() {
+        let base = make_colorful_pattern(240, 180);
+        let frame2 = shift_image_horizontal(&base, 6);
+        let sig1 = decode_image_signature(&encode_rgb(&base, ImageFormat::Png)).unwrap();
+        let sig2 = decode_image_signature(&encode_rgb(&frame2, ImageFormat::Png)).unwrap();
+
+        // 4-frame burst with +25h backup copies on both unique stems -> pre-dedup collapses copies cleanly
+        let frames_25h = vec![
+            BurstFrameInput {
+                asset_id: "pd-1",
+                file_name: "IMG_2824.JPG",
+                exif_capture_iso: Some("2021-04-11T13:12:14Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "pd-2",
+                file_name: "IMG_2824.JPG",
+                exif_capture_iso: Some("2021-04-12T14:27:47Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "pd-3",
+                file_name: "IMG_2825.JPG",
+                exif_capture_iso: Some("2021-04-11T13:12:14Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig2,
+            },
+            BurstFrameInput {
+                asset_id: "pd-4",
+                file_name: "IMG_2825.JPG",
+                exif_capture_iso: Some("2021-04-12T14:27:47Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig2,
+            },
+        ];
+        let (kind, reason) =
+            evaluate_stack_sequence_candidate(&frames_25h, &HashMap::new()).unwrap();
+        assert_eq!(kind, StackCandidateKind::SimilarScene, "{reason}");
+        assert!(reason.contains("내부 사본 2쌍 포함"), "{reason}");
+
+        // Color-filtered derivative saved 48h later -> SimilarScene
+        let mut filtered = base.clone();
+        for p in filtered.pixels_mut() {
+            *p = Rgb([
+                p[0].saturating_add(10),
+                p[1].saturating_add(4),
+                p[2].saturating_sub(8),
+            ]);
+        }
+        let sig_filt = decode_image_signature(&encode_rgb(&filtered, ImageFormat::Png)).unwrap();
+        let deriv_48h = vec![
+            BurstFrameInput {
+                asset_id: "cf-1",
+                file_name: "IMG_1001.JPG",
+                exif_capture_iso: Some("2020-01-10T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "cf-2",
+                file_name: "FILTERED_1001.JPG",
+                exif_capture_iso: Some("2020-01-12T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_filt,
+            },
+        ];
+        let (dkind, dreason) =
+            evaluate_stack_sequence_candidate(&deriv_48h, &HashMap::new()).unwrap();
+        assert_eq!(dkind, StackCandidateKind::SimilarScene, "{dreason}");
+        assert!(dreason.contains("색감·필터 보정 파생본"), "{dreason}");
     }
 }

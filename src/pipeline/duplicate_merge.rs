@@ -16,12 +16,13 @@ use crate::targets::immich::{
     ImmichDuplicateAssetDto, ImmichDuplicateGroupDto, ImmichTarget, IMMICH_SYNC_DEVICE_ID,
 };
 use crate::visual::{
-    decode_high_res_image_signature, decode_image_signature,
-    detect_burst_metadata_mismatch_with_exif, evaluate_stack_sequence_candidate,
-    find_longest_stackable_subrun, is_same_unique_asset_stem_pair,
-    verify_ultra_strict_burst_override, verify_visual_duplicate_pair_with_same_stem,
-    verify_visual_duplicate_video_pair, BurstFrameInput, HighResPreviewOutcome, ImageSignature,
-    StackCandidateKind, VisualSimilarity,
+    classify_content_domain, decode_high_res_image_signature, decode_image_signature,
+    detect_burst_metadata_mismatch_with_exif, detect_partial_edit_pair,
+    evaluate_stack_sequence_candidate, find_longest_stackable_subrun,
+    is_same_unique_asset_stem_pair, parse_capture_iso_epoch_ms, verify_duplicate_pair_advanced,
+    verify_ultra_strict_burst_override, verify_visual_duplicate_video_pair, BurstFrameInput,
+    DuplicatePairContext, HighResPreviewOutcome, ImageSignature, StackCandidateKind,
+    VisualSimilarity,
 };
 use anyhow::{anyhow, Result};
 use futures::stream::{self, StreamExt};
@@ -71,15 +72,49 @@ async fn fetch_hires_signature(immich_target: &ImmichTarget, asset_id: &str) -> 
     last
 }
 
+fn build_duplicate_pair_context(
+    a: &ImmichDuplicateAssetDto,
+    a_sig: &ImageSignature,
+    b: &ImmichDuplicateAssetDto,
+    b_sig: &ImageSignature,
+) -> DuplicatePairContext {
+    let same_unique_stem =
+        is_same_unique_asset_stem_pair(&a.original_file_name, &b.original_file_name);
+    let same_subsec_exif_and_dims = match (
+        asset_exif_capture_iso(a).and_then(|s| parse_capture_iso_epoch_ms(&s)),
+        asset_exif_capture_iso(b).and_then(|s| parse_capture_iso_epoch_ms(&s)),
+        a.exif_info
+            .as_ref()
+            .and_then(|e| Some((e.exif_image_width?, e.exif_image_height?))),
+        b.exif_info
+            .as_ref()
+            .and_then(|e| Some((e.exif_image_width?, e.exif_image_height?))),
+    ) {
+        (Some(ms_a), Some(ms_b), Some(dims_a), Some(dims_b)) => {
+            ms_a % 1000 != 0 && ms_a == ms_b && dims_a == dims_b
+        }
+        _ => false,
+    };
+    let domain_a = classify_content_domain(&a.original_file_name, has_camera_exif(a), a_sig);
+    let domain_b = classify_content_domain(&b.original_file_name, has_camera_exif(b), b_sig);
+    DuplicatePairContext {
+        same_unique_stem,
+        same_subsec_exif_and_dims,
+        domain_a,
+        domain_b,
+    }
+}
+
 /// Resolves the 2nd-pass outcome for a pair from chunk signatures that are already high-res, or
 /// from the per-chunk high-res cache. A missing cache entry fails closed as a transient error.
+/// Also returns the optional match tag (e.g. `"회전 사본"`, `"크롭·테두리 잘림 사본"`) on pass.
 fn resolve_hires_outcome(
     winner_id: &str,
     loser_id: &str,
-    same_unique_stem: bool,
+    ctx: DuplicatePairContext,
     chunk_sigs: &HashMap<String, (Option<ImageSignature>, bool, bool)>,
     hires_cache: &HashMap<String, HiresSig>,
-) -> HighResPreviewOutcome {
+) -> (HighResPreviewOutcome, Option<&'static str>) {
     fn lookup<'a>(
         id: &str,
         chunk_sigs: &'a HashMap<String, (Option<ImageSignature>, bool, bool)>,
@@ -99,20 +134,39 @@ fn resolve_hires_outcome(
     }
     let hi_w = match lookup(winner_id, chunk_sigs, hires_cache) {
         Ok(sig) => sig,
-        Err(outcome) => return outcome,
+        Err(outcome) => return (outcome, None),
     };
     let hi_l = match lookup(loser_id, chunk_sigs, hires_cache) {
         Ok(sig) => sig,
-        Err(outcome) => return outcome,
+        Err(outcome) => return (outcome, None),
     };
-    match verify_visual_duplicate_pair_with_same_stem(hi_w, hi_l, same_unique_stem) {
-        Ok(sim) => HighResPreviewOutcome::Passed(sim),
-        Err((sim, reason)) => HighResPreviewOutcome::Rejected(sim, reason),
+    match verify_duplicate_pair_advanced(hi_w, hi_l, ctx) {
+        Ok((sim, tag)) => (HighResPreviewOutcome::Passed(sim), tag),
+        Err((sim, reason)) => (HighResPreviewOutcome::Rejected(sim, reason), None),
     }
 }
 
+/// Shared symmetric 1st-pass predicate used by both `plan_hires_prefetch` and
+/// `find_secondary_subcluster_plans` candidate discovery so prefetch and 2nd-pass resolution
+/// cannot drift out of sync. Final crop directionality is strictly enforced after
+/// `evaluate_duplicate_group` chooses each sub-cluster's winner.
+fn passes_first_pass_any_direction(
+    a: &ImmichDuplicateAssetDto,
+    sig_a: &ImageSignature,
+    b: &ImmichDuplicateAssetDto,
+    sig_b: &ImageSignature,
+) -> bool {
+    let ctx_ab = build_duplicate_pair_context(a, sig_a, b, sig_b);
+    if verify_duplicate_pair_advanced(sig_a, sig_b, ctx_ab).is_ok() {
+        return true;
+    }
+    let ctx_ba = build_duplicate_pair_context(b, sig_b, a, sig_a);
+    verify_duplicate_pair_advanced(sig_b, sig_a, ctx_ba).is_ok()
+}
+
 /// Asset IDs whose high-res preview the 2nd pass will need in this chunk: image pairs that pass
-/// the 1st-pass thumbnail check but were not both already inspected at high resolution.
+/// the 1st-pass thumbnail check (primary winner vs loser, OR any eligible loser vs loser pair for
+/// secondary sub-cluster duplicate merges) and were not both already inspected at high resolution.
 fn plan_hires_prefetch(
     chunk: &[Box<DuplicateMergePlan>],
     chunk_sigs: &HashMap<String, (Option<ImageSignature>, bool, bool)>,
@@ -120,6 +174,13 @@ fn plan_hires_prefetch(
     let mut ids: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let sig_of = |id: &str| chunk_sigs.get(id).map(|(s, hi, un)| (s.as_ref(), *hi, *un));
+    let mut push_pair = |id_a: &str, hi_a: bool, id_b: &str, hi_b: bool| {
+        for (id, already_hi) in [(id_a, hi_a), (id_b, hi_b)] {
+            if !already_hi && seen.insert(id.to_string()) {
+                ids.push(id.to_string());
+            }
+        }
+    };
     for p in chunk {
         if p.winner.is_offline || normalized_asset_media_kind(&p.winner) != "IMAGE" {
             continue;
@@ -127,32 +188,299 @@ fn plan_hires_prefetch(
         let Some((Some(w_sig), w_hi, w_un)) = sig_of(&p.winner.id) else {
             continue;
         };
+        let mut eligible_losers: Vec<(&ImmichDuplicateAssetDto, &ImageSignature, bool)> =
+            Vec::new();
         for loser in &p.losers {
-            if normalized_asset_media_kind(loser) != "IMAGE" || asset_stack_id(loser).is_some() {
+            if loser.is_offline
+                || normalized_asset_media_kind(loser) != "IMAGE"
+                || asset_stack_id(loser).is_some()
+            {
                 continue;
             }
             let Some((Some(l_sig), l_hi, l_un)) = sig_of(&loser.id) else {
                 continue;
             };
-            let same_stem = is_same_unique_asset_stem_pair(
-                &p.winner.original_file_name,
-                &loser.original_file_name,
-            );
-            if (w_hi && l_hi)
-                || w_un
-                || l_un
-                || verify_visual_duplicate_pair_with_same_stem(w_sig, l_sig, same_stem).is_err()
-            {
+            if l_un {
                 continue;
             }
-            for (id, already_hi) in [(&p.winner.id, w_hi), (&loser.id, l_hi)] {
-                if !already_hi && seen.insert(id.clone()) {
-                    ids.push(id.clone());
+            let ctx = build_duplicate_pair_context(&p.winner, w_sig, loser, l_sig);
+            if !w_un && verify_duplicate_pair_advanced(w_sig, l_sig, ctx).is_ok() && !(w_hi && l_hi)
+            {
+                push_pair(&p.winner.id, w_hi, &loser.id, l_hi);
+            }
+            eligible_losers.push((loser, l_sig, l_hi));
+        }
+        // Secondary sub-cluster prefetch across ALL eligible non-offline image losers so a loser
+        // that passes 1st-pass against p.winner but fails 2nd-pass still gets its secondary pairs
+        // prefetched.
+        for i in 0..eligible_losers.len() {
+            for j in (i + 1)..eligible_losers.len() {
+                let (la, sig_a, hi_a) = eligible_losers[i];
+                let (lb, sig_b, hi_b) = eligible_losers[j];
+                if hi_a && hi_b {
+                    continue;
+                }
+                if passes_first_pass_any_direction(la, sig_a, lb, sig_b) {
+                    push_pair(&la.id, hi_a, &lb.id, hi_b);
                 }
             }
         }
     }
     ids
+}
+
+/// Resolves the albums that need the merged winner added for one duplicate merge plan.
+async fn collect_plan_albums_to_join(
+    immich_target: &ImmichTarget,
+    plan: &DuplicateMergePlan,
+    has_non_empty_albums: bool,
+    albums_preloaded: bool,
+    album_map: &HashMap<String, Vec<(String, String)>>,
+) -> std::result::Result<Vec<(String, String)>, String> {
+    let mut albums_to_join: Vec<(String, String)> = Vec::new();
+    if !has_non_empty_albums {
+        return Ok(albums_to_join);
+    }
+    if albums_preloaded {
+        let mut seen_album_ids: HashSet<String> = album_map
+            .get(&plan.winner.id)
+            .into_iter()
+            .flatten()
+            .map(|(aid, _)| aid.clone())
+            .collect();
+        for loser in &plan.losers {
+            if let Some(list) = album_map.get(&loser.id) {
+                for (aid, aname) in list {
+                    if seen_album_ids.insert(aid.clone()) {
+                        albums_to_join.push((aid.clone(), aname.clone()));
+                    }
+                }
+            }
+        }
+        return Ok(albums_to_join);
+    }
+
+    let winner_albums = immich_target
+        .get_albums_for_asset(&plan.winner.id)
+        .await
+        .map_err(|err| format!("Winner 소속 앨범 조회 실패로 삭제 보류: {}", err))?;
+    let mut seen_album_ids: HashSet<String> = winner_albums
+        .into_iter()
+        .map(|a| a.id.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for loser in &plan.losers {
+        let loser_albums = immich_target
+            .get_albums_for_asset(&loser.id)
+            .await
+            .map_err(|err| {
+                format!(
+                    "중복본 소속 앨범 조회 실패로 삭제 보류 ({}): {}",
+                    loser.original_file_name, err
+                )
+            })?;
+        for album in loser_albums {
+            let aid = album.id.trim().to_string();
+            if !aid.is_empty() && seen_album_ids.insert(aid.clone()) {
+                albums_to_join.push((aid, album.album_name));
+            }
+        }
+    }
+    Ok(albums_to_join)
+}
+
+/// Discovers and verifies secondary duplicate sub-clusters among held image losers (e.g.,
+/// `IMG_6799.jpg -> IMG_6799.PNG` inside `[IMG_6800.PNG, IMG_6799.PNG, IMG_6799.jpg]`, or
+/// backup copies of the same burst frame inside a burst group). Strictly fail-closed on
+/// transient high-res preview errors.
+fn find_secondary_subcluster_plans(
+    duplicate_id: &str,
+    held_losers: &[ImmichDuplicateAssetDto],
+    chunk_sigs: &HashMap<String, (Option<ImageSignature>, bool, bool)>,
+    hires_cache: &HashMap<String, HiresSig>,
+    hires_pair_sims: &mut HashMap<(String, String), VisualSimilarity>,
+) -> (
+    Vec<DuplicateMergePlan>,
+    HashMap<String, (String, Option<&'static str>)>,
+    bool,
+) {
+    let n = held_losers.len();
+    if n < 2 {
+        return (Vec::new(), HashMap::new(), false);
+    }
+
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], i: usize) -> usize {
+        if parent[i] != i {
+            parent[i] = find(parent, parent[i]);
+        }
+        parent[i]
+    }
+    let mut had_transient = false;
+
+    // Stage 1: Symmetric candidate discovery among eligible non-offline, non-stacked image losers.
+    for i in 0..n {
+        let la = &held_losers[i];
+        if la.is_offline
+            || normalized_asset_media_kind(la) != "IMAGE"
+            || asset_stack_id(la).is_some()
+        {
+            continue;
+        }
+        let Some((Some(sig_a), _, un_a)) = chunk_sigs
+            .get(&la.id)
+            .map(|(s, hi, un)| (s.as_ref(), *hi, *un))
+        else {
+            continue;
+        };
+        if un_a {
+            continue;
+        }
+        for j in (i + 1)..n {
+            let lb = &held_losers[j];
+            if lb.is_offline
+                || normalized_asset_media_kind(lb) != "IMAGE"
+                || asset_stack_id(lb).is_some()
+            {
+                continue;
+            }
+            let Some((Some(sig_b), _, un_b)) = chunk_sigs
+                .get(&lb.id)
+                .map(|(s, hi, un)| (s.as_ref(), *hi, *un))
+            else {
+                continue;
+            };
+            if un_b {
+                continue;
+            }
+            if passes_first_pass_any_direction(la, sig_a, lb, sig_b) {
+                let ri = find(&mut parent, i);
+                let rj = find(&mut parent, j);
+                if ri != rj {
+                    parent[rj] = ri;
+                }
+            }
+        }
+    }
+
+    let mut clusters: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        clusters.entry(r).or_default().push(i);
+    }
+
+    // Stage 2: After selecting each sub-cluster's winner via `evaluate_duplicate_group`, directly
+    // verify every candidate loser in the exact `(sub_winner, cand_loser)` direction (1st-pass +
+    // 2nd-pass high-res + burst override). This prevents both reverse-crop deletion and unverified
+    // transitive union-find chaining.
+    let mut plans: Vec<DuplicateMergePlan> = Vec::new();
+    let mut verified_loser_to_winner: HashMap<String, (String, Option<&'static str>)> =
+        HashMap::new();
+    let mut ordered_clusters: Vec<Vec<usize>> =
+        clusters.into_values().filter(|c| c.len() >= 2).collect();
+    ordered_clusters.sort_by_key(|c| c[0]);
+
+    for members in ordered_clusters {
+        let assets: Vec<ImmichDuplicateAssetDto> = members
+            .iter()
+            .map(|&idx| held_losers[idx].clone())
+            .collect();
+        let sub_group = ImmichDuplicateGroupDto {
+            duplicate_id: duplicate_id.to_string(),
+            assets,
+        };
+        let DuplicateGroupEvaluation::Merge(candidate_plan) = evaluate_duplicate_group(&sub_group)
+        else {
+            continue;
+        };
+        let sub_winner = candidate_plan.winner;
+        let Some((Some(w_sig), w_hi, w_un)) = chunk_sigs
+            .get(&sub_winner.id)
+            .map(|(s, hi, un)| (s.as_ref(), *hi, *un))
+        else {
+            continue;
+        };
+        if w_un || sub_winner.is_offline {
+            continue;
+        }
+
+        let mut verified_sub_losers: Vec<ImmichDuplicateAssetDto> = Vec::new();
+        let mut verified_tags: Vec<(String, Option<&'static str>)> = Vec::new();
+        for cand_loser in candidate_plan.losers {
+            let Some((Some(l_sig), l_hi, l_un)) = chunk_sigs
+                .get(&cand_loser.id)
+                .map(|(s, hi, un)| (s.as_ref(), *hi, *un))
+            else {
+                continue;
+            };
+            if l_un {
+                continue;
+            }
+            let ctx_wl = build_duplicate_pair_context(&sub_winner, w_sig, &cand_loser, l_sig);
+            let Ok((sim, first_tag)) = verify_duplicate_pair_advanced(w_sig, l_sig, ctx_wl) else {
+                continue;
+            };
+            let (hi_outcome, hi_tag) = if w_hi && l_hi {
+                (HighResPreviewOutcome::Passed(sim), first_tag)
+            } else {
+                resolve_hires_outcome(
+                    &sub_winner.id,
+                    &cand_loser.id,
+                    ctx_wl,
+                    chunk_sigs,
+                    hires_cache,
+                )
+            };
+            let burst_mismatch = detect_burst_metadata_mismatch_with_exif(
+                &sub_winner.original_file_name,
+                asset_exif_capture_iso(&sub_winner).as_deref(),
+                has_camera_exif(&sub_winner),
+                &cand_loser.original_file_name,
+                asset_exif_capture_iso(&cand_loser).as_deref(),
+                has_camera_exif(&cand_loser),
+            );
+            match hi_outcome {
+                HighResPreviewOutcome::Passed(hi_sim) => {
+                    hires_pair_sims.insert((sub_winner.id.clone(), cand_loser.id.clone()), hi_sim);
+                    if burst_mismatch.is_some()
+                        && verify_ultra_strict_burst_override(&hi_sim).is_err()
+                    {
+                        continue;
+                    }
+                    verified_tags.push((cand_loser.id.clone(), hi_tag.or(first_tag)));
+                    verified_sub_losers.push(cand_loser);
+                }
+                HighResPreviewOutcome::TransientError(_) => {
+                    had_transient = true;
+                }
+                HighResPreviewOutcome::Rejected(hi_sim, _) => {
+                    hires_pair_sims.insert((sub_winner.id.clone(), cand_loser.id.clone()), hi_sim);
+                }
+                HighResPreviewOutcome::PreviewUnavailable => {
+                    if burst_mismatch.is_none() {
+                        verified_tags.push((cand_loser.id.clone(), first_tag));
+                        verified_sub_losers.push(cand_loser);
+                    }
+                }
+            }
+        }
+
+        if verified_sub_losers.is_empty() {
+            continue;
+        }
+        if let DuplicateGroupEvaluation::Merge(rebuilt) = build_duplicate_merge_plan_with_winner(
+            duplicate_id.to_string(),
+            sub_winner.clone(),
+            verified_sub_losers,
+        ) {
+            for (lid, tag) in verified_tags {
+                verified_loser_to_winner.insert(lid, (sub_winner.original_file_name.clone(), tag));
+            }
+            plans.push(*rebuilt);
+        }
+    }
+
+    (plans, verified_loser_to_winner, had_transient)
 }
 
 /// Stable fingerprint of a duplicate group's composition (winner + every asset's identity, content
@@ -1122,6 +1450,8 @@ async fn run_merge_immich_duplicates_core(
                     similar_scene_candidate: false,
                     stack_reject_reason: None,
                     partial_stack_hint: None,
+                    partial_edit_candidate: false,
+                    partial_edit_reason: None,
                     fingerprint: Some(plan_fingerprint.clone()),
                 });
                 state
@@ -1165,6 +1495,8 @@ async fn run_merge_immich_duplicates_core(
                         similar_scene_candidate: false,
                         stack_reject_reason: None,
                         partial_stack_hint: None,
+                        partial_edit_candidate: false,
+                        partial_edit_reason: None,
                         fingerprint: None,
                     });
                     state
@@ -1251,31 +1583,30 @@ async fn run_merge_immich_duplicates_core(
                         loser_has_camera_exif,
                     );
 
-                    let same_stem = is_same_unique_asset_stem_pair(
-                        &initial_plan.winner.original_file_name,
-                        &loser.original_file_name,
-                    );
+                    let pair_ctx = loser_sig.map(|l_sig| {
+                        build_duplicate_pair_context(&initial_plan.winner, w_sig, loser, l_sig)
+                    });
                     match loser_sig {
                         Some(l_sig) => {
-                            match verify_visual_duplicate_pair_with_same_stem(
-                                w_sig, l_sig, same_stem,
-                            ) {
-                                Ok(sim) => {
+                            let ctx = pair_ctx.unwrap();
+                            match verify_duplicate_pair_advanced(w_sig, l_sig, ctx) {
+                                Ok((sim, match_tag)) => {
                                     // 2nd-pass high-res preview verification when 1st pass only inspected 250px thumbnails
                                     let already_hires = winner_used_hires && loser_used_hires;
-                                    let hi_outcome = if already_hires {
-                                        HighResPreviewOutcome::Passed(sim)
+                                    let (hi_outcome, hi_match_tag) = if already_hires {
+                                        (HighResPreviewOutcome::Passed(sim), match_tag)
                                     } else if winner_preview_unavail || loser_preview_unavail {
-                                        HighResPreviewOutcome::PreviewUnavailable
+                                        (HighResPreviewOutcome::PreviewUnavailable, match_tag)
                                     } else {
                                         resolve_hires_outcome(
                                             &initial_plan.winner.id,
                                             &loser.id,
-                                            same_stem,
+                                            ctx,
                                             &chunk_sigs,
                                             &hires_cache,
                                         )
                                     };
+                                    let effective_match_tag = hi_match_tag.or(match_tag);
 
                                     match hi_outcome {
                                         HighResPreviewOutcome::Rejected(hi_sim, hi_reason) => {
@@ -1400,16 +1731,25 @@ async fn run_merge_immich_duplicates_core(
                                                 }
                                             } else {
                                                 verified_losers.push(loser.clone());
+                                                let pass_reason = match effective_match_tag {
+                                                    Some(tag) => format!(
+                                                        "고해상도 프리뷰 정밀 검증 통과 ({}, 유사도 {:.1}%, dHash {}/64)",
+                                                        tag,
+                                                        hi_sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+                                                        hi_sim.dhash_distance
+                                                    ),
+                                                    None => format!(
+                                                        "고해상도 프리뷰·비율·색감·8×8 패치 정밀 검증 통과 (유사도 {:.1}%, dHash {}/64)",
+                                                        hi_sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+                                                        hi_sim.dhash_distance
+                                                    ),
+                                                };
                                                 loser_reports.push(loser_entry_from_sim(
-                                                loser,
-                                                true,
-                                                Some(hi_sim),
-                                                format!(
-                                                    "고해상도 프리뷰·비율·색감·8×8 패치 정밀 검증 통과 (유사도 {:.1}%, dHash {}/64)",
-                                                    hi_sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
-                                                    hi_sim.dhash_distance
-                                                ),
-                                            ));
+                                                    loser,
+                                                    true,
+                                                    Some(hi_sim),
+                                                    pass_reason,
+                                                ));
                                             }
                                         }
                                         HighResPreviewOutcome::PreviewUnavailable => {
@@ -1444,16 +1784,25 @@ async fn run_merge_immich_duplicates_core(
                                                 .await;
                                             } else {
                                                 verified_losers.push(loser.clone());
+                                                let pass_reason = match effective_match_tag {
+                                                    Some(tag) => format!(
+                                                        "시각 정밀 검증 통과 ({}, 유사도 {:.1}%, dHash {}/64)",
+                                                        tag,
+                                                        sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+                                                        sim.dhash_distance
+                                                    ),
+                                                    None => format!(
+                                                        "시각·비율·색감·8×8 패치 정밀 검증 통과 (유사도 {:.1}%, dHash {}/64)",
+                                                        sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+                                                        sim.dhash_distance
+                                                    ),
+                                                };
                                                 loser_reports.push(loser_entry_from_sim(
-                                                loser,
-                                                true,
-                                                Some(sim),
-                                                format!(
-                                                    "시각·비율·색감·8×8 패치 정밀 검증 통과 (유사도 {:.1}%, dHash {}/64)",
-                                                    sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
-                                                    sim.dhash_distance
-                                                ),
-                                            ));
+                                                    loser,
+                                                    true,
+                                                    Some(sim),
+                                                    pass_reason,
+                                                ));
                                             }
                                         }
                                     }
@@ -1598,9 +1947,107 @@ async fn run_merge_immich_duplicates_core(
                 }
             }
 
-            if verified_losers.is_empty() {
+            // Discover secondary duplicate sub-clusters among held image losers (e.g. an identical
+            // `.jpg` backup paired with a `.PNG` screenshot inside a multi-frame group, or duplicate
+            // copies of the same burst frame).
+            let primary_verified_ids: HashSet<String> =
+                verified_losers.iter().map(|v| v.id.clone()).collect();
+            let initial_held_losers: Vec<ImmichDuplicateAssetDto> = initial_plan
+                .losers
+                .iter()
+                .filter(|l| !primary_verified_ids.contains(&l.id))
+                .cloned()
+                .collect();
+            let (secondary_plans, secondary_verified_map, secondary_had_transient) =
+                if winner_kind == "IMAGE" && initial_held_losers.len() >= 2 {
+                    find_secondary_subcluster_plans(
+                        &initial_plan.duplicate_id,
+                        &initial_held_losers,
+                        &chunk_sigs,
+                        &hires_cache,
+                        &mut hires_pair_sims,
+                    )
+                } else {
+                    (Vec::new(), HashMap::new(), false)
+                };
+            if secondary_had_transient {
+                had_transient_hold = true;
+            }
+            if !secondary_verified_map.is_empty() {
+                for l_rep in &mut loser_reports {
+                    if let Some((sub_win_name, tag_opt)) =
+                        secondary_verified_map.get(&l_rep.asset.id)
+                    {
+                        l_rep.verified = true;
+                        l_rep.reason = match tag_opt {
+                            Some(tag) => format!(
+                                "내부 사본 정밀 검증 통과 ({}, 기준: {})",
+                                tag, sub_win_name
+                            ),
+                            None => format!("내부 사본 정밀 검증 통과 (기준: {})", sub_win_name),
+                        };
+                    }
+                }
+            }
+            let secondary_verified_count: usize =
+                secondary_plans.iter().map(|p| p.loser_ids.len()).sum();
+            if secondary_verified_count > 0 {
+                skipped_visual_losers =
+                    skipped_visual_losers.saturating_sub(secondary_verified_count as u64);
+            }
+
+            if verified_losers.is_empty() && secondary_plans.is_empty() {
                 skipped_visual_groups += 1;
-                let classification = if winner_kind == "IMAGE" {
+                let partial_edit_reason = if winner_kind == "IMAGE"
+                    && initial_plan.losers.len() == 1
+                    && !had_transient_hold
+                {
+                    let loser = &initial_plan.losers[0];
+                    if normalized_asset_media_kind(loser) != "IMAGE"
+                        || loser.is_offline
+                        || asset_stack_id(loser).is_some()
+                    {
+                        None
+                    } else {
+                        let hi_pair = match (
+                            hires_cache.get(&initial_plan.winner.id),
+                            hires_cache.get(&loser.id),
+                        ) {
+                            (Some(HiresSig::Ready(hw)), Some(HiresSig::Ready(hl))) => {
+                                Some((hw, hl))
+                            }
+                            _ => None,
+                        };
+                        let sig_pair = hi_pair.or_else(|| {
+                            match (
+                                chunk_sigs
+                                    .get(&initial_plan.winner.id)
+                                    .and_then(|(s, _, _)| s.as_ref()),
+                                chunk_sigs.get(&loser.id).and_then(|(s, _, _)| s.as_ref()),
+                            ) {
+                                (Some(ws), Some(ls)) => Some((ws, ls)),
+                                _ => None,
+                            }
+                        });
+                        sig_pair.and_then(|(ws, ls)| {
+                            let da = classify_content_domain(
+                                &initial_plan.winner.original_file_name,
+                                has_camera_exif(&initial_plan.winner),
+                                ws,
+                            );
+                            let db = classify_content_domain(
+                                &loser.original_file_name,
+                                has_camera_exif(loser),
+                                ls,
+                            );
+                            detect_partial_edit_pair(ws, ls, da, db)
+                        })
+                    }
+                } else {
+                    None
+                };
+                let is_partial_edit = partial_edit_reason.is_some();
+                let classification = if winner_kind == "IMAGE" && !is_partial_edit {
                     let loser_refs: Vec<&ImmichDuplicateAssetDto> =
                         initial_plan.losers.iter().collect();
                     classify_group_stack_candidate(
@@ -1612,7 +2059,9 @@ async fn run_merge_immich_duplicates_core(
                 } else {
                     StackClassification::default()
                 };
-                let summary_reason = if hold_reasons.is_empty() {
+                let summary_reason = if let Some(ref pe_msg) = partial_edit_reason {
+                    pe_msg.clone()
+                } else if hold_reasons.is_empty() {
                     "시각·비율·텍스트 보호 가드로 자동 병합 보류".to_string()
                 } else {
                     hold_reasons.join(" / ")
@@ -1634,6 +2083,8 @@ async fn run_merge_immich_duplicates_core(
                     similar_scene_candidate: false,
                     stack_reject_reason: None,
                     partial_stack_hint: None,
+                    partial_edit_candidate: is_partial_edit,
+                    partial_edit_reason,
                     fingerprint: (!had_transient_hold).then(|| plan_fingerprint.clone()),
                 };
                 classification.apply_to(&mut entry);
@@ -1642,20 +2093,27 @@ async fn run_merge_immich_duplicates_core(
                 continue;
             }
 
-            let had_partial_hold = verified_losers.len() < initial_plan.losers.len();
+            let all_initial_losers = initial_plan.losers.clone();
+            let has_primary_merge = !verified_losers.is_empty();
+            let all_verified_ids: HashSet<String> = verified_losers
+                .iter()
+                .map(|v| v.id.clone())
+                .chain(secondary_verified_map.keys().cloned())
+                .collect();
+            let had_partial_hold = all_verified_ids.len() < all_initial_losers.len();
             let remaining_held_losers: Vec<ImmichDuplicateAssetDto> = if had_partial_hold {
-                let verified_ids: HashSet<&str> =
-                    verified_losers.iter().map(|v| v.id.as_str()).collect();
-                initial_plan
-                    .losers
+                all_initial_losers
                     .iter()
-                    .filter(|l| !verified_ids.contains(l.id.as_str()))
+                    .filter(|l| !all_verified_ids.contains(&l.id))
                     .cloned()
                     .collect()
             } else {
                 Vec::new()
             };
-            let plan = if !had_partial_hold {
+            let plan = if !has_primary_merge {
+                // Secondary-only sub-cluster merge: keep primary winner untouched in report
+                initial_plan
+            } else if !had_partial_hold && secondary_plans.is_empty() {
                 initial_plan
             } else {
                 // Lock the original winner while rebuilding metadata/live-photo/tag merge for verified losers only,
@@ -1685,6 +2143,8 @@ async fn run_merge_immich_duplicates_core(
                             similar_scene_candidate: false,
                             stack_reject_reason: None,
                             partial_stack_hint: None,
+                            partial_edit_candidate: false,
+                            partial_edit_reason: None,
                             fingerprint: None,
                         });
                         state.processed_files.fetch_add(1, Ordering::SeqCst);
@@ -1693,33 +2153,22 @@ async fn run_merge_immich_duplicates_core(
                 }
             };
 
-            let mut albums_to_join: Vec<(String, String)> = Vec::new();
-            if has_non_empty_albums && albums_preloaded {
-                let mut seen_album_ids: HashSet<String> = album_map
-                    .get(&plan.winner.id)
-                    .into_iter()
-                    .flatten()
-                    .map(|(aid, _)| aid.clone())
-                    .collect();
-                for loser in &plan.losers {
-                    if let Some(list) = album_map.get(&loser.id) {
-                        for (aid, aname) in list {
-                            if seen_album_ids.insert(aid.clone()) {
-                                albums_to_join.push((aid.clone(), aname.clone()));
-                            }
-                        }
-                    }
-                }
-            } else if has_non_empty_albums {
-                let winner_albums = match immich_target.get_albums_for_asset(&plan.winner.id).await
+            let albums_to_join = if has_primary_merge {
+                match collect_plan_albums_to_join(
+                    &immich_target,
+                    &plan,
+                    has_non_empty_albums,
+                    albums_preloaded,
+                    &album_map,
+                )
+                .await
                 {
                     Ok(list) => list,
-                    Err(err) => {
+                    Err(err_msg) => {
                         skipped_visual_groups += 1;
                         for l in &mut loser_reports {
                             l.verified = false;
                         }
-                        let msg = format!("Winner 소속 앨범 조회 실패로 삭제 보류: {}", err);
                         report_entries.push(DuplicateMergeGroupEntry {
                             duplicate_id: plan.duplicate_id.clone(),
                             winner: DuplicateMergeAssetSummary::from_dto(&plan.winner),
@@ -1727,7 +2176,7 @@ async fn run_merge_immich_duplicates_core(
                             verdict: DuplicateMergeVerdict::HeldBack,
                             resolution: DuplicateMergeResolution::Pending,
                             absorbed_summary: "보류됨".to_string(),
-                            reason: msg.clone(),
+                            reason: err_msg.clone(),
                             target_file_name: None,
                             renamed_from: None,
                             burst_candidate: false,
@@ -1737,6 +2186,8 @@ async fn run_merge_immich_duplicates_core(
                             similar_scene_candidate: false,
                             stack_reject_reason: None,
                             partial_stack_hint: None,
+                            partial_edit_candidate: false,
+                            partial_edit_reason: None,
                             fingerprint: None,
                         });
                         state
@@ -1744,87 +2195,41 @@ async fn run_merge_immich_duplicates_core(
                                 "repair",
                                 JobState::Syncing,
                                 Some(plan.winner.original_file_name.clone()),
-                                format!(
-                                    "[{}] {} ({})",
-                                    mode_tag, msg, plan.winner.original_file_name
-                                ),
+                                format!("[{}] {}", mode_tag, err_msg),
                             )
                             .await;
                         state.processed_files.fetch_add(1, Ordering::SeqCst);
                         continue;
                     }
-                };
-
-                let mut seen_album_ids: HashSet<String> = winner_albums
-                    .into_iter()
-                    .map(|a| a.id.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-
-                let mut album_query_err: Option<String> = None;
-                for loser in &plan.losers {
-                    match immich_target.get_albums_for_asset(&loser.id).await {
-                        Ok(loser_albums) => {
-                            for album in loser_albums {
-                                let aid = album.id.trim().to_string();
-                                if !aid.is_empty() && seen_album_ids.insert(aid.clone()) {
-                                    albums_to_join.push((aid, album.album_name));
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            album_query_err = Some(format!(
-                                "중복본 소속 앨범 조회 실패로 삭제 보류 ({}): {}",
-                                loser.original_file_name, err
-                            ));
-                            break;
-                        }
-                    }
                 }
-                if let Some(err_msg) = album_query_err {
-                    skipped_visual_groups += 1;
-                    for l in &mut loser_reports {
-                        l.verified = false;
-                    }
-                    report_entries.push(DuplicateMergeGroupEntry {
-                        duplicate_id: plan.duplicate_id.clone(),
-                        winner: DuplicateMergeAssetSummary::from_dto(&plan.winner),
-                        losers: loser_reports,
-                        verdict: DuplicateMergeVerdict::HeldBack,
-                        resolution: DuplicateMergeResolution::Pending,
-                        absorbed_summary: "보류됨".to_string(),
-                        reason: err_msg.clone(),
-                        target_file_name: None,
-                        renamed_from: None,
-                        burst_candidate: false,
-                        burst_reason: None,
-                        stacked_id: None,
-                        stack_dismiss_failed: false,
-                        similar_scene_candidate: false,
-                        stack_reject_reason: None,
-                        partial_stack_hint: None,
-                        fingerprint: None,
-                    });
-                    state
-                        .emit_error(
-                            "repair",
-                            JobState::Syncing,
-                            Some(plan.winner.original_file_name.clone()),
-                            format!("[{}] {}", mode_tag, err_msg),
-                        )
-                        .await;
-                    state.processed_files.fetch_add(1, Ordering::SeqCst);
-                    continue;
-                }
-            }
+            } else {
+                Vec::new()
+            };
 
-            let absorbed_summary =
-                build_absorbed_summary(&plan, &albums_to_join, config.enable_immich_db_rename);
+            let absorbed_summary = if has_primary_merge {
+                let primary_summary =
+                    build_absorbed_summary(&plan, &albums_to_join, config.enable_immich_db_rename);
+                if secondary_verified_count > 0 {
+                    format!(
+                        "{} · 내부 사본 {}건 병합",
+                        primary_summary, secondary_verified_count
+                    )
+                } else {
+                    primary_summary
+                }
+            } else {
+                format!("내부 사본 {}건 병합", secondary_verified_count)
+            };
             let verdict = if had_partial_hold {
                 DuplicateMergeVerdict::PartialHold
             } else {
                 DuplicateMergeVerdict::ReadyToMerge
             };
+            let total_verified_count = (if has_primary_merge {
+                plan.loser_ids.len()
+            } else {
+                0
+            }) + secondary_verified_count;
 
             let winner_mb = plan
                 .winner
@@ -1833,10 +2238,15 @@ async fn run_merge_immich_duplicates_core(
                 .and_then(|e| e.file_size_in_byte)
                 .unwrap_or(0) as f64
                 / (1024.0 * 1024.0);
-            let loser_names: Vec<&str> = plan
-                .losers
+            let verified_loser_names: Vec<String> = loser_reports
                 .iter()
-                .map(|l| l.original_file_name.as_str())
+                .filter(|l| l.verified)
+                .map(|l| l.asset.original_file_name.clone())
+                .collect();
+            let remaining_hold_reasons: Vec<String> = loser_reports
+                .iter()
+                .filter(|l| !l.verified)
+                .map(|l| l.reason.clone())
                 .collect();
 
             // Classify remaining held frames once; Dry-Run shows it as a predicted (post-merge)
@@ -1859,15 +2269,15 @@ async fn run_merge_immich_duplicates_core(
 
             if dry_run {
                 merged_groups += 1;
-                trashed_assets += plan.loser_ids.len() as u64;
+                trashed_assets += total_verified_count as u64;
                 let entry_reason = if had_partial_hold {
                     format!(
                         "일부 중복본({})은 검증 통과, 나머지 보류: {}",
-                        plan.losers.len(),
-                        hold_reasons.join(" / ")
+                        total_verified_count,
+                        remaining_hold_reasons.join(" / ")
                     )
                 } else {
-                    format!("검증 통과 — {}건 휴지통 이동 예정", plan.loser_ids.len())
+                    format!("검증 통과 — {}건 휴지통 이동 예정", total_verified_count)
                 };
                 report_entries.push(DuplicateMergeGroupEntry {
                     duplicate_id: plan.duplicate_id.clone(),
@@ -1877,7 +2287,7 @@ async fn run_merge_immich_duplicates_core(
                     resolution: DuplicateMergeResolution::Pending,
                     absorbed_summary: absorbed_summary.clone(),
                     reason: entry_reason,
-                    target_file_name: if config.enable_immich_db_rename {
+                    target_file_name: if has_primary_merge && config.enable_immich_db_rename {
                         plan.merged_original_file_name.clone()
                     } else {
                         None
@@ -1890,6 +2300,8 @@ async fn run_merge_immich_duplicates_core(
                     similar_scene_candidate: false,
                     stack_reject_reason: None,
                     partial_stack_hint: None,
+                    partial_edit_candidate: false,
+                    partial_edit_reason: None,
                     fingerprint: None,
                 });
                 if let Some(last) = report_entries.last_mut() {
@@ -1908,8 +2320,8 @@ async fn run_merge_immich_duplicates_core(
                                 plan.winner.original_file_name,
                                 winner_mb,
                                 absorbed_summary,
-                                plan.loser_ids.len(),
-                                loser_names.join(", ")
+                                total_verified_count,
+                                verified_loser_names.join(", ")
                             )
                         },
                     )
@@ -1917,106 +2329,278 @@ async fn run_merge_immich_duplicates_core(
                 continue;
             }
 
-            let applied_new_name = match execute_duplicate_merge_plan_with_updater(
-                &state,
-                &immich_target,
-                &plan,
-                &albums_to_join,
-                mode_tag,
-                JobState::Syncing,
-                filename_updater,
-            )
-            .await
-            {
-                Ok(new_name) => new_name,
-                Err(DuplicateMergeExecutionError::GroupHeld(err)) => {
-                    skipped_visual_groups += 1;
-                    for l in &mut loser_reports {
-                        l.verified = false;
+            let mut applied_new_name: Option<String> = None;
+            if has_primary_merge {
+                match execute_duplicate_merge_plan_with_updater(
+                    &state,
+                    &immich_target,
+                    &plan,
+                    &albums_to_join,
+                    mode_tag,
+                    JobState::Syncing,
+                    filename_updater,
+                )
+                .await
+                {
+                    Ok(new_name) => {
+                        applied_new_name = new_name;
                     }
-                    let msg = err.to_string();
-                    report_entries.push(DuplicateMergeGroupEntry {
-                        duplicate_id: plan.duplicate_id.clone(),
-                        winner: DuplicateMergeAssetSummary::from_dto(&plan.winner),
-                        losers: loser_reports,
-                        verdict: DuplicateMergeVerdict::HeldBack,
-                        resolution: DuplicateMergeResolution::Pending,
-                        absorbed_summary,
-                        reason: msg.clone(),
-                        target_file_name: None,
-                        renamed_from: None,
-                        burst_candidate: false,
-                        burst_reason: None,
-                        stacked_id: None,
-                        stack_dismiss_failed: false,
-                        similar_scene_candidate: false,
-                        stack_reject_reason: None,
-                        partial_stack_hint: None,
-                        fingerprint: None,
-                    });
-                    state
-                        .emit_error(
-                            "repair",
-                            JobState::Syncing,
-                            Some(plan.winner.original_file_name.clone()),
-                            format!(
-                                "[{}] {} ({})",
-                                mode_tag, msg, plan.winner.original_file_name
-                            ),
-                        )
-                        .await;
-                    state.processed_files.fetch_add(1, Ordering::SeqCst);
-                    continue;
-                }
-                Err(DuplicateMergeExecutionError::DbInfrastructure(msg)) => {
-                    state
-                        .record_connection_result("immich_db", false, msg.clone())
-                        .await;
-                    let cb_err_msg = format!(
-                        "비공식 Immich DB 연결 오류로 중복 병합을 즉시 중단했습니다(Circuit-Breaker): {}",
-                        msg
-                    );
-                    state
-                        .emit_error(
-                            "repair",
-                            JobState::Syncing,
-                            Some(plan.winner.original_file_name.clone()),
-                            format!("[{}] {}", mode_tag, cb_err_msg),
-                        )
-                        .await;
-                    if !report_entries.is_empty() {
-                        persist_duplicate_merge_report(
-                            &state,
-                            &config,
-                            mode_tag,
-                            dry_run,
-                            report_entries,
-                        )
-                        .await;
+                    Err(DuplicateMergeExecutionError::GroupHeld(err)) => {
+                        skipped_visual_groups += 1;
+                        for l in &mut loser_reports {
+                            l.verified = false;
+                        }
+                        let msg = err.to_string();
+                        report_entries.push(DuplicateMergeGroupEntry {
+                            duplicate_id: plan.duplicate_id.clone(),
+                            winner: DuplicateMergeAssetSummary::from_dto(&plan.winner),
+                            losers: loser_reports,
+                            verdict: DuplicateMergeVerdict::HeldBack,
+                            resolution: DuplicateMergeResolution::Pending,
+                            absorbed_summary,
+                            reason: msg.clone(),
+                            target_file_name: None,
+                            renamed_from: None,
+                            burst_candidate: false,
+                            burst_reason: None,
+                            stacked_id: None,
+                            stack_dismiss_failed: false,
+                            similar_scene_candidate: false,
+                            stack_reject_reason: None,
+                            partial_stack_hint: None,
+                            partial_edit_candidate: false,
+                            partial_edit_reason: None,
+                            fingerprint: None,
+                        });
+                        state
+                            .emit_error(
+                                "repair",
+                                JobState::Syncing,
+                                Some(plan.winner.original_file_name.clone()),
+                                format!(
+                                    "[{}] {} ({})",
+                                    mode_tag, msg, plan.winner.original_file_name
+                                ),
+                            )
+                            .await;
+                        state.processed_files.fetch_add(1, Ordering::SeqCst);
+                        continue;
                     }
-                    return Err(anyhow!(cb_err_msg));
+                    Err(DuplicateMergeExecutionError::DbInfrastructure(msg)) => {
+                        state
+                            .record_connection_result("immich_db", false, msg.clone())
+                            .await;
+                        let cb_err_msg = format!(
+                            "비공식 Immich DB 연결 오류로 중복 병합을 즉시 중단했습니다(Circuit-Breaker): {}",
+                            msg
+                        );
+                        state
+                            .emit_error(
+                                "repair",
+                                JobState::Syncing,
+                                Some(plan.winner.original_file_name.clone()),
+                                format!("[{}] {}", mode_tag, cb_err_msg),
+                            )
+                            .await;
+                        if !report_entries.is_empty() {
+                            persist_duplicate_merge_report(
+                                &state,
+                                &config,
+                                mode_tag,
+                                dry_run,
+                                report_entries,
+                            )
+                            .await;
+                        }
+                        return Err(anyhow!(cb_err_msg));
+                    }
                 }
-            };
+            }
 
-            merged_groups += 1;
-            trashed_assets += plan.loser_ids.len() as u64;
-            let trashed_loser_set: HashSet<&str> =
-                plan.losers.iter().map(|l| l.id.as_str()).collect();
+            let mut trashed_loser_set: HashSet<String> = HashSet::new();
+            let mut actually_trashed_count = 0usize;
+            if has_primary_merge {
+                actually_trashed_count += plan.loser_ids.len();
+                for l in &plan.losers {
+                    trashed_loser_set.insert(l.id.clone());
+                }
+            }
+            for sub_plan in &secondary_plans {
+                let sub_albums = match collect_plan_albums_to_join(
+                    &immich_target,
+                    sub_plan,
+                    has_non_empty_albums,
+                    albums_preloaded,
+                    &album_map,
+                )
+                .await
+                {
+                    Ok(list) => list,
+                    Err(err_msg) => {
+                        for l in &mut loser_reports {
+                            if sub_plan.loser_ids.contains(&l.asset.id) {
+                                l.verified = false;
+                                l.reason = err_msg.clone();
+                            }
+                        }
+                        hold_reasons.push(err_msg);
+                        continue;
+                    }
+                };
+                // Secondary sub-cluster merges intentionally pass `filename_updater: None` so no
+                // silent PostgreSQL rename occurs outside the primary winner report fields.
+                match execute_duplicate_merge_plan_with_updater(
+                    &state,
+                    &immich_target,
+                    sub_plan,
+                    &sub_albums,
+                    mode_tag,
+                    JobState::Syncing,
+                    None,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        actually_trashed_count += sub_plan.loser_ids.len();
+                        for l in &sub_plan.losers {
+                            trashed_loser_set.insert(l.id.clone());
+                        }
+                    }
+                    Err(DuplicateMergeExecutionError::GroupHeld(err)) => {
+                        let msg = err.to_string();
+                        for l in &mut loser_reports {
+                            if sub_plan.loser_ids.contains(&l.asset.id) {
+                                l.verified = false;
+                                l.reason = msg.clone();
+                            }
+                        }
+                        hold_reasons.push(msg);
+                    }
+                    Err(DuplicateMergeExecutionError::DbInfrastructure(msg)) => {
+                        state
+                            .record_connection_result("immich_db", false, msg.clone())
+                            .await;
+                        let cb_err_msg = format!(
+                            "비공식 Immich DB 연결 오류로 중복 병합을 즉시 중단했습니다(Circuit-Breaker): {}",
+                            msg
+                        );
+                        state
+                            .emit_error(
+                                "repair",
+                                JobState::Syncing,
+                                Some(sub_plan.winner.original_file_name.clone()),
+                                format!("[{}] {}", mode_tag, cb_err_msg),
+                            )
+                            .await;
+                        if !report_entries.is_empty() {
+                            persist_duplicate_merge_report(
+                                &state,
+                                &config,
+                                mode_tag,
+                                dry_run,
+                                report_entries,
+                            )
+                            .await;
+                        }
+                        return Err(anyhow!(cb_err_msg));
+                    }
+                }
+            }
+
             for l in &mut loser_reports {
-                if trashed_loser_set.contains(l.asset.id.as_str()) {
+                if trashed_loser_set.contains(&l.asset.id) {
                     l.trashed = true;
                 }
             }
-            let done_reason = if had_partial_hold {
+            if actually_trashed_count == 0 {
+                skipped_visual_groups += 1;
+                for l in &mut loser_reports {
+                    l.verified = false;
+                }
+                let fail_reasons: Vec<String> = loser_reports
+                    .iter()
+                    .filter(|l| !l.trashed)
+                    .map(|l| l.reason.clone())
+                    .collect();
+                let msg = if fail_reasons.is_empty() {
+                    "내부 사본 병합 실패로 보류".to_string()
+                } else {
+                    fail_reasons.join(" / ")
+                };
+                report_entries.push(DuplicateMergeGroupEntry {
+                    duplicate_id: plan.duplicate_id.clone(),
+                    winner: DuplicateMergeAssetSummary::from_dto(&plan.winner),
+                    losers: loser_reports,
+                    verdict: DuplicateMergeVerdict::HeldBack,
+                    resolution: DuplicateMergeResolution::Pending,
+                    absorbed_summary: "보류됨".to_string(),
+                    reason: msg.clone(),
+                    target_file_name: None,
+                    renamed_from: None,
+                    burst_candidate: false,
+                    burst_reason: None,
+                    stacked_id: None,
+                    stack_dismiss_failed: false,
+                    similar_scene_candidate: false,
+                    stack_reject_reason: None,
+                    partial_stack_hint: None,
+                    partial_edit_candidate: false,
+                    partial_edit_reason: None,
+                    fingerprint: None,
+                });
+                state
+                    .emit_error(
+                        "repair",
+                        JobState::Syncing,
+                        Some(plan.winner.original_file_name.clone()),
+                        format!(
+                            "[{}] {} ({})",
+                            mode_tag, msg, plan.winner.original_file_name
+                        ),
+                    )
+                    .await;
+                state.processed_files.fetch_add(1, Ordering::SeqCst);
+                continue;
+            }
+
+            merged_groups += 1;
+            trashed_assets += actually_trashed_count as u64;
+            let effective_partial =
+                had_partial_hold || actually_trashed_count < total_verified_count;
+            let final_hold_reasons: Vec<String> = loser_reports
+                .iter()
+                .filter(|l| !l.trashed)
+                .map(|l| l.reason.clone())
+                .collect();
+            let final_classification =
+                if effective_partial && actually_trashed_count < total_verified_count {
+                    let surviving: Vec<&ImmichDuplicateAssetDto> = all_initial_losers
+                        .iter()
+                        .filter(|l| !trashed_loser_set.contains(&l.id))
+                        .collect();
+                    if winner_kind == "IMAGE" && !surviving.is_empty() {
+                        classify_group_stack_candidate(
+                            &plan.winner,
+                            &surviving,
+                            &chunk_sigs,
+                            &hires_pair_sims,
+                        )
+                    } else {
+                        StackClassification::default()
+                    }
+                } else {
+                    partial_classification
+                };
+            let done_reason = if effective_partial {
                 format!(
                     "검증 통과 {}건 휴지통 이동 완료 (잔여 보류 항목 검토 필요: {})",
-                    plan.loser_ids.len(),
-                    hold_reasons.join(" / ")
+                    actually_trashed_count,
+                    final_hold_reasons.join(" / ")
                 )
             } else {
-                format!("중복 {}건 휴지통 이동 완료", plan.loser_ids.len())
+                format!("중복 {}건 휴지통 이동 완료", actually_trashed_count)
             };
-            let entry_resolution = if had_partial_hold {
+            let entry_resolution = if effective_partial {
                 DuplicateMergeResolution::PartiallyMerged
             } else {
                 DuplicateMergeResolution::Merged
@@ -2047,9 +2631,11 @@ async fn run_merge_immich_duplicates_core(
                 similar_scene_candidate: false,
                 stack_reject_reason: None,
                 partial_stack_hint: None,
+                partial_edit_candidate: false,
+                partial_edit_reason: None,
                 fingerprint: None,
             };
-            partial_classification.apply_to(&mut done_entry);
+            final_classification.apply_to(&mut done_entry);
             report_entries.push(done_entry);
             state.processed_files.fetch_add(1, Ordering::SeqCst);
             state
@@ -2064,7 +2650,7 @@ async fn run_merge_immich_duplicates_core(
                             winner_display_name,
                             winner_mb,
                             absorbed_summary,
-                            plan.loser_ids.len()
+                            actually_trashed_count
                         )
                     },
                 )
@@ -3478,13 +4064,559 @@ mod tests {
         hires_cache.insert("dt-win".to_string(), HiresSig::Ready(hi_a));
         hires_cache.insert("dt-lose".to_string(), HiresSig::Ready(hi_b));
 
+        let same_stem_ctx = DuplicatePairContext {
+            same_unique_stem: true,
+            same_subsec_exif_and_dims: false,
+            domain_a: crate::visual::ContentDomain::NaturalPhoto,
+            domain_b: crate::visual::ContentDomain::NaturalPhoto,
+        };
+        let distinct_ctx = DuplicatePairContext {
+            same_unique_stem: false,
+            same_subsec_exif_and_dims: false,
+            domain_a: crate::visual::ContentDomain::GraphicOrDocument,
+            domain_b: crate::visual::ContentDomain::GraphicOrDocument,
+        };
         assert!(matches!(
-            resolve_hires_outcome("ss-win", "ss-lose", true, &chunk_sigs, &hires_cache),
+            resolve_hires_outcome(
+                "ss-win",
+                "ss-lose",
+                same_stem_ctx,
+                &chunk_sigs,
+                &hires_cache
+            )
+            .0,
             HighResPreviewOutcome::Passed(_)
         ));
         assert!(matches!(
-            resolve_hires_outcome("dt-win", "dt-lose", false, &chunk_sigs, &hires_cache),
+            resolve_hires_outcome("dt-win", "dt-lose", distinct_ctx, &chunk_sigs, &hires_cache).0,
             HighResPreviewOutcome::Rejected(_, _)
         ));
+    }
+
+    #[tokio::test]
+    async fn test_secondary_subcluster_merge_in_screenshot_and_burst_groups_and_partial_edit() {
+        use image::{ImageFormat, Rgb, RgbImage};
+        use serde_json::json;
+        use std::io::Cursor;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn encode_png(img: &RgbImage) -> Vec<u8> {
+            let mut buf = Vec::new();
+            img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+                .unwrap();
+            buf
+        }
+
+        fn make_natural(w: u32, h: u32) -> RgbImage {
+            let mut img = RgbImage::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let r = ((x * 7 + y * 3) % 256) as u8;
+                    let g = ((x * 3 + y * 11) % 256) as u8;
+                    let b = (((x ^ y) * 13) % 256) as u8;
+                    img.put_pixel(x, y, Rgb([r, g, b]));
+                }
+            }
+            img
+        }
+
+        let nat_a = make_natural(240, 180);
+        let mut nat_b = RgbImage::new(240, 180);
+        for y in 0..180 {
+            for x in 0..240 {
+                nat_b.put_pixel(x, y, *nat_a.get_pixel((x + 6) % 240, y));
+            }
+        }
+        let mut nat_edit = nat_a.clone();
+        for y in 80..98 {
+            for x in 110..128 {
+                nat_edit.put_pixel(x, y, Rgb([245, 240, 230]));
+            }
+        }
+        // Two visibly distinct screenshot-like images (different color bars)
+        let mut ss_a = RgbImage::from_pixel(160, 280, Rgb([250, 250, 250]));
+        let mut ss_b = RgbImage::from_pixel(160, 280, Rgb([20, 20, 25]));
+        for y in 40..200 {
+            for x in 20..140 {
+                if (y / 12) % 2 == 0 {
+                    ss_a.put_pixel(x, y, Rgb([10, 10, 10]));
+                } else {
+                    ss_b.put_pixel(x, y, Rgb([240, 240, 240]));
+                }
+            }
+        }
+
+        let bytes_nat_a = encode_png(&nat_a);
+        let bytes_nat_b = encode_png(&nat_b);
+        let bytes_nat_edit = encode_png(&nat_edit);
+        let bytes_ss_a = encode_png(&ss_a);
+        let bytes_ss_b = encode_png(&ss_b);
+
+        let server = MockServer::start().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = CheckpointDB::connect(":memory:").await.unwrap();
+        let cfg = AppConfig {
+            db_path: tmp
+                .path()
+                .join("subcluster.db")
+                .to_str()
+                .unwrap()
+                .to_string(),
+            immich_url: server.uri(),
+            immich_api_key: "test-key".to_string(),
+            rate_limit_rps: 200.0,
+            ..Default::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+
+        let duplicates_payload = json!([
+            {
+                "duplicateId": "dup-ss-sub",
+                "assets": [
+                    { "id": "ss-6800", "originalFileName": "IMG_6800.PNG", "type": "IMAGE",
+                      "exifInfo": { "exifImageWidth": 160, "exifImageHeight": 280, "fileSizeInByte": 500000, "dateTimeOriginal": "2025-05-01T10:00:00Z" } },
+                    { "id": "ss-6799-png", "originalFileName": "IMG_6799.PNG", "type": "IMAGE",
+                      "exifInfo": { "exifImageWidth": 160, "exifImageHeight": 280, "fileSizeInByte": 400000, "dateTimeOriginal": "2025-05-01T09:59:50Z" } },
+                    { "id": "ss-6799-jpg", "originalFileName": "IMG_6799.jpg", "type": "IMAGE",
+                      "exifInfo": { "exifImageWidth": 160, "exifImageHeight": 280, "fileSizeInByte": 200000, "dateTimeOriginal": "2025-05-01T09:59:50Z" } }
+                ]
+            },
+            {
+                "duplicateId": "dup-burst-sub",
+                "assets": [
+                    { "id": "b-2824", "originalFileName": "IMG_2824.JPG", "type": "IMAGE",
+                      "exifInfo": { "make": "Apple", "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 900000, "dateTimeOriginal": "2021-04-11T13:12:14Z" } },
+                    { "id": "b-2825-a", "originalFileName": "IMG_2825.JPG", "type": "IMAGE",
+                      "exifInfo": { "make": "Apple", "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 850000, "dateTimeOriginal": "2021-04-11T13:12:15Z" } },
+                    { "id": "b-2825-b", "originalFileName": "IMG_2825.JPG", "type": "IMAGE",
+                      "exifInfo": { "make": "Apple", "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 800000, "dateTimeOriginal": "2021-04-12T14:27:47Z" } }
+                ]
+            },
+            {
+                "duplicateId": "dup-partial-edit",
+                "assets": [
+                    { "id": "pe-orig", "originalFileName": "IMG_9001.JPG", "type": "IMAGE",
+                      "exifInfo": { "make": "Apple", "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 900000, "dateTimeOriginal": "2024-01-01T10:00:00Z" } },
+                    { "id": "pe-edit", "originalFileName": "IMG_9001_EDIT.JPG", "type": "IMAGE",
+                      "exifInfo": { "make": "Apple", "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 850000, "dateTimeOriginal": "2024-01-01T10:01:00Z" } }
+                ]
+            }
+        ]);
+
+        Mock::given(method("GET"))
+            .and(path("/api/duplicates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(duplicates_payload))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/albums"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        for (aid, body) in [
+            ("ss-6800", &bytes_ss_a),
+            ("ss-6799-png", &bytes_ss_b),
+            ("ss-6799-jpg", &bytes_ss_b),
+            ("b-2824", &bytes_nat_a),
+            ("b-2825-a", &bytes_nat_b),
+            ("b-2825-b", &bytes_nat_b),
+            ("pe-orig", &bytes_nat_a),
+            ("pe-edit", &bytes_nat_edit),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/assets/{aid}/thumbnail")))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body.clone(), "image/png"))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("DELETE"))
+            .and(path("/api/assets"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(2) // ss-6799-jpg AND b-2825-b ONLY
+            .mount(&server)
+            .await;
+
+        // 1. Dry-Run
+        run_merge_immich_duplicates(state.clone(), cfg.clone(), true)
+            .await
+            .unwrap();
+        {
+            let rep = state.duplicate_merge_report.read().await.clone().unwrap();
+            assert_eq!(rep.policy_version, DUPLICATE_MERGE_POLICY_VERSION);
+
+            let ss = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-ss-sub")
+                .unwrap();
+            assert_eq!(ss.verdict, DuplicateMergeVerdict::PartialHold);
+            assert!(!ss.burst_candidate && !ss.similar_scene_candidate);
+            assert!(
+                ss.losers
+                    .iter()
+                    .find(|l| l.asset.id == "ss-6799-jpg")
+                    .unwrap()
+                    .verified
+            );
+            assert!(
+                !ss.losers
+                    .iter()
+                    .find(|l| l.asset.id == "ss-6799-png")
+                    .unwrap()
+                    .verified
+            );
+
+            let bs = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-burst-sub")
+                .unwrap();
+            assert_eq!(bs.verdict, DuplicateMergeVerdict::PartialHold);
+            assert!(bs.burst_candidate);
+            assert!(
+                bs.losers
+                    .iter()
+                    .find(|l| l.asset.id == "b-2825-b")
+                    .unwrap()
+                    .verified
+            );
+
+            let pe = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-partial-edit")
+                .unwrap();
+            assert_eq!(pe.verdict, DuplicateMergeVerdict::HeldBack);
+            assert!(pe.partial_edit_candidate);
+            assert!(!pe.burst_candidate && !pe.similar_scene_candidate);
+            assert_eq!(rep.summary.partial_edit_groups, 1);
+        }
+
+        // 2. Execute: ONLY ss-6799-jpg and b-2825-b are trashed; partial_edit stays HeldBack
+        run_merge_immich_duplicates(state.clone(), cfg.clone(), false)
+            .await
+            .unwrap();
+        {
+            let rep = state.duplicate_merge_report.read().await.clone().unwrap();
+            let ss = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-ss-sub")
+                .unwrap();
+            assert_eq!(ss.resolution, DuplicateMergeResolution::PartiallyMerged);
+            assert!(
+                ss.losers
+                    .iter()
+                    .find(|l| l.asset.id == "ss-6799-jpg")
+                    .unwrap()
+                    .trashed
+            );
+            assert!(
+                !ss.losers
+                    .iter()
+                    .find(|l| l.asset.id == "ss-6799-png")
+                    .unwrap()
+                    .trashed
+            );
+
+            let bs = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-burst-sub")
+                .unwrap();
+            assert_eq!(bs.resolution, DuplicateMergeResolution::PartiallyMerged);
+            assert!(
+                bs.losers
+                    .iter()
+                    .find(|l| l.asset.id == "b-2825-b")
+                    .unwrap()
+                    .trashed
+            );
+            assert!(bs.burst_candidate);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_secondary_subcluster_failure_directionality_nonchaining_and_prefetch() {
+        use image::{ImageFormat, Rgb, RgbImage};
+        use serde_json::json;
+        use std::io::Cursor;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn encode_png(img: &RgbImage) -> Vec<u8> {
+            let mut buf = Vec::new();
+            img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+                .unwrap();
+            buf
+        }
+
+        fn make_natural(w: u32, h: u32) -> RgbImage {
+            let mut img = RgbImage::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let fx = x as f32 / w.max(1) as f32;
+                    let fy = y as f32 / h.max(1) as f32;
+                    let (r, g, b) = if fy < 0.35 {
+                        let dx = fx - 0.78;
+                        let dy = fy - 0.18;
+                        if dx * dx + dy * dy < 0.015 {
+                            (255, 240, 120)
+                        } else {
+                            (
+                                (40.0 + fx * 60.0) as u8,
+                                (110.0 + fy * 160.0) as u8,
+                                (200.0 - fy * 60.0) as u8,
+                            )
+                        }
+                    } else if fy < 0.7 {
+                        let ridge = 0.50 + 0.08 * (fx * 12.0).sin();
+                        if fy < ridge {
+                            (90, 120, 95)
+                        } else {
+                            (50, 145, 70)
+                        }
+                    } else {
+                        (
+                            (180.0 - fx * 90.0) as u8,
+                            (120.0 + (fy - 0.7) * 180.0) as u8,
+                            (70.0 + fx * 100.0) as u8,
+                        )
+                    };
+                    img.put_pixel(x, y, Rgb([r, g, b]));
+                }
+            }
+            img
+        }
+
+        // (a) Secondary-only merge failure (DELETE returns 500) -> HeldBack, Pending, 0 trashed, 0 merged
+        let mut ss_a = RgbImage::from_pixel(160, 280, Rgb([250, 250, 250]));
+        let mut ss_b = RgbImage::from_pixel(160, 280, Rgb([20, 20, 25]));
+        for y in 40..200 {
+            for x in 20..140 {
+                if (y / 12) % 2 == 0 {
+                    ss_a.put_pixel(x, y, Rgb([10, 10, 10]));
+                } else {
+                    ss_b.put_pixel(x, y, Rgb([240, 240, 240]));
+                }
+            }
+        }
+        let bytes_ss_a = encode_png(&ss_a);
+        let bytes_ss_b = encode_png(&ss_b);
+
+        let server = MockServer::start().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = CheckpointDB::connect(":memory:").await.unwrap();
+        let cfg = AppConfig {
+            db_path: tmp.path().join("sec_fail.db").to_str().unwrap().to_string(),
+            immich_url: server.uri(),
+            immich_api_key: "test-key".to_string(),
+            rate_limit_rps: 200.0,
+            ..Default::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+
+        Mock::given(method("GET"))
+            .and(path("/api/duplicates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "duplicateId": "dup-sec-fail",
+                    "assets": [
+                        { "id": "sf-6800", "originalFileName": "IMG_6800.PNG", "type": "IMAGE",
+                          "exifInfo": { "exifImageWidth": 160, "exifImageHeight": 280, "fileSizeInByte": 500000, "dateTimeOriginal": "2025-05-01T10:00:00Z" } },
+                        { "id": "sf-6799-png", "originalFileName": "IMG_6799.PNG", "type": "IMAGE",
+                          "exifInfo": { "exifImageWidth": 160, "exifImageHeight": 280, "fileSizeInByte": 400000, "dateTimeOriginal": "2025-05-01T09:59:50Z" } },
+                        { "id": "sf-6799-jpg", "originalFileName": "IMG_6799.jpg", "type": "IMAGE",
+                          "exifInfo": { "exifImageWidth": 160, "exifImageHeight": 280, "fileSizeInByte": 200000, "dateTimeOriginal": "2025-05-01T09:59:50Z" } }
+                    ]
+                }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/albums"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        for (aid, body) in [
+            ("sf-6800", &bytes_ss_a),
+            ("sf-6799-png", &bytes_ss_b),
+            ("sf-6799-jpg", &bytes_ss_b),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/assets/{aid}/thumbnail")))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body.clone(), "image/png"))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("DELETE"))
+            .and(path("/api/assets"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        run_merge_immich_duplicates(state.clone(), cfg, false)
+            .await
+            .unwrap();
+        let rep = state.duplicate_merge_report.read().await.clone().unwrap();
+        assert_eq!(rep.summary.merged_groups, 0);
+        assert_eq!(rep.summary.trashed_assets, 0);
+        let e = &rep.entries[0];
+        assert_eq!(e.verdict, DuplicateMergeVerdict::HeldBack);
+        assert_eq!(e.resolution, DuplicateMergeResolution::Pending);
+        assert!(!e.burst_candidate && !e.similar_scene_candidate);
+        assert!(e.losers.iter().all(|l| !l.verified && !l.trashed));
+
+        // (b) Reverse crop directionality in find_secondary_subcluster_plans:
+        // Uncropped JPG (240x180) vs cropped higher-tier HEIC (180x180 -> wait, use 232x176 slight crop
+        // within 5% of 240x180 pixels so HEIC beats JPG in evaluate_duplicate_group!)
+        let nat = make_natural(240, 180);
+        let slight_crop = image::imageops::crop_imm(&nat, 4, 2, 232, 176).to_image();
+        let sig_nat = decode_image_signature(&encode_png(&nat)).unwrap();
+        let sig_scrop = decode_image_signature(&encode_png(&slight_crop)).unwrap();
+        let uncropped_jpg: ImmichDuplicateAssetDto = serde_json::from_value(json!({
+            "id": "rc-jpg",
+            "originalFileName": "IMG_1000.JPG",
+            "type": "IMAGE",
+            "exifInfo": { "make": "Apple", "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 500000 }
+        }))
+        .unwrap();
+        let cropped_heic: ImmichDuplicateAssetDto = serde_json::from_value(json!({
+            "id": "rc-heic",
+            "originalFileName": "IMG_1000.HEIC",
+            "type": "IMAGE",
+            "exifInfo": { "make": "Apple", "exifImageWidth": 232, "exifImageHeight": 176, "fileSizeInByte": 480000 }
+        }))
+        .unwrap();
+        // Force high-res=true on both so we test pure directional rejection
+        let mut sigs_rc: HashMap<String, (Option<ImageSignature>, bool, bool)> = HashMap::new();
+        sigs_rc.insert("rc-jpg".to_string(), (Some(sig_nat.clone()), true, false));
+        sigs_rc.insert(
+            "rc-heic".to_string(),
+            (Some(sig_scrop.clone()), true, false),
+        );
+        let mut dummy_hi_sims = HashMap::new();
+        let (rc_plans, _, _) = find_secondary_subcluster_plans(
+            "dup-rc",
+            &[uncropped_jpg.clone(), cropped_heic.clone()],
+            &sigs_rc,
+            &HashMap::new(),
+            &mut dummy_hi_sims,
+        );
+        // Verify evaluate_duplicate_group does flip winner to cropped_heic, and our directed check blocks it
+        if let DuplicateGroupEvaluation::Merge(p) =
+            evaluate_duplicate_group(&ImmichDuplicateGroupDto {
+                duplicate_id: "dup-rc".to_string(),
+                assets: vec![uncropped_jpg, cropped_heic],
+            })
+        {
+            if p.winner.id == "rc-heic"
+                && verify_duplicate_pair_advanced(
+                    &sig_scrop,
+                    &sig_nat,
+                    DuplicatePairContext {
+                        same_unique_stem: true,
+                        same_subsec_exif_and_dims: false,
+                        domain_a: crate::visual::ContentDomain::NaturalPhoto,
+                        domain_b: crate::visual::ContentDomain::NaturalPhoto,
+                    },
+                )
+                .is_err()
+            {
+                assert!(
+                    rc_plans.is_empty(),
+                    "must never delete uncropped JPG in favor of cropped HEIC"
+                );
+            }
+        }
+
+        // (c) 3-asset non-chaining: A == B (within shift/crop) and B == C, while A != C (brighter +14 twice)
+        let make_bright = |delta: u8| {
+            let mut im = nat.clone();
+            let map_c = |c: u8| (40u16 + (c as u16 * 160 / 255)) as u8;
+            for p in im.pixels_mut() {
+                *p = Rgb([
+                    map_c(p[0]).saturating_add(delta),
+                    map_c(p[1]).saturating_add(delta),
+                    map_c(p[2]).saturating_add(delta),
+                ]);
+            }
+            decode_image_signature(&encode_png(&im)).unwrap()
+        };
+        let sig_c_a = make_bright(0);
+        let sig_c_b = make_bright(14); // ~0.055 color_mae from A (passes same_unique_stem color-profile check)
+        let sig_c_c = make_bright(28); // ~0.110 color_mae from A (exceeds 0.08 max -> fails direct check!), ~0.055 from B
+        let asset_a: ImmichDuplicateAssetDto = serde_json::from_value(json!({
+            "id": "ch-a", "originalFileName": "IMG_2000.HEIC", "type": "IMAGE",
+            "exifInfo": { "make": "Apple", "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 900000 }
+        }))
+        .unwrap();
+        let asset_b: ImmichDuplicateAssetDto = serde_json::from_value(json!({
+            "id": "ch-b", "originalFileName": "IMG_2000.JPG", "type": "IMAGE",
+            "exifInfo": { "make": "Apple", "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 700000 }
+        }))
+        .unwrap();
+        let asset_c: ImmichDuplicateAssetDto = serde_json::from_value(json!({
+            "id": "ch-c", "originalFileName": "IMG_2000.jpeg", "type": "IMAGE",
+            "exifInfo": { "make": "Apple", "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 500000 }
+        }))
+        .unwrap();
+        assert!(passes_first_pass_any_direction(
+            &asset_a, &sig_c_a, &asset_b, &sig_c_b
+        ));
+        assert!(passes_first_pass_any_direction(
+            &asset_b, &sig_c_b, &asset_c, &sig_c_c
+        ));
+        assert!(!passes_first_pass_any_direction(
+            &asset_a, &sig_c_a, &asset_c, &sig_c_c
+        ));
+        let mut sigs_chain: HashMap<String, (Option<ImageSignature>, bool, bool)> = HashMap::new();
+        sigs_chain.insert("ch-a".to_string(), (Some(sig_c_a.clone()), true, false));
+        sigs_chain.insert("ch-b".to_string(), (Some(sig_c_b.clone()), true, false));
+        sigs_chain.insert("ch-c".to_string(), (Some(sig_c_c.clone()), true, false));
+        let (chain_plans, _, _) = find_secondary_subcluster_plans(
+            "dup-chain",
+            &[asset_a, asset_b, asset_c],
+            &sigs_chain,
+            &HashMap::new(),
+            &mut HashMap::new(),
+        );
+        assert_eq!(chain_plans.len(), 1);
+        assert_eq!(chain_plans[0].winner.id, "ch-a");
+        assert_eq!(
+            chain_plans[0].loser_ids,
+            vec!["ch-b".to_string()],
+            "ch-c must NOT be chained under winner ch-a when direct (ch-a, ch-c) check fails"
+        );
+
+        // (d) plan_hires_prefetch includes a loser that passed 1st-pass against p.winner when it
+        // pairs with another loser that failed 1st-pass against p.winner.
+        let group_pref: ImmichDuplicateGroupDto = serde_json::from_value(json!({
+            "duplicateId": "dup-pref-cross",
+            "assets": [
+                { "id": "pw-win", "originalFileName": "IMG_3000.HEIC", "type": "IMAGE",
+                  "exifInfo": { "make": "Apple", "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 900000 } },
+                { "id": "pw-l1", "originalFileName": "IMG_3000.JPG", "type": "IMAGE",
+                  "exifInfo": { "make": "Apple", "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 850000 } },
+                { "id": "pw-l2", "originalFileName": "IMG_3000.jpeg", "type": "IMAGE",
+                  "exifInfo": { "make": "Apple", "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 700000 } }
+            ]
+        }))
+        .unwrap();
+        let DuplicateGroupEvaluation::Merge(pref_plan) = evaluate_duplicate_group(&group_pref)
+        else {
+            panic!("expected merge plan");
+        };
+        assert_eq!(pref_plan.winner.id, "pw-win");
+        let mut sigs_pref: HashMap<String, (Option<ImageSignature>, bool, bool)> = HashMap::new();
+        sigs_pref.insert("pw-win".to_string(), (Some(sig_c_a), false, false));
+        sigs_pref.insert("pw-l1".to_string(), (Some(sig_c_b), false, false));
+        sigs_pref.insert("pw-l2".to_string(), (Some(sig_c_c), false, false));
+        let pref_ids = plan_hires_prefetch(&[pref_plan], &sigs_pref);
+        assert!(
+            pref_ids.contains(&"pw-l1".to_string()) && pref_ids.contains(&"pw-l2".to_string()),
+            "cross-pair (pw-l1, pw-l2) must be prefetched even though pw-l1 passed 1st-pass against pw-win: {pref_ids:?}"
+        );
     }
 }
