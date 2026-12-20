@@ -3,10 +3,12 @@ use crate::duplicate_merge::{execute_single_duplicate_merge_action, DuplicateMer
 use crate::immich_db::ImmichDbClient;
 use crate::limiter::{format_error_chain, RateLimiter};
 use crate::pipeline::{
-    build_source_provider, build_target_providers, run_merge_immich_duplicates_with_limit,
-    run_move_immich_album_to_nextcloud_with_limit, run_repair_immich_broken_assets_with_limit,
-    run_repair_nextcloud_anomalies_with_limit, run_restore_immich_trashed_movs_with_limit,
-    run_stack_immich_bursts_with_limit, run_stage_gdrive_to_immich_album_with_limit, SyncPipeline,
+    build_source_provider, build_target_providers, run_dismiss_immich_distinct_with_limit,
+    run_merge_immich_duplicates_with_limit, run_move_immich_album_to_nextcloud_with_limit,
+    run_repair_immich_broken_assets_with_limit, run_repair_nextcloud_anomalies_with_limit,
+    run_restore_immich_trashed_movs_with_limit, run_stack_immich_bursts_with_limit,
+    run_stack_immich_similar_scenes_with_limit, run_stage_gdrive_to_immich_album_with_limit,
+    SyncPipeline,
 };
 use crate::router::{SourceType, TargetType};
 use crate::sources::sanitize_filename;
@@ -1517,6 +1519,8 @@ pub enum RepairMode {
     AlbumToNextcloud,
     ImmichDuplicates,
     ImmichBurstStack,
+    ImmichSimilarSceneStack,
+    ImmichDistinctDismiss,
     ImmichBrokenAssets,
     RestoreTrashedMovs,
     AuditImmichTrash,
@@ -1532,6 +1536,8 @@ impl RepairMode {
             RepairMode::AlbumToNextcloud => "album_to_nextcloud",
             RepairMode::ImmichDuplicates => "immich_duplicates",
             RepairMode::ImmichBurstStack => "immich_burst_stack",
+            RepairMode::ImmichSimilarSceneStack => "immich_similar_scene_stack",
+            RepairMode::ImmichDistinctDismiss => "immich_distinct_dismiss",
             RepairMode::ImmichBrokenAssets => "immich_broken_assets",
             RepairMode::RestoreTrashedMovs => "restore_trashed_movs",
             RepairMode::AuditImmichTrash => "audit_trash",
@@ -1582,6 +1588,8 @@ async fn start_repair_job(
         RepairMode::StageGdriveToAlbum
             | RepairMode::ImmichDuplicates
             | RepairMode::ImmichBurstStack
+            | RepairMode::ImmichSimilarSceneStack
+            | RepairMode::ImmichDistinctDismiss
             | RepairMode::ImmichBrokenAssets
             | RepairMode::RestoreTrashedMovs
             | RepairMode::AuditImmichTrash
@@ -1683,6 +1691,14 @@ async fn start_repair_job(
             }
             RepairMode::ImmichBurstStack => {
                 run_stack_immich_bursts_with_limit(state_clone.clone(), cfg, dry_run, limit).await
+            }
+            RepairMode::ImmichSimilarSceneStack => {
+                run_stack_immich_similar_scenes_with_limit(state_clone.clone(), cfg, dry_run, limit)
+                    .await
+            }
+            RepairMode::ImmichDistinctDismiss => {
+                run_dismiss_immich_distinct_with_limit(state_clone.clone(), cfg, dry_run, limit)
+                    .await
             }
             RepairMode::ImmichBrokenAssets => {
                 run_repair_immich_broken_assets_with_limit(state_clone.clone(), cfg, dry_run, limit)
@@ -2261,6 +2277,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp6b.status(), StatusCode::BAD_REQUEST);
+
+        // 6c. Check POST /api/jobs/repair rejects new Policy v7 modes when Immich is unconfigured
+        for mode in ["immich_similar_scene_stack", "immich_distinct_dismiss"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/jobs/repair")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "mode": mode,
+                                "dry_run": true
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "mode={mode}");
+        }
 
         // 7. Check GET /api/trash-audit/report returns null when no report exists
         let resp7 = app

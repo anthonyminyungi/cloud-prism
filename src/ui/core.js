@@ -69,6 +69,8 @@
       'repair:album_to_nextcloud': 'Immich 앨범 → Nextcloud 이동',
       'repair:immich_duplicates': 'Immich 중복 스마트 병합',
       'repair:immich_burst_stack': 'Immich 연사 후보 일괄 스택',
+      'repair:immich_similar_scene_stack': 'Immich 유사 장면 일괄 스택',
+      'repair:immich_distinct_dismiss': 'Immich 다른 사진 일괄 중복 해제',
       'repair:immich_broken_assets': 'Immich 깨진 파일 복구',
       'repair:restore_trashed_movs': '휴지통 .MOV 복원',
       'repair:audit_trash': 'Immich 휴지통 역감사',
@@ -1109,6 +1111,10 @@
       const btnMergeDupExecute = document.getElementById('btnMergeDupExecute');
       const btnStackBurstsExecute = document.getElementById('btnStackBurstsExecute');
       const btnModalStackBursts = document.getElementById('btnModalStackBursts');
+      const btnStackSimilarExecute = document.getElementById('btnStackSimilarExecute');
+      const btnModalStackSimilar = document.getElementById('btnModalStackSimilar');
+      const btnDismissDistinctExecute = document.getElementById('btnDismissDistinctExecute');
+      const btnModalDismissDistinct = document.getElementById('btnModalDismissDistinct');
       const btnRepairBrokenDryRun = document.getElementById('btnRepairBrokenDryRun');
       const btnRepairBrokenExecute = document.getElementById('btnRepairBrokenExecute');
       const btnRestoreTrashedMovDryRun = document.getElementById('btnRestoreTrashedMovDryRun');
@@ -1128,6 +1134,10 @@
       if (btnMergeDupExecute) btnMergeDupExecute.disabled = !isIdle || !targetsReady || dbRenameBlocked;
       if (btnStackBurstsExecute) btnStackBurstsExecute.disabled = !isIdle || !targetsReady;
       if (btnModalStackBursts) btnModalStackBursts.disabled = !isIdle || !targetsReady;
+      if (btnStackSimilarExecute) btnStackSimilarExecute.disabled = !isIdle || !targetsReady;
+      if (btnModalStackSimilar) btnModalStackSimilar.disabled = !isIdle || !targetsReady;
+      if (btnDismissDistinctExecute) btnDismissDistinctExecute.disabled = !isIdle || !targetsReady;
+      if (btnModalDismissDistinct) btnModalDismissDistinct.disabled = !isIdle || !targetsReady;
       renderDupMergeDbIndicator();
       if (btnRepairBrokenDryRun) btnRepairBrokenDryRun.disabled = !isIdle || !targetsReady;
       if (btnRepairBrokenExecute) btnRepairBrokenExecute.disabled = !isIdle || !targetsReady;

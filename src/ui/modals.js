@@ -626,7 +626,7 @@
 
     function buildDupMergeSummaryKey(genAt, s) {
       if (!s) return '';
-      return `${genAt || ''}|${s.total_groups}|${s.ready_groups}|${s.partial_hold_groups}|${s.held_back_groups}|${s.merged_groups}|${s.dismissed_groups}|${s.burst_candidate_groups || 0}|${s.pending_burst_groups || 0}|${s.stacked_groups || 0}|${s.similar_scene_groups || 0}|${s.pending_similar_scene_groups || 0}|${s.partial_stack_possible_groups || 0}|${s.partial_edit_groups || 0}`;
+      return `${genAt || ''}|${s.total_groups}|${s.ready_groups}|${s.partial_hold_groups}|${s.held_back_groups}|${s.merged_groups}|${s.dismissed_groups}|${s.burst_candidate_groups || 0}|${s.pending_burst_groups || 0}|${s.stacked_groups || 0}|${s.similar_scene_groups || 0}|${s.pending_similar_scene_groups || 0}|${s.partial_stack_possible_groups || 0}|${s.partial_edit_groups || 0}|${s.distinct_candidate_groups || 0}|${s.pending_distinct_groups || 0}`;
     }
 
     function renderDupMergeSummaryPills(s, clickable) {
@@ -640,13 +640,15 @@
       const stacked = Number(s.stacked_groups || 0).toLocaleString();
       const dismissed = Number(s.dismissed_groups || 0).toLocaleString();
       const partialEdits = Number(s.partial_edit_groups || 0).toLocaleString();
+      const distincts = Number(s.distinct_candidate_groups || 0).toLocaleString();
       const pill = (filterKey, cls, label, title) => clickable
         ? `<button type="button" class="audit-pill audit-pill-btn ${cls}" onclick="openDupMergeModal('${filterKey}')" title="${escapeHtml(title)}">${escapeHtml(label)}</button>`
         : `<span class="audit-pill ${cls}">${escapeHtml(label)}</span>`;
       return `
         ${pill('all', 'num', `분석 그룹 ${total}건`, '전체 중복 병합 리포트 열기')}
-        ${pill('held_back', 'warn num', `보류/부분보류 ${held}건`, '보류된 그룹 목록 열기')}
+        ${pill('held_back', 'warn num', `보류/부분보류 ${held}건`, '분류되지 않은 수동 검토 그룹 목록 열기')}
         ${(s.partial_edit_groups || 0) > 0 ? pill('partial_edit', 'warn num', `부분 편집 의심 ${partialEdits}건`, '직접 비교가 필요한 부분 편집·가림 의심 그룹 목록 열기') : ''}
+        ${(s.distinct_candidate_groups || 0) > 0 ? pill('distinct_candidate', 'muted num', `다른 사진 (해제 후보) ${distincts}건`, '다른 사진·캡처로 판별되어 중복 해제 가능한 그룹 목록 열기') : ''}
         ${(s.burst_candidate_groups || 0) > 0 ? pill('burst_candidate', 'ok num', `연사 후보 ${bursts}건`, '연사 후보 그룹 목록 열기') : ''}
         ${(s.similar_scene_groups || 0) > 0 ? pill('similar_scene', 'ok num', `유사 장면 ${scenes}건`, '유사 장면(재촬영) 스택 후보 목록 열기') : ''}
         ${(s.partial_stack_possible_groups || 0) > 0 ? `<span class="audit-pill muted num" title="보류된 3장 이상 그룹 중 일부 연속 프레임만 스택 기준을 충족하는 그룹 수 (진단용, 스택은 그룹 단위)">부분 스택 가능 ${Number(s.partial_stack_possible_groups).toLocaleString()}건</span>` : ''}
@@ -675,6 +677,20 @@
         btnStack.textContent = pendingBursts > 0
           ? `연사 일괄 스택 (${pendingBursts.toLocaleString()}건)`
           : '연사 일괄 스택';
+      }
+      const btnStackSimilar = document.getElementById('btnStackSimilarExecute');
+      if (btnStackSimilar) {
+        const pendingScenes = s ? Number(s.pending_similar_scene_groups || 0) : 0;
+        btnStackSimilar.textContent = pendingScenes > 0
+          ? `유사 장면 일괄 스택 (${pendingScenes.toLocaleString()}건)`
+          : '유사 장면 일괄 스택';
+      }
+      const btnDismissDistinct = document.getElementById('btnDismissDistinctExecute');
+      if (btnDismissDistinct) {
+        const pendingDistinct = s ? Number(s.pending_distinct_groups || 0) : 0;
+        btnDismissDistinct.textContent = pendingDistinct > 0
+          ? `다른 사진 일괄 해제 (${pendingDistinct.toLocaleString()}건)`
+          : '다른 사진 일괄 해제';
       }
       const bar = document.getElementById('dupMergeSummaryBar');
       if (bar) {
@@ -904,7 +920,16 @@
             dupMergeVisibleLimit = DUP_MERGE_PAGE_SIZE;
           } else if (!dupMergeFilterInitialized || prevGen !== dupMergeReport.generated_at) {
             dupMergeFilterInitialized = true;
-            dupMergeFilter = ((s.held_back_groups || 0) + (s.partial_hold_groups || 0)) > 0 ? 'held_back' : 'all';
+            const heldTotal = (s.held_back_groups || 0) + (s.partial_hold_groups || 0);
+            dupMergeFilter = heldTotal > 0
+              ? 'held_back'
+              : ((s.partial_edit_groups || 0) > 0
+                ? 'partial_edit'
+                : ((s.distinct_candidate_groups || 0) > 0
+                  ? 'distinct_candidate'
+                  : ((s.burst_candidate_groups || 0) > 0
+                    ? 'burst_candidate'
+                    : ((s.similar_scene_groups || 0) > 0 ? 'similar_scene' : 'all'))));
             dupMergeVisibleLimit = DUP_MERGE_PAGE_SIZE;
           } else if (forceResetPage) {
             dupMergeVisibleLimit = DUP_MERGE_PAGE_SIZE;
@@ -986,15 +1011,37 @@
       }
 
       const btnModalStack = document.getElementById('btnModalStackBursts');
+      const targetsReady = Boolean(latestReadiness && latestReadiness.targets_ready);
       if (btnModalStack) {
         const pendingBursts = s ? Number(s.pending_burst_groups || 0) : 0;
-        const targetsReady = Boolean(latestReadiness && latestReadiness.targets_ready);
         if (pendingBursts > 0) {
           btnModalStack.style.display = 'inline-flex';
           btnModalStack.textContent = `연사 후보 일괄 스택 (${pendingBursts.toLocaleString()}건)`;
           btnModalStack.disabled = currentJobState !== 'idle' || !targetsReady;
         } else {
           btnModalStack.style.display = 'none';
+        }
+      }
+      const btnModalStackSimilar = document.getElementById('btnModalStackSimilar');
+      if (btnModalStackSimilar) {
+        const pendingScenes = s ? Number(s.pending_similar_scene_groups || 0) : 0;
+        if (pendingScenes > 0) {
+          btnModalStackSimilar.style.display = 'inline-flex';
+          btnModalStackSimilar.textContent = `유사 장면 일괄 스택 (${pendingScenes.toLocaleString()}건)`;
+          btnModalStackSimilar.disabled = currentJobState !== 'idle' || !targetsReady;
+        } else {
+          btnModalStackSimilar.style.display = 'none';
+        }
+      }
+      const btnModalDismissDistinct = document.getElementById('btnModalDismissDistinct');
+      if (btnModalDismissDistinct) {
+        const pendingDistinct = s ? Number(s.pending_distinct_groups || 0) : 0;
+        if (pendingDistinct > 0) {
+          btnModalDismissDistinct.style.display = 'inline-flex';
+          btnModalDismissDistinct.textContent = `다른 사진 일괄 해제 (${pendingDistinct.toLocaleString()}건)`;
+          btnModalDismissDistinct.disabled = currentJobState !== 'idle' || !targetsReady;
+        } else {
+          btnModalDismissDistinct.style.display = 'none';
         }
       }
 
@@ -1039,11 +1086,17 @@
 
       const entries = Array.isArray(dupMergeReport.entries) ? dupMergeReport.entries : [];
       const immichUrl = dupMergeReport.immich_url || '';
-      const isStackCandidate = (e) => Boolean(e.burst_candidate || e.similar_scene_candidate);
-      const isHeldEntry = (e) => (e.verdict === 'held_back' || e.verdict === 'partial_hold') && !isStackCandidate(e);
+      const isClassifiedSpecial = (e) => Boolean(
+        e.burst_candidate || e.similar_scene_candidate || e.distinct_candidate || e.partial_edit_candidate
+      );
+      const isHeldEntry = (e) => (e.verdict === 'held_back' || e.verdict === 'partial_hold') && !isClassifiedSpecial(e);
       const heldCount = entries.filter(isHeldEntry).length;
       const partialEditCount = entries.filter(e => Boolean(e.partial_edit_candidate)).length;
       if (dupMergeFilter === 'partial_edit' && partialEditCount === 0) {
+        dupMergeFilter = 'held_back';
+      }
+      const distinctCount = entries.filter(e => Boolean(e.distinct_candidate)).length;
+      if (dupMergeFilter === 'distinct_candidate' && distinctCount === 0) {
         dupMergeFilter = 'held_back';
       }
       const burstCount = entries.filter(e => Boolean(e.burst_candidate)).length;
@@ -1053,6 +1106,7 @@
       const tabs = [
         { key: 'held_back', label: `보류 · 검토 필요 (${heldCount.toLocaleString()})` },
         ...(partialEditCount > 0 ? [{ key: 'partial_edit', label: `부분 편집 의심 (${partialEditCount.toLocaleString()})` }] : []),
+        ...(distinctCount > 0 ? [{ key: 'distinct_candidate', label: `다른 사진 · 해제 후보 (${distinctCount.toLocaleString()})` }] : []),
         { key: 'burst_candidate', label: `연사 후보 (${burstCount.toLocaleString()})` },
         { key: 'similar_scene', label: `유사 장면 후보 (${sceneCount.toLocaleString()})` },
         { key: 'ready_to_merge', label: `검증 통과 (${readyCount.toLocaleString()})` },
@@ -1068,11 +1122,13 @@
           ? entries.filter(isHeldEntry)
           : (dupMergeFilter === 'partial_edit'
             ? entries.filter(e => Boolean(e.partial_edit_candidate))
-            : (dupMergeFilter === 'burst_candidate'
-              ? entries.filter(e => Boolean(e.burst_candidate))
-              : (dupMergeFilter === 'similar_scene'
-                ? entries.filter(e => Boolean(e.similar_scene_candidate))
-                : entries.filter(e => e.verdict === 'ready_to_merge')))));
+            : (dupMergeFilter === 'distinct_candidate'
+              ? entries.filter(e => Boolean(e.distinct_candidate))
+              : (dupMergeFilter === 'burst_candidate'
+                ? entries.filter(e => Boolean(e.burst_candidate))
+                : (dupMergeFilter === 'similar_scene'
+                  ? entries.filter(e => Boolean(e.similar_scene_candidate))
+                  : entries.filter(e => e.verdict === 'ready_to_merge'))))));
 
       if (filtered.length === 0) {
         listEl.innerHTML = '<div class="empty-state">선택한 분류에 해당하는 중복 그룹이 없습니다.</div>';
@@ -1119,6 +1175,7 @@
         });
         const remainingCount = allLosers.filter(l => !l.trashed).length;
         const stackKindLabel = entry.burst_candidate ? '연사 후보' : (entry.similar_scene_candidate ? '유사 장면 후보' : '');
+        const isDistinct = Boolean(entry.distinct_candidate);
         const awaitsMergeBeforeStack = entry.verdict === 'partial_hold' && entry.resolution === 'pending';
         const verdictLabel = stackKindLabel
           ? (entry.verdict === 'partial_hold'
@@ -1128,10 +1185,16 @@
             ? (entry.verdict === 'partial_hold'
               ? (awaitsMergeBeforeStack ? '병합 후 부분 편집 의심' : '일부 병합 · 부분 편집 의심')
               : '부분 편집 의심')
-            : (entry.verdict === 'ready_to_merge'
-              ? '검증 통과'
-              : (entry.verdict === 'partial_hold' ? '일부 보류' : '보호 가드 보류')));
-        const verdictClass = (entry.verdict === 'ready_to_merge' || stackKindLabel) ? 'ok' : 'warn';
+            : (isDistinct
+              ? (entry.verdict === 'partial_hold'
+                ? (awaitsMergeBeforeStack ? '병합 후 다른 사진(해제 예상)' : '일부 병합 · 다른 사진(해제 후보)')
+                : '다른 사진 · 해제 후보')
+              : (entry.verdict === 'ready_to_merge'
+                ? '검증 통과'
+                : (entry.verdict === 'partial_hold' ? '일부 보류' : '보호 가드 보류'))));
+        const verdictClass = (entry.verdict === 'ready_to_merge' || stackKindLabel)
+          ? 'ok'
+          : (isDistinct && !entry.partial_edit_candidate ? 'muted' : 'warn');
 
         const dupIdAttr = escapeHtml(entry.duplicate_id || '');
         const verdictAttr = escapeHtml(entry.verdict || '');
@@ -1159,8 +1222,10 @@
           const disMerge = (isBusy || dbRenameBlocked) ? 'disabled' : '';
           const disStack = (isBusy || hasExistingStack) ? 'disabled' : '';
           const stackPreferred = Boolean(stackKindLabel) && !awaitsMergeBeforeStack;
+          const dismissPreferred = isDistinct && !entry.partial_edit_candidate && !awaitsMergeBeforeStack;
+          const dismissBtnCls = dismissPreferred ? 'btn btn-primary dup-single-action-btn' : 'btn dup-single-action-btn';
           const stackBtnCls = stackPreferred ? 'btn btn-primary dup-single-action-btn' : 'btn dup-single-action-btn';
-          const mergeBtnCls = stackPreferred ? 'btn dup-single-action-btn' : 'btn btn-primary dup-single-action-btn';
+          const mergeBtnCls = (stackPreferred || dismissPreferred) ? 'btn dup-single-action-btn' : 'btn btn-primary dup-single-action-btn';
           const stackTitle = hasExistingStack
             ? '이미 다른 Immich 스택에 소속된 자산이 있어 스택 묶기가 차단되었습니다.'
             : 'Winner를 대표로 시간순 스택으로 묶고 Immich 중복 목록에서 해제합니다.';
@@ -1174,7 +1239,7 @@
               : `수동 강제 병합 (${remainingCount}건)`);
           actionHtml = `
             ${partialBadge}
-            <button class="btn dup-single-action-btn" data-action="dismiss" data-dup-id="${dupIdAttr}" data-verdict="${verdictAttr}" onclick="executeDupMergeSingleAction(this.dataset.dupId, 'dismiss', this.dataset.verdict)" ${disDismiss}>중복 아님 (Immich 해제)</button>
+            <button class="${dismissBtnCls}" data-action="dismiss" data-dup-id="${dupIdAttr}" data-verdict="${verdictAttr}" onclick="executeDupMergeSingleAction(this.dataset.dupId, 'dismiss', this.dataset.verdict)" ${disDismiss}>중복 아님 (Immich 해제)</button>
             <button class="${stackBtnCls}" data-action="stack" data-dup-id="${dupIdAttr}" data-verdict="${verdictAttr}" data-stack-blocked="${hasExistingStack ? '1' : '0'}" title="${escapeHtml(stackTitle)}" onclick="executeDupMergeSingleAction(this.dataset.dupId, 'stack', this.dataset.verdict)" ${disStack}>스택으로 묶기 (${1 + remainingCount}장)</button>
             <button class="${mergeBtnCls}" data-action="merge" data-dup-id="${dupIdAttr}" data-verdict="${verdictAttr}" onclick="executeDupMergeSingleAction(this.dataset.dupId, 'merge', this.dataset.verdict)" ${disMerge}>${escapeHtml(mergeLabel)}</button>
           `;
@@ -1225,11 +1290,13 @@
                 <div class="audit-metrics">${escapeHtml(entry.absorbed_summary || '')}</div>
                 <div class="audit-reason">${escapeHtml(entry.reason || '')}</div>
                 ${entry.partial_edit_candidate && entry.partial_edit_reason ? `<div class="audit-reason" style="border-color:rgba(245,158,11,0.45); color:var(--warn);">수동 검토 권장(자동 병합·스택 제외): ${escapeHtml(entry.partial_edit_reason)}</div>` : ''}
+                ${isDistinct && entry.distinct_reason && entry.distinct_reason !== entry.reason ? `<div class="audit-reason" style="color:var(--muted);">해제 후보 사유: ${escapeHtml(entry.distinct_reason)}</div>` : ''}
                 ${entry.burst_candidate && entry.burst_reason ? `<div class="audit-reason" style="border-color:rgba(16,185,129,0.35); color:var(--ok);">${escapeHtml(entry.burst_reason)}</div>` : ''}
                 ${entry.similar_scene_candidate && entry.burst_reason ? `<div class="audit-reason" style="border-color:rgba(16,185,129,0.35); color:var(--ok);">${escapeHtml(entry.burst_reason)}</div>` : ''}
                 ${awaitsMergeBeforeStack && stackKindLabel ? '<div class="audit-reason" style="color:var(--muted);">검증 통과한 완전 중복본을 먼저 병합하면, 남는 프레임을 스택으로 묶을 수 있습니다.</div>' : ''}
-                ${!stackKindLabel && entry.stack_reject_reason && entry.resolution === 'pending' ? `<div class="audit-reason" style="color:var(--muted);">스택 후보 제외 사유: ${escapeHtml(entry.stack_reject_reason)}</div>` : ''}
-                ${!stackKindLabel && entry.partial_stack_hint && entry.resolution === 'pending' ? `<div class="audit-reason" style="color:var(--muted);" title="진단용 정보입니다. 스택은 그룹 전체 단위로만 실행됩니다.">${escapeHtml(entry.partial_stack_hint)}</div>` : ''}
+                ${awaitsMergeBeforeStack && isDistinct ? '<div class="audit-reason" style="color:var(--muted);">검증 통과한 완전 중복본을 먼저 병합하면, 남는 프레임을 일괄 중복 해제할 수 있습니다.</div>' : ''}
+                ${!isClassifiedSpecial(entry) && entry.stack_reject_reason && entry.resolution === 'pending' ? `<div class="audit-reason" style="color:var(--muted);">스택 후보 제외 사유: ${escapeHtml(entry.stack_reject_reason)}</div>` : ''}
+                ${!isClassifiedSpecial(entry) && entry.partial_stack_hint && entry.resolution === 'pending' ? `<div class="audit-reason" style="color:var(--muted);" title="진단용 정보입니다. 스택은 그룹 전체 단위로만 실행됩니다.">${escapeHtml(entry.partial_stack_hint)}</div>` : ''}
               </div>
               <div>
                 ${losersStackHtml}
@@ -1271,6 +1338,12 @@
             ? '이 그룹에는 아직 병합되지 않은 완전 중복본이 포함되어 있을 수 있습니다.\n'
             : '이 그룹은 자동 연사 후보 기준(촬영시각·연번 연속성 및 인접 프레임 유사성)을 충족하지 않았습니다.\n');
         const ok = window.confirm(`${extraWarn}\n대표(Winner): ${(entry && entry.winner && entry.winner.original_file_name) || '-'}\n스택 구성(${pendingLosers.length + 1}장): ${names || '-'}\n\n그래도 이 자산들을 Immich 스택으로 묶고 중복 목록에서 해제하시겠습니까?`);
+        if (!ok) return;
+      } else if (action === 'dismiss' && (verdict === 'ready_to_merge' || (verdict === 'partial_hold' && entry && entry.resolution === 'pending'))) {
+        const extraWarn = verdict === 'ready_to_merge'
+          ? '이 그룹은 완전 중복(검증 통과)으로 판정된 항목입니다.\n'
+          : '이 그룹에는 아직 병합되지 않은 완전 중복본이 포함되어 있습니다.\n';
+        const ok = window.confirm(`${extraWarn}\n대표(Winner): ${(entry && entry.winner && entry.winner.original_file_name) || '-'}\n남은 항목: ${pendingLosers.length}건\n\n그래도 그룹 전체를 Immich 중복 목록에서 해제하시겠습니까?`);
         if (!ok) return;
       }
       dupMergeActionError = '';
@@ -1335,6 +1408,30 @@
         : `현재 리포트에 대기 중인 '연사 후보'가 없어 ${scanScopeLabel}(Dry-Run) 후 판별된 연사 후보만 Immich 스택으로 묶고 중복 목록에서 해제합니다.\n(사진은 삭제되지 않습니다.)\n계속하시겠습니까?`;
       if (!window.confirm(msg)) return;
       startRepairJob('immich_burst_stack', false, pendingBursts > 0 ? null : undefined);
+    }
+
+    function confirmBulkSimilarSceneStack() {
+      const summary = latestDupMergeSummary || (dupMergeReport && dupMergeReport.summary);
+      const pendingScenes = summary ? Number(summary.pending_similar_scene_groups || 0) : 0;
+      const sampleLimit = getSelectedSampleLimit();
+      const scanScopeLabel = sampleLimit ? `최대 ${sampleLimit.toLocaleString()}그룹 샘플 분석` : '전체 중복 그룹 분석';
+      const msg = pendingScenes > 0
+        ? `비교 리포트에서 판별된 '유사 장면 후보' ${pendingScenes.toLocaleString()}개 그룹을 Immich 스택(Winner 대표, 시간순 정렬)으로 묶고 기존 중복 목록에서 해제합니다.\n(사진은 삭제되지 않으며, 완전 중복·부분 편집 의심·다른 사진·보류 그룹은 건드리지 않습니다.)\n계속하시겠습니까?`
+        : `현재 리포트에 대기 중인 '유사 장면 후보'가 없어 ${scanScopeLabel}(Dry-Run) 후 판별된 유사 장면 후보만 Immich 스택으로 묶고 중복 목록에서 해제합니다.\n(사진은 삭제되지 않습니다.)\n계속하시겠습니까?`;
+      if (!window.confirm(msg)) return;
+      startRepairJob('immich_similar_scene_stack', false, pendingScenes > 0 ? null : undefined);
+    }
+
+    function confirmBulkDistinctDismiss() {
+      const summary = latestDupMergeSummary || (dupMergeReport && dupMergeReport.summary);
+      const pendingDistinct = summary ? Number(summary.pending_distinct_groups || 0) : 0;
+      const sampleLimit = getSelectedSampleLimit();
+      const scanScopeLabel = sampleLimit ? `최대 ${sampleLimit.toLocaleString()}그룹 샘플 분석` : '전체 중복 그룹 분석';
+      const msg = pendingDistinct > 0
+        ? `비교 리포트에서 '다른 사진 · 해제 후보'로 판별된 ${pendingDistinct.toLocaleString()}개 그룹을 Immich 중복 목록에서 해제합니다.\n(사진은 삭제되지 않으며, 부분 편집 의심·보류·연사·유사 장면 그룹은 건드리지 않습니다.)\n계속하시겠습니까?`
+        : `현재 리포트에 대기 중인 '다른 사진 · 해제 후보'가 없어 ${scanScopeLabel}(Dry-Run) 후 판별된 해제 후보만 Immich 중복 목록에서 해제합니다.\n(사진은 삭제되지 않습니다.)\n계속하시겠습니까?`;
+      if (!window.confirm(msg)) return;
+      startRepairJob('immich_distinct_dismiss', false, pendingDistinct > 0 ? null : undefined);
     }
 
     let takeoutReconcileModalOpen = false;

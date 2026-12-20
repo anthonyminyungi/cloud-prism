@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 /// Bump whenever verification or stack-candidate classification rules change so stale holds are
 /// never carried over into an execution run.
-pub const DUPLICATE_MERGE_POLICY_VERSION: u32 = 6;
+pub const DUPLICATE_MERGE_POLICY_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,6 +124,12 @@ pub struct DuplicateMergeGroupEntry {
     pub partial_edit_candidate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial_edit_reason: Option<String>,
+    /// True when all surviving unmerged assets in the group are provably distinct images/screens
+    /// (non-destructive Immich dismiss candidate; never set for partial edits, videos, or low-variance).
+    #[serde(default)]
+    pub distinct_candidate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct_reason: Option<String>,
     /// Group composition fingerprint; set only for deterministic holds so execution can reuse them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
@@ -158,6 +164,10 @@ pub struct DuplicateMergeSummary {
     pub partial_stack_possible_groups: u64,
     #[serde(default)]
     pub partial_edit_groups: u64,
+    #[serde(default)]
+    pub distinct_candidate_groups: u64,
+    #[serde(default)]
+    pub pending_distinct_groups: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +185,13 @@ pub struct DuplicateMergeReport {
 impl DuplicateMergeGroupEntry {
     pub fn is_stack_candidate(&self) -> bool {
         self.burst_candidate || self.similar_scene_candidate
+    }
+
+    pub fn is_classified_special(&self) -> bool {
+        self.burst_candidate
+            || self.similar_scene_candidate
+            || self.distinct_candidate
+            || self.partial_edit_candidate
     }
 
     /// A predicted candidate whose verified copies are not merged yet must be merged before stacking.
@@ -201,24 +218,27 @@ impl DuplicateMergeReport {
         let mut pending_similar_scene_groups = 0u64;
         let mut partial_stack_possible_groups = 0u64;
         let mut partial_edit_groups = 0u64;
+        let mut distinct_candidate_groups = 0u64;
+        let mut pending_distinct_groups = 0u64;
 
         for entry in &self.entries {
             if entry.partial_edit_candidate {
                 partial_edit_groups += 1;
             }
             if entry.partial_stack_hint.is_some()
-                && !entry.is_stack_candidate()
+                && !entry.is_classified_special()
                 && entry.resolution == DuplicateMergeResolution::Pending
             {
                 partial_stack_possible_groups += 1;
             }
-            // Stack candidates are classified exclusively as candidates, not as held/partial-hold.
+            // Special classifications (stack candidates, distinct candidates, partial edits) are
+            // strictly separated from the uncategorized held/partial-hold buckets.
             match entry.verdict {
                 DuplicateMergeVerdict::ReadyToMerge => ready_groups += 1,
-                DuplicateMergeVerdict::PartialHold if !entry.is_stack_candidate() => {
+                DuplicateMergeVerdict::PartialHold if !entry.is_classified_special() => {
                     partial_hold_groups += 1
                 }
-                DuplicateMergeVerdict::HeldBack if !entry.is_stack_candidate() => {
+                DuplicateMergeVerdict::HeldBack if !entry.is_classified_special() => {
                     held_back_groups += 1
                 }
                 _ => {}
@@ -229,14 +249,20 @@ impl DuplicateMergeReport {
             ) && !entry.awaits_merge_before_stack();
             if entry.burst_candidate {
                 burst_candidate_groups += 1;
-                if stack_pending {
+                if stack_pending && !entry.partial_edit_candidate {
                     pending_burst_groups += 1;
                 }
             }
             if entry.similar_scene_candidate {
                 similar_scene_groups += 1;
-                if stack_pending {
+                if stack_pending && !entry.partial_edit_candidate {
                     pending_similar_scene_groups += 1;
+                }
+            }
+            if entry.distinct_candidate {
+                distinct_candidate_groups += 1;
+                if stack_pending && !entry.partial_edit_candidate {
+                    pending_distinct_groups += 1;
                 }
             }
             match entry.resolution {
@@ -292,6 +318,8 @@ impl DuplicateMergeReport {
             pending_similar_scene_groups,
             partial_stack_possible_groups,
             partial_edit_groups,
+            distinct_candidate_groups,
+            pending_distinct_groups,
         };
     }
 }
@@ -498,6 +526,49 @@ pub(crate) async fn stack_verified_duplicate_group(
         )),
     };
     Ok((created, dismiss_warn))
+}
+
+/// Validates active group composition against the report snapshot and non-destructively dismisses
+/// the Immich duplicate group (assets are never deleted or modified).
+pub(crate) async fn dismiss_verified_duplicate_group(
+    immich_target: &ImmichTarget,
+    group: &ImmichDuplicateGroupDto,
+    expected_winner_id: Option<&str>,
+    expected_loser_ids: Option<&[String]>,
+) -> Result<()> {
+    let clean_id = group.duplicate_id.trim();
+    let DuplicateGroupEvaluation::Merge(plan) = evaluate_duplicate_group(group) else {
+        return Err(anyhow!(
+            "해당 중복 그룹({})에 활성 자산이 2개 미만입니다.",
+            clean_id
+        ));
+    };
+    let actual_active_ids: HashSet<&str> = std::iter::once(plan.winner.id.trim())
+        .chain(plan.losers.iter().map(|l| l.id.trim()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if expected_winner_id.is_some() || expected_loser_ids.is_some() {
+        let mut expected_set: HashSet<&str> = HashSet::new();
+        if let Some(exp_w) = expected_winner_id.map(str::trim).filter(|s| !s.is_empty()) {
+            expected_set.insert(exp_w);
+        }
+        if let Some(exp_losers) = expected_loser_ids {
+            for id in exp_losers
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                expected_set.insert(id);
+            }
+        }
+        if expected_set != actual_active_ids {
+            return Err(anyhow!(
+                "리포트 생성 이후 Immich 중복 그룹({})의 구성 자산이 변경되어 안전을 위해 중단했습니다. 리포트를 새로고침하세요.",
+                clean_id
+            ));
+        }
+    }
+    immich_target.dismiss_duplicate_group(clean_id).await
 }
 
 async fn execute_single_duplicate_merge_action_with_target(
@@ -875,6 +946,8 @@ mod tests {
                 partial_stack_hint: None,
                 partial_edit_candidate: false,
                 partial_edit_reason: None,
+                distinct_candidate: false,
+                distinct_reason: None,
                 fingerprint: None,
             }
         };
@@ -910,6 +983,58 @@ mod tests {
         assert_eq!(report.summary.partial_hold_groups, 1);
         assert_eq!(report.summary.burst_candidate_groups, 2);
         assert_eq!(report.summary.pending_burst_groups, 2);
+
+        // Verify strict mutual exclusivity across all 6 buckets:
+        // ready, burst, similar_scene, distinct, partial_edit, and uncategorized held/partial_hold.
+        let mut sim = mk(
+            "sim",
+            DuplicateMergeVerdict::HeldBack,
+            DuplicateMergeResolution::Pending,
+            false,
+        );
+        sim.similar_scene_candidate = true;
+        let mut dist = mk(
+            "dist",
+            DuplicateMergeVerdict::HeldBack,
+            DuplicateMergeResolution::Pending,
+            false,
+        );
+        dist.distinct_candidate = true;
+        let mut pe = mk(
+            "pe",
+            DuplicateMergeVerdict::PartialHold,
+            DuplicateMergeResolution::PartiallyMerged,
+            false,
+        );
+        pe.partial_edit_candidate = true;
+        let mut dist_ph_pending = mk(
+            "dist-ph-pending",
+            DuplicateMergeVerdict::PartialHold,
+            DuplicateMergeResolution::Pending,
+            false,
+        );
+        dist_ph_pending.distinct_candidate = true;
+        let ready = mk(
+            "ready",
+            DuplicateMergeVerdict::ReadyToMerge,
+            DuplicateMergeResolution::Pending,
+            false,
+        );
+        report
+            .entries
+            .extend([sim, dist, pe, dist_ph_pending, ready]);
+        report.recompute_summary();
+        assert_eq!(report.summary.total_groups, 9);
+        assert_eq!(report.summary.ready_groups, 1);
+        assert_eq!(report.summary.held_back_groups, 1);
+        assert_eq!(report.summary.partial_hold_groups, 1);
+        assert_eq!(report.summary.burst_candidate_groups, 2);
+        assert_eq!(report.summary.pending_burst_groups, 2);
+        assert_eq!(report.summary.similar_scene_groups, 1);
+        assert_eq!(report.summary.pending_similar_scene_groups, 1);
+        assert_eq!(report.summary.distinct_candidate_groups, 2);
+        assert_eq!(report.summary.pending_distinct_groups, 1);
+        assert_eq!(report.summary.partial_edit_groups, 1);
     }
 
     #[tokio::test]
@@ -1055,6 +1180,8 @@ mod tests {
                 partial_stack_hint: None,
                 partial_edit_candidate: false,
                 partial_edit_reason: None,
+                distinct_candidate: false,
+                distinct_reason: None,
                 fingerprint: None,
             }],
         };
@@ -1175,6 +1302,8 @@ mod tests {
                 partial_stack_hint: None,
                 partial_edit_candidate: false,
                 partial_edit_reason: None,
+                distinct_candidate: false,
+                distinct_reason: None,
                 fingerprint: None,
             }],
         };

@@ -1517,6 +1517,13 @@ fn evaluate_stack_pair(
     let domain_b = classify_content_domain(b.file_name, b.has_camera_exif, b.sig);
     let strict_screenshot = domain_a == ContentDomain::GraphicOrDocument
         || domain_b == ContentDomain::GraphicOrDocument;
+    if strict_screenshot {
+        return Err(format!(
+            "스크린샷·문서·그래픽 이미지는 스택 후보에서 제외 ({} ↔ {})",
+            a.file_name.trim(),
+            b.file_name.trim()
+        ));
+    }
 
     let stem_a = normalize_filename_stem(a.file_name);
     let stem_b = normalize_filename_stem(b.file_name);
@@ -1897,6 +1904,181 @@ pub fn find_longest_stackable_subrun(
             .map(|&idx| frames[idx].file_name.trim().to_string())
             .collect(),
     })
+}
+
+/// Evaluates whether two non-identical image assets are provably distinct (safe candidates for
+/// non-destructive Immich duplicate dismissal). Never classifies partial edits, low-variance
+/// images, near-identical copies, or mixed `(NaturalPhoto, GraphicOrDocument)` pairs as distinct.
+pub fn evaluate_distinct_pair(
+    a: &BurstFrameInput<'_>,
+    b: &BurstFrameInput<'_>,
+    precomputed_hires_sims: &HashMap<(String, String), VisualSimilarity>,
+) -> std::result::Result<String, String> {
+    let sim = precomputed_hires_sims
+        .get(&(a.asset_id.to_string(), b.asset_id.to_string()))
+        .or_else(|| precomputed_hires_sims.get(&(b.asset_id.to_string(), a.asset_id.to_string())))
+        .cloned()
+        .unwrap_or_else(|| compare_signatures(a.sig, b.sig));
+
+    if sim.low_variance_warning {
+        return Err("단색·저대비 이미지 — 수동 검토 유지".to_string());
+    }
+    if verify_ultra_strict_burst_override(&sim).is_ok() {
+        return Err("동일 사본 수준 — 해제 제외".to_string());
+    }
+
+    let domain_a = classify_content_domain(a.file_name, a.has_camera_exif, a.sig);
+    let domain_b = classify_content_domain(b.file_name, b.has_camera_exif, b.sig);
+
+    let stem_a = normalize_filename_stem(a.file_name);
+    let stem_b = normalize_filename_stem(b.file_name);
+    if !stem_a.is_empty() && stem_a == stem_b && is_unique_asset_stem(&stem_a) {
+        return Err("동일 고유 파일명 — 해제 제외".to_string());
+    }
+    let exif_a = a.exif_capture_iso.and_then(parse_capture_iso_epoch_ms);
+    let exif_b = b.exif_capture_iso.and_then(parse_capture_iso_epoch_ms);
+    let fn_a = parse_filename_capture_timestamp_ms(&stem_a);
+    let fn_b = parse_filename_capture_timestamp_ms(&stem_b);
+    let exif_diff_ms = exif_a.zip(exif_b).map(|(ea, eb)| (ea - eb).abs());
+    let fn_diff_ms = match (fn_a, fn_b) {
+        (Some((_, ms_a, _, kind_a)), Some((_, ms_b, _, kind_b))) if kind_a == kind_b => {
+            Some((ms_a - ms_b).abs())
+        }
+        _ => None,
+    };
+    // Never fall back to `fallback_capture_iso` (file_created_at / file_modified_at).
+    // When both EXIF and filename timestamps exist, take the conservative minimum; when mixing
+    // UTC EXIF with a naive `LocalWallClock` filename timestamp, subtract a 14h timezone margin.
+    let trusted_gap_ms = match (exif_diff_ms, fn_diff_ms) {
+        (Some(e), Some(f)) => Some(e.min(f)),
+        (Some(e), None) => Some(e),
+        (None, Some(f)) => Some(f),
+        (None, None) => match ((exif_a, fn_a), (exif_b, fn_b)) {
+            ((Some(ea), _), (None, Some((_, fb, _, kind)))) => {
+                let raw = (ea - fb).abs();
+                Some(match kind {
+                    FilenameTimestampKind::UtcUnixEpoch => raw,
+                    FilenameTimestampKind::LocalWallClock => raw.saturating_sub(14 * 3_600 * 1_000),
+                })
+            }
+            ((None, Some((_, fa, _, kind))), (Some(eb), _)) => {
+                let raw = (fa - eb).abs();
+                Some(match kind {
+                    FilenameTimestampKind::UtcUnixEpoch => raw,
+                    FilenameTimestampKind::LocalWallClock => raw.saturating_sub(14 * 3_600 * 1_000),
+                })
+            }
+            _ => None,
+        },
+    };
+
+    match (domain_a, domain_b) {
+        // Track A: both assets must be screenshots/documents/graphics (never NaturalPhoto + PNG).
+        (ContentDomain::GraphicOrDocument, ContentDomain::GraphicOrDocument) => {
+            if sim.rgb_correlation < 0.85 || sim.dhash_distance >= 6 {
+                return Ok(format!(
+                    "스크린샷·그래픽 화면 구성 상이 (유사도 {:.1}%, dHash {}/64)",
+                    sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+                    sim.dhash_distance
+                ));
+            }
+            if sim.max_patch_mae >= 0.045 {
+                let (shifted_pm, _) = compute_min_shifted_patch_metrics(a.sig, b.sig, 1);
+                if sim.max_patch_mae >= 0.12 && shifted_pm >= 0.12 {
+                    return Ok(format!(
+                        "스크린샷·그래픽 내용 차이 (국소차 {:.1}%)",
+                        shifted_pm * 100.0
+                    ));
+                }
+                if shifted_pm >= 0.045 && trusted_gap_ms.is_some_and(|d| d >= 24 * 3_600 * 1_000) {
+                    return Ok(format!(
+                        "다른 날 캡처된 그래픽·바코드 차이 ({}일 차, 국소차 {:.1}%)",
+                        trusted_gap_ms.unwrap_or(0) / 86_400_000,
+                        shifted_pm * 100.0
+                    ));
+                }
+            }
+            Err("스크린샷·그래픽 차이가 경미하여 수동 검토 유지".to_string())
+        }
+        // Track B: unrelated natural photos taken far apart with clear structural divergence.
+        (ContentDomain::NaturalPhoto, ContentDomain::NaturalPhoto) => {
+            if detect_partial_edit_pair(a.sig, b.sig, domain_a, domain_b).is_some() {
+                return Err("부분 편집 의심 — 해제 제외".to_string());
+            }
+            if verify_rotated_natural_photo_copy(a.sig, b.sig)
+                || verify_cropped_natural_photo_copy(a.sig, b.sig)
+                || verify_cropped_natural_photo_copy(b.sig, a.sig)
+            {
+                return Err("회전·크롭 사본 — 해제 제외".to_string());
+            }
+            let same_camera_prefix_close = matches!(
+                (
+                    split_trailing_counter(&stem_a),
+                    split_trailing_counter(&stem_b),
+                ),
+                (Some((pa, na, _)), Some((pb, nb, _)))
+                    if pa == pb
+                        && is_known_camera_counter_prefix(pa)
+                        && na.abs_diff(nb) <= 100
+            );
+            let Some(gap_ms) = trusted_gap_ms else {
+                return Err("신뢰 가능한 촬영시각 부재 — 수동 검토 유지".to_string());
+            };
+            if gap_ms >= 7 * 86_400_000
+                && (sim.dhash_distance >= 10
+                    || (sim.rgb_correlation < 0.75 && sim.dhash_distance >= 4))
+            {
+                return Ok(format!(
+                    "다른 시기·다른 장면 사진 ({}일 차, 유사도 {:.1}%, dHash {}/64)",
+                    gap_ms / 86_400_000,
+                    sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+                    sim.dhash_distance
+                ));
+            }
+            if gap_ms >= 24 * 3_600_000
+                && !same_camera_prefix_close
+                && (sim.dhash_distance >= 12
+                    || (sim.rgb_correlation < 0.65 && sim.dhash_distance >= 6))
+            {
+                return Ok(format!(
+                    "다른 날·다른 장면 사진 ({}시간 차, 유사도 {:.1}%, dHash {}/64)",
+                    gap_ms / 3_600_000,
+                    sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+                    sim.dhash_distance
+                ));
+            }
+            Err("자연 사진이 확실히 다른 사진 기준 미달 — 수동 검토 유지".to_string())
+        }
+        // Mixed domain: protect NaturalPhoto + edited PNG from accidental auto-dismiss.
+        _ => Err("자연 사진과 그래픽 혼재 — 수동 검토 유지".to_string()),
+    }
+}
+
+/// Evaluates whether every pair in a group is provably distinct and safe for bulk dismissal.
+pub fn evaluate_distinct_group_candidate(
+    frames: &[BurstFrameInput<'_>],
+    precomputed_hires_sims: &HashMap<(String, String), VisualSimilarity>,
+) -> Option<String> {
+    if frames.len() < 2 || frames.len() > 32 {
+        return None;
+    }
+    let mut first_reason: Option<String> = None;
+    let mut pair_count = 0usize;
+    for i in 0..frames.len() {
+        for j in (i + 1)..frames.len() {
+            let reason =
+                evaluate_distinct_pair(&frames[i], &frames[j], precomputed_hires_sims).ok()?;
+            if first_reason.is_none() {
+                first_reason = Some(reason);
+            }
+            pair_count += 1;
+        }
+    }
+    let mut reason = first_reason?;
+    if pair_count > 1 {
+        reason.push_str(&format!(" ({pair_count}쌍 모두 상이)"));
+    }
+    Some(reason)
 }
 
 fn frame_timestamp_ms(f: &BurstFrameInput<'_>) -> Option<i64> {
@@ -4574,7 +4756,30 @@ mod tests {
             parse_filename_capture_timestamp_ms("3472392193379624237_20231225155639119").is_none()
         );
 
-        // Dash-separated YYYYMMDD-HHMMSS rejects months-apart screenshots via gap check.
+        // Dash-separated YYYYMMDD-HHMMSS rejects months-apart photos via gap check,
+        // and Policy v7 rejects Screenshot_* immediately as GraphicOrDocument.
+        let dash_photo = vec![
+            BurstFrameInput {
+                asset_id: "dp-1",
+                file_name: "IMG_20180330-225921.jpg",
+                exif_capture_iso: None,
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig1,
+            },
+            BurstFrameInput {
+                asset_id: "dp-2",
+                file_name: "IMG_20180712-175305.jpg",
+                exif_capture_iso: None,
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig2,
+            },
+        ];
+        let err_photo =
+            evaluate_stack_sequence_candidate(&dash_photo, &HashMap::new()).unwrap_err();
+        assert!(err_photo.contains("초과"), "{err_photo}");
+
         let dash_ss = vec![
             BurstFrameInput {
                 asset_id: "ds-1",
@@ -4593,8 +4798,8 @@ mod tests {
                 sig: &sig2,
             },
         ];
-        let err = evaluate_stack_sequence_candidate(&dash_ss, &HashMap::new()).unwrap_err();
-        assert!(err.contains("초과"), "{err}");
+        let err_ss = evaluate_stack_sequence_candidate(&dash_ss, &HashMap::new()).unwrap_err();
+        assert!(err_ss.contains("스택 후보에서 제외"), "{err_ss}");
     }
 
     #[test]
@@ -6204,6 +6409,490 @@ mod tests {
         assert!(
             evaluate_stack_sequence_candidate(&fn_gap_override, &HashMap::new()).is_err(),
             "1-year filename timestamp gap must NOT be bypassed by close EXIF"
+        );
+    }
+
+    #[test]
+    fn test_policy_v7_screenshot_blocked_from_stack_and_distinct_candidates() {
+        let base_ss = make_colorful_pattern(120, 240);
+        let mut diff_ss = base_ss.clone();
+        // Create a clear UI/text block difference (max_patch_mae >= 0.12) while keeping high global corr.
+        for y in 20..56 {
+            for x in 10..110 {
+                diff_ss.put_pixel(x, y, Rgb([250, 250, 250]));
+            }
+        }
+        let sig_ss_a = decode_image_signature(&encode_rgb(&base_ss, ImageFormat::Png)).unwrap();
+        let sig_ss_b = decode_image_signature(&encode_rgb(&diff_ss, ImageFormat::Png)).unwrap();
+
+        // 1. Two UI screenshots 30s apart with similar layout: blocked from stack, accepted as Distinct (Track A)
+        let ss_pair = vec![
+            BurstFrameInput {
+                asset_id: "ss-a",
+                file_name: "Screenshot_20250501-100000.png",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig_ss_a,
+            },
+            BurstFrameInput {
+                asset_id: "ss-b",
+                file_name: "Screenshot_20250501-100030.png",
+                exif_capture_iso: Some("2025-05-01T10:00:30Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig_ss_b,
+            },
+        ];
+        let stack_res = evaluate_stack_sequence_candidate(&ss_pair, &HashMap::new());
+        assert!(
+            stack_res.is_err(),
+            "GraphicOrDocument pair must NOT enter stack candidates: {stack_res:?}"
+        );
+        let distinct_res = evaluate_distinct_group_candidate(&ss_pair, &HashMap::new());
+        assert!(
+            distinct_res
+                .as_deref()
+                .is_some_and(|r| r.contains("스크린샷·그래픽")),
+            "expected Track A distinct screenshot classification, got {distinct_res:?}"
+        );
+
+        // 2. Real 1px-shifted high-contrast text/grid PNG screenshot with different filenames:
+        // unshifted max_patch_mae >= 0.12, yet ±1px shifted max_patch_mae stays < 0.12 -> HeldBack
+        let mut grid_ss = RgbImage::from_pixel(128, 256, Rgb([245, 245, 245]));
+        for y in (20..236).step_by(6) {
+            for x in 12..116 {
+                if (x / 2) % 2 == 0 {
+                    grid_ss.put_pixel(x, y, Rgb([20, 20, 20]));
+                    grid_ss.put_pixel(x, y + 1, Rgb([20, 20, 20]));
+                }
+            }
+        }
+        // In `sig` patch space (64x256 for tall portraits), 1 patch col = 2px in 128px-wide image.
+        let grid_ss_shifted = shift_image_horizontal(&grid_ss, 2);
+        let sig_grid_a = decode_image_signature(&encode_rgb(&grid_ss, ImageFormat::Png)).unwrap();
+        let sig_grid_b =
+            decode_image_signature(&encode_rgb(&grid_ss_shifted, ImageFormat::Png)).unwrap();
+        let sim_grid = compare_signatures(&sig_grid_a, &sig_grid_b);
+        let (shifted_grid_pm, _) = compute_min_shifted_patch_metrics(&sig_grid_a, &sig_grid_b, 1);
+        assert!(
+            sim_grid.max_patch_mae >= 0.12 && shifted_grid_pm < 0.12,
+            "expected real 1px-shifted grid fixture: unshifted_pm={}, shifted_pm={}, corr={}, dH={}",
+            sim_grid.max_patch_mae,
+            shifted_grid_pm,
+            sim_grid.rgb_correlation,
+            sim_grid.dhash_distance
+        );
+        let shifted_ss_pair = vec![
+            BurstFrameInput {
+                asset_id: "ss-sh1",
+                file_name: "Screenshot_20250501-100000.png",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig_grid_a,
+            },
+            BurstFrameInput {
+                asset_id: "ss-sh2",
+                file_name: "KakaoTalk_20250501_100500.png",
+                exif_capture_iso: Some("2025-05-01T10:05:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig_grid_b,
+            },
+        ];
+        assert!(
+            evaluate_distinct_group_candidate(&shifted_ss_pair, &HashMap::new()).is_none(),
+            "real ±1px-shifted screenshot must stay HeldBack"
+        );
+
+        // 3. Different-day (>= 24h) barcode/gifticon graphics with real local diff (0.045 <= shifted_pm < 0.12)
+        let mut barcode_b = base_ss.clone();
+        for y in 180..192 {
+            for x in 20..60 {
+                barcode_b.put_pixel(x, y, Rgb([250, 250, 250]));
+            }
+        }
+        let sig_barcode_b =
+            decode_image_signature(&encode_rgb(&barcode_b, ImageFormat::Png)).unwrap();
+        let sim_barcode = compare_signatures(&sig_ss_a, &sig_barcode_b);
+        let (shifted_bc_pm, _) = compute_min_shifted_patch_metrics(&sig_ss_a, &sig_barcode_b, 1);
+        assert!(
+            shifted_bc_pm >= 0.045,
+            "barcode fixture must have real shifted diff >= 0.045, got {shifted_bc_pm}"
+        );
+        let mut sim_map = HashMap::new();
+        sim_map.insert(
+            ("bc-1".to_string(), "bc-2".to_string()),
+            VisualSimilarity {
+                max_patch_mae: 0.06,
+                rgb_correlation: 0.99,
+                dhash_distance: 0,
+                ..sim_barcode
+            },
+        );
+        let barcode_pair = vec![
+            BurstFrameInput {
+                asset_id: "bc-1",
+                file_name: "Screenshot_20250501-100000.png",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig_ss_a,
+            },
+            BurstFrameInput {
+                asset_id: "bc-2",
+                file_name: "Screenshot_20250503-100000.png",
+                exif_capture_iso: Some("2025-05-03T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig_barcode_b,
+            },
+        ];
+        assert!(
+            evaluate_distinct_group_candidate(&barcode_pair, &sim_map)
+                .as_deref()
+                .is_some_and(|r| r.contains("다른 날 캡처된 그래픽·바코드")),
+            "different-day barcode diff must be classified as distinct"
+        );
+
+        // 4. Mixed (NaturalPhoto, GraphicOrDocument) pair: must stay protected (None)
+        let photo_a = make_colorful_pattern(160, 120);
+        let sig_photo_a = decode_image_signature(&encode_rgb(&photo_a, ImageFormat::Jpeg)).unwrap();
+        let mixed_pair = vec![
+            BurstFrameInput {
+                asset_id: "mix-p",
+                file_name: "IMG_6835.HEIC",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_photo_a,
+            },
+            BurstFrameInput {
+                asset_id: "mix-g",
+                file_name: "IMG_6859.PNG",
+                exif_capture_iso: Some("2025-05-04T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig_ss_b,
+            },
+        ];
+        assert!(
+            evaluate_distinct_group_candidate(&mixed_pair, &HashMap::new()).is_none(),
+            "mixed NaturalPhoto + GraphicOrDocument pair must never be auto-dismissed"
+        );
+
+        // 5. Two unrelated NaturalPhoto images 10 days apart with dHash >= 10 -> accepted by Track B
+        let mut photo_b = RgbImage::new(160, 120);
+        for y in 0..120u32 {
+            for x in 0..160u32 {
+                photo_b.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        ((159 - x) * 5 % 256) as u8,
+                        ((y * 9 + x * 2) % 256) as u8,
+                        (((119 - y) * 7 + (159 - x) * 3) % 256) as u8,
+                    ]),
+                );
+            }
+        }
+        let sig_photo_b = decode_image_signature(&encode_rgb(&photo_b, ImageFormat::Jpeg)).unwrap();
+        let sim_photos = compare_signatures(&sig_photo_a, &sig_photo_b);
+        assert!(sim_photos.dhash_distance >= 10);
+        let far_photos = vec![
+            BurstFrameInput {
+                asset_id: "np-1",
+                file_name: "IMG_1001.JPG",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_photo_a,
+            },
+            BurstFrameInput {
+                asset_id: "np-2",
+                file_name: "IMG_2005.JPG",
+                exif_capture_iso: Some("2025-05-11T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_photo_b,
+            },
+        ];
+        assert!(
+            evaluate_distinct_group_candidate(&far_photos, &HashMap::new())
+                .as_deref()
+                .is_some_and(|r| r.contains("다른 시기·다른 장면 사진")),
+            "unrelated natural photos 10 days apart must be distinct"
+        );
+
+        // 6. Two NaturalPhoto images 25h apart with same camera prefix (e.g. IMG_2841 vs IMG_2782) -> rejected by Track B
+        let cam_drift_25h = vec![
+            BurstFrameInput {
+                asset_id: "cd-1",
+                file_name: "IMG_2841.JPG",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig_photo_a,
+            },
+            BurstFrameInput {
+                asset_id: "cd-2",
+                file_name: "IMG_2782.JPG",
+                exif_capture_iso: Some("2025-05-02T11:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig_photo_b,
+            },
+        ];
+        assert!(
+            evaluate_distinct_group_candidate(&cam_drift_25h, &HashMap::new()).is_none(),
+            "same camera prefix within 7 days (25h) must NOT be dismissed by Track B"
+        );
+
+        // 7. Low-variance blank images -> rejected
+        let blank = RgbImage::from_pixel(120, 120, Rgb([240, 240, 240]));
+        let sig_blank = decode_image_signature(&encode_rgb(&blank, ImageFormat::Png)).unwrap();
+        let blank_pair = vec![
+            BurstFrameInput {
+                asset_id: "bl-1",
+                file_name: "Screenshot_20250501-100000.png",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig_blank,
+            },
+            BurstFrameInput {
+                asset_id: "bl-2",
+                file_name: "Screenshot_20250510-100000.png",
+                exif_capture_iso: Some("2025-05-10T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: false,
+                sig: &sig_blank,
+            },
+        ];
+        assert!(
+            evaluate_distinct_group_candidate(&blank_pair, &HashMap::new()).is_none(),
+            "low-variance blank images must stay HeldBack"
+        );
+
+        // 8. Track B rejects 90°-rotated copy saved 10 days later
+        let mut rot90 = RgbImage::new(120, 160);
+        for y in 0..120u32 {
+            for x in 0..160u32 {
+                rot90.put_pixel(119 - y, x, *photo_a.get_pixel(x, y));
+            }
+        }
+        let sig_rot90 = decode_image_signature(&encode_rgb(&rot90, ImageFormat::Jpeg)).unwrap();
+        let rot_pair = vec![
+            BurstFrameInput {
+                asset_id: "rot-1",
+                file_name: "IMG_1010.JPG",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_photo_a,
+            },
+            BurstFrameInput {
+                asset_id: "rot-2",
+                file_name: "IMG_2020.JPG",
+                exif_capture_iso: Some("2025-05-11T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_rot90,
+            },
+        ];
+        assert!(
+            evaluate_distinct_group_candidate(&rot_pair, &HashMap::new()).is_none(),
+            "90-degree rotated copy saved 10 days later must NOT be classified as distinct"
+        );
+
+        // 9. Track B rejects cropped copy saved 10 days later
+        let mut cropped = RgbImage::new(128, 96);
+        for y in 0..96u32 {
+            for x in 0..128u32 {
+                cropped.put_pixel(x, y, *photo_a.get_pixel(x + 16, y + 12));
+            }
+        }
+        let sig_cropped = decode_image_signature(&encode_rgb(&cropped, ImageFormat::Jpeg)).unwrap();
+        let crop_pair = vec![
+            BurstFrameInput {
+                asset_id: "cr-1",
+                file_name: "IMG_1011.JPG",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_photo_a,
+            },
+            BurstFrameInput {
+                asset_id: "cr-2",
+                file_name: "IMG_2021.JPG",
+                exif_capture_iso: Some("2025-05-11T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_cropped,
+            },
+        ];
+        assert!(
+            evaluate_distinct_group_candidate(&crop_pair, &HashMap::new()).is_none(),
+            "cropped copy saved 10 days later must NOT be classified as distinct"
+        );
+
+        // 10. Track B rejects grayscale/B&W copy & 4-sticker localized edit saved 10 days later
+        let mut bw = RgbImage::new(160, 120);
+        for y in 0..120u32 {
+            for x in 0..160u32 {
+                let p = *photo_a.get_pixel(x, y);
+                let l = (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) as u8;
+                bw.put_pixel(x, y, Rgb([l, l, l]));
+            }
+        }
+        let sig_bw = decode_image_signature(&encode_rgb(&bw, ImageFormat::Jpeg)).unwrap();
+        let bw_pair = vec![
+            BurstFrameInput {
+                asset_id: "bw-1",
+                file_name: "IMG_1012.JPG",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_photo_a,
+            },
+            BurstFrameInput {
+                asset_id: "bw-2",
+                file_name: "IMG_2022.JPG",
+                exif_capture_iso: Some("2025-05-11T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_bw,
+            },
+        ];
+        assert!(
+            evaluate_distinct_group_candidate(&bw_pair, &HashMap::new()).is_none(),
+            "grayscale/color-filtered copy saved 10 days later must NOT be distinct"
+        );
+
+        let mut stickers = photo_a.clone();
+        for (ox, oy) in [(10u32, 10u32), (120, 10), (10, 90), (120, 90)] {
+            for dy in 0..12u32 {
+                for dx in 0..12u32 {
+                    stickers.put_pixel(ox + dx, oy + dy, Rgb([255, 255, 255]));
+                }
+            }
+        }
+        let sig_stickers =
+            decode_image_signature(&encode_rgb(&stickers, ImageFormat::Jpeg)).unwrap();
+        let sim_stickers = compare_signatures(&sig_photo_a, &sig_stickers);
+        let mut st_map = HashMap::new();
+        st_map.insert(
+            ("st-1".to_string(), "st-2".to_string()),
+            VisualSimilarity {
+                p98_luma_diff: 0.45,
+                chroma_mae: 0.12,
+                dhash_distance: 2,
+                rgb_correlation: 0.95,
+                ..sim_stickers
+            },
+        );
+        let sticker_pair = vec![
+            BurstFrameInput {
+                asset_id: "st-1",
+                file_name: "IMG_1013.JPG",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_photo_a,
+            },
+            BurstFrameInput {
+                asset_id: "st-2",
+                file_name: "IMG_2023.JPG",
+                exif_capture_iso: Some("2025-05-11T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_stickers,
+            },
+        ];
+        assert!(
+            evaluate_distinct_group_candidate(&sticker_pair, &st_map).is_none(),
+            "4-sticker localized edit must NOT be classified as distinct solely by chroma/p98"
+        );
+
+        // 11. Conflicting EXIF (0s gap) vs export filename (14d gap) uses conservative min -> None
+        let conflict_ts = vec![
+            BurstFrameInput {
+                asset_id: "cf-1",
+                file_name: "IMG_20250501_100000.JPG",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_photo_a,
+            },
+            BurstFrameInput {
+                asset_id: "cf-2",
+                file_name: "KakaoTalk_20250515_180000.JPG",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_photo_b,
+            },
+        ];
+        assert!(
+            evaluate_distinct_group_candidate(&conflict_ts, &HashMap::new()).is_none(),
+            "conflicting 0s EXIF vs 14d export filename must use min and stay HeldBack"
+        );
+
+        // 12. UTC EXIF vs LocalWallClock filename 20h apart -> 6h after 14h TZ margin -> None
+        let tz_mixed = vec![
+            BurstFrameInput {
+                asset_id: "tz-1",
+                file_name: "photo_a.jpg",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_photo_a,
+            },
+            BurstFrameInput {
+                asset_id: "tz-2",
+                file_name: "IMG_20250502_060000.JPG",
+                exif_capture_iso: None,
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_photo_b,
+            },
+        ];
+        assert!(
+            evaluate_distinct_group_candidate(&tz_mixed, &HashMap::new()).is_none(),
+            "UTC EXIF vs LocalWallClock filename 20h apart must apply 14h TZ margin and stay HeldBack"
+        );
+
+        // 13. 3-asset group containing [photo_a, partial_edit_of_a, photo_b] -> None
+        let three_with_pe = vec![
+            BurstFrameInput {
+                asset_id: "t3-1",
+                file_name: "IMG_1001.JPG",
+                exif_capture_iso: Some("2025-05-01T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_photo_a,
+            },
+            BurstFrameInput {
+                asset_id: "t3-2",
+                file_name: "IMG_1500.JPG",
+                exif_capture_iso: Some("2025-05-05T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_stickers,
+            },
+            BurstFrameInput {
+                asset_id: "t3-3",
+                file_name: "IMG_2005.JPG",
+                exif_capture_iso: Some("2025-05-15T10:00:00Z"),
+                fallback_capture_iso: None,
+                has_camera_exif: true,
+                sig: &sig_photo_b,
+            },
+        ];
+        assert!(
+            evaluate_distinct_group_candidate(&three_with_pe, &HashMap::new()).is_none(),
+            "3-asset group containing an edited pair must NOT enter DistinctCandidate"
         );
     }
 }

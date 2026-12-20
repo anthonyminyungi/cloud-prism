@@ -1,9 +1,9 @@
 use crate::config::AppConfig;
 use crate::duplicate_merge::{
-    load_duplicate_merge_report, save_duplicate_merge_report, stack_verified_duplicate_group,
-    DuplicateMergeAssetSummary, DuplicateMergeGroupEntry, DuplicateMergeLoserEntry,
-    DuplicateMergeReport, DuplicateMergeResolution, DuplicateMergeSummary, DuplicateMergeVerdict,
-    DUPLICATE_MERGE_POLICY_VERSION,
+    dismiss_verified_duplicate_group, load_duplicate_merge_report, save_duplicate_merge_report,
+    stack_verified_duplicate_group, DuplicateMergeAssetSummary, DuplicateMergeGroupEntry,
+    DuplicateMergeLoserEntry, DuplicateMergeReport, DuplicateMergeResolution,
+    DuplicateMergeSummary, DuplicateMergeVerdict, DUPLICATE_MERGE_POLICY_VERSION,
 };
 use crate::immich_db::{ImmichDbClient, ImmichDbRenameError, ImmichFilenameUpdater};
 use crate::limiter::RateLimiter;
@@ -18,11 +18,12 @@ use crate::targets::immich::{
 use crate::visual::{
     classify_content_domain, decode_high_res_image_signature, decode_image_signature,
     detect_burst_metadata_mismatch_with_exif, detect_partial_edit_pair,
-    evaluate_stack_sequence_candidate, extract_trusted_capture_epoch_ms,
-    find_longest_stackable_subrun, is_same_unique_asset_stem_pair, parse_capture_iso_epoch_ms,
-    verify_duplicate_pair_advanced, verify_ultra_strict_burst_override,
-    verify_visual_duplicate_video_pair, BurstFrameInput, DuplicatePairContext,
-    HighResPreviewOutcome, ImageSignature, StackCandidateKind, VisualSimilarity,
+    evaluate_distinct_group_candidate, evaluate_stack_sequence_candidate,
+    extract_trusted_capture_epoch_ms, find_longest_stackable_subrun,
+    is_same_unique_asset_stem_pair, parse_capture_iso_epoch_ms, verify_duplicate_pair_advanced,
+    verify_ultra_strict_burst_override, verify_visual_duplicate_video_pair, BurstFrameInput,
+    DuplicatePairContext, HighResPreviewOutcome, ImageSignature, StackCandidateKind,
+    VisualSimilarity,
 };
 use anyhow::{anyhow, Result};
 use futures::stream::{self, StreamExt};
@@ -168,6 +169,67 @@ fn detect_group_partial_edit_reason(
         let db = classify_content_domain(&loser.original_file_name, has_camera_exif(loser), ls);
         detect_partial_edit_pair(ws, ls, da, db)
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_group_distinct_candidate(
+    winner: &ImmichDuplicateAssetDto,
+    remaining_losers: &[&ImmichDuplicateAssetDto],
+    winner_kind: &str,
+    had_transient_hold: bool,
+    chunk_sigs: &HashMap<String, (Option<ImageSignature>, bool, bool)>,
+    hires_cache: &HashMap<String, HiresSig>,
+    hires_pair_sims: &HashMap<(String, String), VisualSimilarity>,
+) -> Option<String> {
+    if winner_kind != "IMAGE" || remaining_losers.is_empty() || had_transient_hold {
+        return None;
+    }
+    let best_sig = |id: &str| -> Option<&ImageSignature> {
+        if let Some((Some(sig), true, _)) = chunk_sigs.get(id) {
+            return Some(sig);
+        }
+        if let Some(HiresSig::Ready(sig)) = hires_cache.get(id) {
+            return Some(sig);
+        }
+        chunk_sigs.get(id).and_then(|(s, _, _)| s.as_ref())
+    };
+
+    struct FrameRec<'a> {
+        asset: &'a ImmichDuplicateAssetDto,
+        exif_iso: Option<String>,
+        fallback_iso: Option<String>,
+        has_camera_exif: bool,
+        sig: &'a ImageSignature,
+    }
+    let mut recs: Vec<FrameRec<'_>> = Vec::with_capacity(1 + remaining_losers.len());
+    for asset in std::iter::once(winner).chain(remaining_losers.iter().copied()) {
+        if asset.is_offline
+            || normalized_asset_media_kind(asset) != "IMAGE"
+            || asset_stack_id(asset).is_some()
+        {
+            return None;
+        }
+        let sig = best_sig(&asset.id)?;
+        recs.push(FrameRec {
+            asset,
+            exif_iso: asset_exif_capture_iso(asset),
+            fallback_iso: asset_capture_iso(asset),
+            has_camera_exif: has_camera_exif(asset),
+            sig,
+        });
+    }
+    let frames: Vec<BurstFrameInput<'_>> = recs
+        .iter()
+        .map(|rec| BurstFrameInput {
+            asset_id: &rec.asset.id,
+            file_name: &rec.asset.original_file_name,
+            exif_capture_iso: rec.exif_iso.as_deref(),
+            fallback_capture_iso: rec.fallback_iso.as_deref(),
+            has_camera_exif: rec.has_camera_exif,
+            sig: rec.sig,
+        })
+        .collect();
+    evaluate_distinct_group_candidate(&frames, hires_pair_sims)
 }
 
 /// Resolves the 2nd-pass outcome for a pair from chunk signatures that are already high-res, or
@@ -1331,7 +1393,7 @@ async fn run_merge_immich_duplicates_core(
                     JobState::Syncing,
                     None,
                     format!(
-                        "[{}] 구성이 변하지 않은 보류·스택 후보 {}그룹은 직전 리포트 판정을 이월하고, 나머지 {}그룹만 검증합니다.",
+                        "[{}] 구성이 변하지 않은 보류·후보 {}그룹은 직전 리포트 판정을 이월하고, 나머지 {}그룹만 검증합니다.",
                         mode_tag,
                         carried_entries.len(),
                         plans.len()
@@ -1517,6 +1579,8 @@ async fn run_merge_immich_duplicates_core(
                     partial_stack_hint: None,
                     partial_edit_candidate: false,
                     partial_edit_reason: None,
+                    distinct_candidate: false,
+                    distinct_reason: None,
                     fingerprint: Some(plan_fingerprint.clone()),
                 });
                 state
@@ -1562,6 +1626,8 @@ async fn run_merge_immich_duplicates_core(
                         partial_stack_hint: None,
                         partial_edit_candidate: false,
                         partial_edit_reason: None,
+                        distinct_candidate: false,
+                        distinct_reason: None,
                         fingerprint: None,
                     });
                     state
@@ -2092,8 +2158,28 @@ async fn run_merge_immich_duplicates_core(
                 if is_partial_edit {
                     classification = StackClassification::default();
                 }
+                let distinct_reason =
+                    if !classification.burst && !classification.similar_scene && !is_partial_edit {
+                        classify_group_distinct_candidate(
+                            &initial_plan.winner,
+                            &loser_refs,
+                            winner_kind,
+                            had_transient_hold,
+                            &chunk_sigs,
+                            &hires_cache,
+                            &hires_pair_sims,
+                        )
+                    } else {
+                        None
+                    };
+                let is_distinct = distinct_reason.is_some();
+                if is_distinct {
+                    classification = StackClassification::default();
+                }
                 let summary_reason = if let Some(ref pe_msg) = partial_edit_reason {
                     pe_msg.clone()
+                } else if let Some(ref d_msg) = distinct_reason {
+                    d_msg.clone()
                 } else if hold_reasons.is_empty() {
                     "시각·비율·텍스트 보호 가드로 자동 병합 보류".to_string()
                 } else {
@@ -2118,6 +2204,8 @@ async fn run_merge_immich_duplicates_core(
                     partial_stack_hint: None,
                     partial_edit_candidate: is_partial_edit,
                     partial_edit_reason,
+                    distinct_candidate: is_distinct,
+                    distinct_reason,
                     fingerprint: (!had_transient_hold).then(|| plan_fingerprint.clone()),
                 };
                 classification.apply_to(&mut entry);
@@ -2178,6 +2266,8 @@ async fn run_merge_immich_duplicates_core(
                             partial_stack_hint: None,
                             partial_edit_candidate: false,
                             partial_edit_reason: None,
+                            distinct_candidate: false,
+                            distinct_reason: None,
                             fingerprint: None,
                         });
                         state.processed_files.fetch_add(1, Ordering::SeqCst);
@@ -2221,6 +2311,8 @@ async fn run_merge_immich_duplicates_core(
                             partial_stack_hint: None,
                             partial_edit_candidate: false,
                             partial_edit_reason: None,
+                            distinct_candidate: false,
+                            distinct_reason: None,
                             fingerprint: None,
                         });
                         state
@@ -2317,6 +2409,29 @@ async fn run_merge_immich_duplicates_core(
             if is_partial_edit_ph {
                 partial_classification = StackClassification::default();
             }
+            let distinct_reason_ph = if had_partial_hold
+                && !partial_classification.burst
+                && !partial_classification.similar_scene
+                && !is_partial_edit_ph
+            {
+                let rem_refs: Vec<&ImmichDuplicateAssetDto> =
+                    remaining_held_losers.iter().collect();
+                classify_group_distinct_candidate(
+                    &plan.winner,
+                    &rem_refs,
+                    winner_kind,
+                    had_transient_hold,
+                    &chunk_sigs,
+                    &hires_cache,
+                    &hires_pair_sims,
+                )
+            } else {
+                None
+            };
+            let is_distinct_ph = distinct_reason_ph.is_some();
+            if is_distinct_ph {
+                partial_classification = StackClassification::default();
+            }
 
             if dry_run {
                 merged_groups += 1;
@@ -2325,6 +2440,11 @@ async fn run_merge_immich_duplicates_core(
                     format!(
                         "일부 중복본({})은 검증 통과, 나머지 수동 검토 필요: {}",
                         total_verified_count, pe_msg
+                    )
+                } else if let Some(ref d_msg) = distinct_reason_ph {
+                    format!(
+                        "일부 중복본({})은 검증 통과, 나머지 해제 후보(다른 사진): {}",
+                        total_verified_count, d_msg
                     )
                 } else if had_partial_hold {
                     format!(
@@ -2358,6 +2478,8 @@ async fn run_merge_immich_duplicates_core(
                     partial_stack_hint: None,
                     partial_edit_candidate: is_partial_edit_ph,
                     partial_edit_reason: partial_edit_reason_ph,
+                    distinct_candidate: is_distinct_ph,
+                    distinct_reason: distinct_reason_ph,
                     fingerprint: None,
                 });
                 if let Some(last) = report_entries.last_mut() {
@@ -2426,6 +2548,8 @@ async fn run_merge_immich_duplicates_core(
                             partial_stack_hint: None,
                             partial_edit_candidate: false,
                             partial_edit_reason: None,
+                            distinct_candidate: false,
+                            distinct_reason: None,
                             fingerprint: None,
                         });
                         state
@@ -2602,6 +2726,8 @@ async fn run_merge_immich_duplicates_core(
                     partial_stack_hint: None,
                     partial_edit_candidate: false,
                     partial_edit_reason: None,
+                    distinct_candidate: false,
+                    distinct_reason: None,
                     fingerprint: None,
                 });
                 state
@@ -2628,7 +2754,7 @@ async fn run_merge_immich_duplicates_core(
                 .filter(|l| !l.trashed)
                 .map(|l| l.reason.clone())
                 .collect();
-            let (mut final_classification, final_pe_reason) =
+            let (mut final_classification, final_pe_reason, final_distinct_reason) =
                 if effective_partial && actually_trashed_count < total_verified_count {
                     let surviving: Vec<&ImmichDuplicateAssetDto> = all_initial_losers
                         .iter()
@@ -2656,18 +2782,44 @@ async fn run_merge_immich_duplicates_core(
                     } else {
                         None
                     };
-                    (cls, pe)
+                    let dist = if !cls.burst && !cls.similar_scene && pe.is_none() {
+                        classify_group_distinct_candidate(
+                            &plan.winner,
+                            &surviving,
+                            winner_kind,
+                            had_transient_hold,
+                            &chunk_sigs,
+                            &hires_cache,
+                            &hires_pair_sims,
+                        )
+                    } else {
+                        None
+                    };
+                    (cls, pe, dist)
                 } else {
-                    (partial_classification, partial_edit_reason_ph)
+                    (
+                        partial_classification,
+                        partial_edit_reason_ph,
+                        distinct_reason_ph,
+                    )
                 };
             let is_final_partial_edit = final_pe_reason.is_some();
             if is_final_partial_edit {
+                final_classification = StackClassification::default();
+            }
+            let is_final_distinct = final_distinct_reason.is_some();
+            if is_final_distinct {
                 final_classification = StackClassification::default();
             }
             let done_reason = if let Some(ref pe_msg) = final_pe_reason {
                 format!(
                     "검증 통과 {}건 휴지통 이동 완료 (잔여 수동 검토 필요: {})",
                     actually_trashed_count, pe_msg
+                )
+            } else if let Some(ref d_msg) = final_distinct_reason {
+                format!(
+                    "검증 통과 {}건 휴지통 이동 완료 (잔여 해제 후보: {})",
+                    actually_trashed_count, d_msg
                 )
             } else if effective_partial {
                 format!(
@@ -2716,6 +2868,8 @@ async fn run_merge_immich_duplicates_core(
                 partial_stack_hint: None,
                 partial_edit_candidate: is_final_partial_edit,
                 partial_edit_reason: final_pe_reason,
+                distinct_candidate: is_final_distinct,
+                distinct_reason: final_distinct_reason,
                 fingerprint: None,
             };
             final_classification.apply_to(&mut done_entry);
@@ -2748,17 +2902,26 @@ async fn run_merge_immich_duplicates_core(
         .iter()
         .filter(|e| e.similar_scene_candidate)
         .count() as u64;
+    let distinct_candidate_groups = report_entries
+        .iter()
+        .filter(|e| e.distinct_candidate)
+        .count() as u64;
+    let partial_edit_groups = report_entries
+        .iter()
+        .filter(|e| e.partial_edit_candidate)
+        .count() as u64;
     let partial_stack_possible_groups = report_entries
         .iter()
-        .filter(|e| e.partial_stack_hint.is_some() && !e.is_stack_candidate())
+        .filter(|e| e.partial_stack_hint.is_some() && !e.is_classified_special())
         .count() as u64;
-    // Stack-candidate groups are reported separately from protective-guard holds.
-    let (burst_held_groups, burst_held_losers) = report_entries
+    // Special classifications (stack candidates, distinct candidates, partial edits) are reported
+    // separately from uncategorized protective-guard holds.
+    let (special_held_groups, special_held_losers) = report_entries
         .iter()
-        .filter(|e| e.is_stack_candidate() && e.verdict == DuplicateMergeVerdict::HeldBack)
+        .filter(|e| e.is_classified_special() && e.verdict == DuplicateMergeVerdict::HeldBack)
         .fold((0u64, 0u64), |(g, l), e| (g + 1, l + e.losers.len() as u64));
-    let skipped_visual_groups = skipped_visual_groups.saturating_sub(burst_held_groups);
-    let skipped_visual_losers = skipped_visual_losers.saturating_sub(burst_held_losers);
+    let skipped_visual_groups = skipped_visual_groups.saturating_sub(special_held_groups);
+    let skipped_visual_losers = skipped_visual_losers.saturating_sub(special_held_losers);
 
     // Do not overwrite an existing completed Dry-Run report if stopped early during Dry-Run.
     let should_persist_report = !stopped_early || (!dry_run && !report_entries.is_empty());
@@ -2767,6 +2930,15 @@ async fn run_merge_immich_duplicates_core(
     }
 
     let mut burst_suffix = String::new();
+    if partial_edit_groups > 0 {
+        burst_suffix.push_str(&format!(" · 부분 편집 의심 {}그룹", partial_edit_groups));
+    }
+    if distinct_candidate_groups > 0 {
+        burst_suffix.push_str(&format!(
+            " · 다른 사진(해제 후보) {}그룹",
+            distinct_candidate_groups
+        ));
+    }
     if burst_candidate_groups > 0 {
         burst_suffix.push_str(&format!(" · 연사 후보 {}그룹", burst_candidate_groups));
     }
@@ -2824,6 +2996,49 @@ fn normalize_immich_url_key(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
+#[derive(Clone, Copy)]
+enum BulkStackTier {
+    Burst,
+    SimilarScene,
+}
+
+impl BulkStackTier {
+    fn label(self) -> &'static str {
+        match self {
+            BulkStackTier::Burst => "연사 후보 일괄 스택",
+            BulkStackTier::SimilarScene => "유사 장면 일괄 스택",
+        }
+    }
+
+    fn dry_run_label(self) -> &'static str {
+        match self {
+            BulkStackTier::Burst => "연사 후보 분석",
+            BulkStackTier::SimilarScene => "유사 장면 분석",
+        }
+    }
+
+    fn kind_noun(self) -> &'static str {
+        match self {
+            BulkStackTier::Burst => "연사 후보",
+            BulkStackTier::SimilarScene => "유사 장면 후보",
+        }
+    }
+
+    fn pending_count(self, summary: &DuplicateMergeSummary) -> u64 {
+        match self {
+            BulkStackTier::Burst => summary.pending_burst_groups,
+            BulkStackTier::SimilarScene => summary.pending_similar_scene_groups,
+        }
+    }
+
+    fn matches_entry(self, entry: &DuplicateMergeGroupEntry) -> bool {
+        match self {
+            BulkStackTier::Burst => entry.burst_candidate,
+            BulkStackTier::SimilarScene => entry.similar_scene_candidate,
+        }
+    }
+}
+
 /// Scans for or reuses the duplicate-merge comparison report and stacks ONLY groups verified
 /// as continuous-shooting burst sequences (`burst_candidate == true`), dismissing each stacked
 /// group's duplicate record in Immich.
@@ -2833,7 +3048,40 @@ pub async fn run_stack_immich_bursts_with_limit(
     dry_run: bool,
     limit: Option<u64>,
 ) -> Result<u64> {
+    run_stack_immich_candidates_with_limit(state, config, BulkStackTier::Burst, dry_run, limit)
+        .await
+}
+
+/// Scans for or reuses the duplicate-merge comparison report and stacks ONLY groups verified
+/// as same-scene natural-photo retakes/derivatives (`similar_scene_candidate == true`),
+/// dismissing each stacked group's duplicate record in Immich.
+pub async fn run_stack_immich_similar_scenes_with_limit(
+    state: Arc<AppState>,
+    config: AppConfig,
+    dry_run: bool,
+    limit: Option<u64>,
+) -> Result<u64> {
+    run_stack_immich_candidates_with_limit(
+        state,
+        config,
+        BulkStackTier::SimilarScene,
+        dry_run,
+        limit,
+    )
+    .await
+}
+
+async fn run_stack_immich_candidates_with_limit(
+    state: Arc<AppState>,
+    config: AppConfig,
+    tier: BulkStackTier,
+    dry_run: bool,
+    limit: Option<u64>,
+) -> Result<u64> {
     let immich_target = build_merge_immich_target(&state, &config)?;
+    let job_label = tier.label();
+    let dry_label = tier.dry_run_label();
+    let noun = tier.kind_noun();
 
     let mut report_opt: Option<DuplicateMergeReport> = if !dry_run {
         let in_mem = state.duplicate_merge_report.read().await.clone();
@@ -2843,7 +3091,7 @@ pub async fn run_stack_immich_bursts_with_limit(
             r.policy_version == DUPLICATE_MERGE_POLICY_VERSION
                 && normalize_immich_url_key(&r.immich_url)
                     == normalize_immich_url_key(&config.immich_url)
-                && r.summary.pending_burst_groups > 0
+                && tier.pending_count(&r.summary) > 0
         })
     } else {
         None
@@ -2862,7 +3110,10 @@ pub async fn run_stack_immich_bursts_with_limit(
         .await?;
         if state.is_stopping() {
             state
-                .finish_job("repair", "[연사 후보 분석] 안전 일시정지되었습니다.")
+                .finish_job(
+                    "repair",
+                    format!("[{}] 안전 일시정지되었습니다.", dry_label),
+                )
                 .await;
             return Ok(0);
         }
@@ -2879,17 +3130,17 @@ pub async fn run_stack_immich_bursts_with_limit(
     });
 
     if dry_run {
-        let burst_count = report.summary.pending_burst_groups;
+        let candidate_count = tier.pending_count(&report.summary);
         state
             .finish_job(
                 "repair",
                 format!(
-                    "[연사 후보 분석 Dry-Run] 완료 — 연사 후보 {}그룹 발견 (전체 분석 {}그룹)",
-                    burst_count, report.summary.total_groups
+                    "[{} Dry-Run] 완료 — {} {}그룹 발견 (전체 분석 {}그룹)",
+                    dry_label, noun, candidate_count, report.summary.total_groups
                 ),
             )
             .await;
-        return Ok(burst_count);
+        return Ok(candidate_count);
     }
 
     let mut target_indices: Vec<usize> = report
@@ -2897,9 +3148,9 @@ pub async fn run_stack_immich_bursts_with_limit(
         .iter()
         .enumerate()
         .filter(|(_, e)| {
-            // Bulk stacking covers only the burst tier; similar-scene candidates are stacked
-            // individually. Predicted partial-hold candidates must be merged first.
-            e.burst_candidate
+            // Predicted partial-hold candidates must be merged first before bulk stacking.
+            tier.matches_entry(e)
+                && !e.partial_edit_candidate
                 && !e.awaits_merge_before_stack()
                 && matches!(
                     e.resolution,
@@ -2913,7 +3164,7 @@ pub async fn run_stack_immich_bursts_with_limit(
         state
             .finish_job(
                 "repair",
-                "[연사 후보 일괄 스택] 처리할 대기 중인 연사 후보 그룹이 없습니다.",
+                format!("[{}] 처리할 대기 중인 {} 그룹이 없습니다.", job_label, noun),
             )
             .await;
         return Ok(0);
@@ -2939,8 +3190,8 @@ pub async fn run_stack_immich_bursts_with_limit(
             JobState::Syncing,
             None,
             format!(
-                "[연사 후보 일괄 스택] 연사 후보 {}그룹에 대해 Immich 스택 묶기 및 중복 해제를 시작합니다.",
-                total_targets
+                "[{}] {} {}그룹에 대해 Immich 스택 묶기 및 중복 해제를 시작합니다.",
+                job_label, noun, total_targets
             ),
         )
         .await;
@@ -2974,8 +3225,11 @@ pub async fn run_stack_immich_bursts_with_limit(
             skipped_count += 1;
             {
                 let entry = &mut report.entries[idx];
-                entry.burst_candidate = false;
-                entry.burst_reason = None;
+                // Keep classification flags intact and mark Dismissed so already-resolved groups
+                // never leak back into the uncategorized `보류 · 검토 필요` bucket/tab.
+                entry.resolution = DuplicateMergeResolution::Dismissed;
+                entry.stack_dismiss_failed = false;
+                entry.fingerprint = None;
                 entry.reason = "Immich에서 이미 처리·해제된 그룹 (건너뜀)".to_string();
             }
             state
@@ -2984,8 +3238,8 @@ pub async fn run_stack_immich_bursts_with_limit(
                     JobState::Syncing,
                     Some(winner_name.clone()),
                     format!(
-                        "[연사 후보 일괄 스택] Immich에서 이미 처리·해제된 그룹 건너뜀 ({})",
-                        dup_id
+                        "[{}] Immich에서 이미 처리·해제된 그룹 건너뜀 ({})",
+                        job_label, dup_id
                     ),
                 )
                 .await;
@@ -3009,7 +3263,7 @@ pub async fn run_stack_immich_bursts_with_limit(
                             "repair",
                             JobState::Syncing,
                             Some(winner_name.clone()),
-                            format!("[연사 후보 일괄 스택] {}", warn_msg),
+                            format!("[{}] {}", job_label, warn_msg),
                         )
                         .await;
                 }
@@ -3031,8 +3285,8 @@ pub async fn run_stack_immich_bursts_with_limit(
                         Some(winner_name.clone()),
                         || {
                             format!(
-                                "[연사 후보 일괄 스택] 스택 묶음 완료: {} ({}장, stack={})",
-                                winner_name, asset_count, created.id
+                                "[{}] 스택 묶음 완료: {} ({}장, stack={})",
+                                job_label, winner_name, asset_count, created.id
                             )
                         },
                     )
@@ -3046,7 +3300,249 @@ pub async fn run_stack_immich_bursts_with_limit(
                         JobState::Syncing,
                         Some(winner_name.clone()),
                         format!(
-                            "[연사 후보 일괄 스택] 안전 검증 실패로 건너뜀 ({}): {}",
+                            "[{}] 안전 검증 실패로 건너뜀 ({}): {}",
+                            job_label, dup_id, err
+                        ),
+                    )
+                    .await;
+            }
+        }
+
+        state.processed_files.fetch_add(1, Ordering::SeqCst);
+    }
+
+    report.recompute_summary();
+    if let Err(err) = save_duplicate_merge_report(&config.duplicate_merge_report_path(), &report) {
+        state
+            .emit_warn(
+                "repair",
+                JobState::Syncing,
+                None,
+                format!("[{}] 리포트 디스크 저장 경고: {}", job_label, err),
+            )
+            .await;
+    }
+    *state.duplicate_merge_report.write().await = Some(report);
+
+    let finish_msg = if state.is_stopping() {
+        format!(
+            "[{}] 안전 일시정지되었습니다 (스택 완료 {}그룹 · 건너뜀 {}그룹 · 실패 {}그룹)",
+            job_label, stacked_count, skipped_count, failed_count
+        )
+    } else {
+        format!(
+            "[{}] 완료 — 스택 묶음 {}그룹 (건너뜀 {}그룹 · 보류/실패 {}그룹)",
+            job_label, stacked_count, skipped_count, failed_count
+        )
+    };
+    state.finish_job("repair", finish_msg).await;
+
+    Ok(stacked_count)
+}
+
+/// Scans for or reuses the duplicate-merge comparison report and non-destructively dismisses ONLY
+/// groups verified as provably distinct images (`distinct_candidate == true`, never partial edits
+/// or merge-pending `PartialHold` groups).
+pub async fn run_dismiss_immich_distinct_with_limit(
+    state: Arc<AppState>,
+    config: AppConfig,
+    dry_run: bool,
+    limit: Option<u64>,
+) -> Result<u64> {
+    let immich_target = build_merge_immich_target(&state, &config)?;
+
+    let mut report_opt: Option<DuplicateMergeReport> = if !dry_run {
+        let in_mem = state.duplicate_merge_report.read().await.clone();
+        let candidate =
+            in_mem.or_else(|| load_duplicate_merge_report(&config.duplicate_merge_report_path()));
+        candidate.filter(|r| {
+            r.policy_version == DUPLICATE_MERGE_POLICY_VERSION
+                && normalize_immich_url_key(&r.immich_url)
+                    == normalize_immich_url_key(&config.immich_url)
+                && r.summary.pending_distinct_groups > 0
+        })
+    } else {
+        None
+    };
+
+    if report_opt.is_none() {
+        run_merge_immich_duplicates_core(
+            state.clone(),
+            config.clone(),
+            Arc::clone(&immich_target),
+            true,
+            limit,
+            None,
+            false,
+        )
+        .await?;
+        if state.is_stopping() {
+            state
+                .finish_job("repair", "[다른 사진 분석] 안전 일시정지되었습니다.")
+                .await;
+            return Ok(0);
+        }
+        report_opt = state.duplicate_merge_report.read().await.clone();
+    }
+
+    let mut report = report_opt.unwrap_or_else(|| DuplicateMergeReport {
+        generated_at: chrono::Utc::now().to_rfc3339(),
+        immich_url: config.immich_url.clone(),
+        dry_run,
+        policy_version: DUPLICATE_MERGE_POLICY_VERSION,
+        summary: DuplicateMergeSummary::default(),
+        entries: Vec::new(),
+    });
+
+    if dry_run {
+        let count = report.summary.pending_distinct_groups;
+        state
+            .finish_job(
+                "repair",
+                format!(
+                    "[다른 사진 분석 Dry-Run] 완료 — 해제 후보 {}그룹 발견 (전체 분석 {}그룹)",
+                    count, report.summary.total_groups
+                ),
+            )
+            .await;
+        return Ok(count);
+    }
+
+    let mut target_indices: Vec<usize> = report
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e.distinct_candidate
+                && !e.partial_edit_candidate
+                && !e.awaits_merge_before_stack()
+                && matches!(
+                    e.resolution,
+                    DuplicateMergeResolution::Pending | DuplicateMergeResolution::PartiallyMerged
+                )
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
+    if target_indices.is_empty() {
+        state
+            .finish_job(
+                "repair",
+                "[다른 사진 일괄 중복 해제] 처리할 대기 중인 해제 후보 그룹이 없습니다.",
+            )
+            .await;
+        return Ok(0);
+    }
+
+    if let Some(n) = limit.filter(|&n| n > 0) {
+        target_indices.truncate(n as usize);
+    }
+
+    let total_targets = target_indices.len() as u64;
+    let live_groups = immich_target.get_duplicates().await?;
+    let live_by_id: HashMap<String, ImmichDuplicateGroupDto> = live_groups
+        .into_iter()
+        .map(|g| (g.duplicate_id.trim().to_string(), g))
+        .collect();
+
+    state
+        .begin_phase("repair", JobState::Syncing, total_targets)
+        .await;
+    state
+        .emit_event(
+            "repair",
+            JobState::Syncing,
+            None,
+            format!(
+                "[다른 사진 일괄 중복 해제] 해제 후보 {}그룹에 대해 Immich 중복 해제를 시작합니다 (파일 삭제 없음).",
+                total_targets
+            ),
+        )
+        .await;
+
+    let mut dismissed_count = 0u64;
+    let mut skipped_count = 0u64;
+    let mut failed_count = 0u64;
+
+    for idx in target_indices {
+        if state.is_stopping() {
+            break;
+        }
+
+        let (dup_id, winner_id, winner_name, expected_pending_losers) = {
+            let e = &report.entries[idx];
+            let pending_losers: Vec<String> = e
+                .losers
+                .iter()
+                .filter(|l| !l.trashed)
+                .map(|l| l.asset.id.clone())
+                .collect();
+            (
+                e.duplicate_id.trim().to_string(),
+                e.winner.id.clone(),
+                e.winner.original_file_name.clone(),
+                pending_losers,
+            )
+        };
+
+        let Some(live_group) = live_by_id.get(&dup_id) else {
+            skipped_count += 1;
+            {
+                let entry = &mut report.entries[idx];
+                // Keep classification flags intact and mark Dismissed so already-resolved groups
+                // never leak back into the uncategorized `보류 · 검토 필요` bucket/tab.
+                entry.resolution = DuplicateMergeResolution::Dismissed;
+                entry.stack_dismiss_failed = false;
+                entry.fingerprint = None;
+                entry.reason = "Immich에서 이미 처리·해제된 그룹 (건너뜀)".to_string();
+            }
+            state
+                .emit_event(
+                    "repair",
+                    JobState::Syncing,
+                    Some(winner_name.clone()),
+                    format!(
+                        "[다른 사진 일괄 중복 해제] Immich에서 이미 처리·해제된 그룹 건너뜀 ({})",
+                        dup_id
+                    ),
+                )
+                .await;
+            state.processed_files.fetch_add(1, Ordering::SeqCst);
+            continue;
+        };
+
+        match dismiss_verified_duplicate_group(
+            &immich_target,
+            live_group,
+            Some(&winner_id),
+            Some(&expected_pending_losers),
+        )
+        .await
+        {
+            Ok(()) => {
+                dismissed_count += 1;
+                let entry = &mut report.entries[idx];
+                entry.resolution = DuplicateMergeResolution::Dismissed;
+                entry.stack_dismiss_failed = false;
+                entry.reason = "다른 사진으로 판별되어 Immich 중복 해제 완료".to_string();
+                state
+                    .emit_progress_throttled(
+                        "repair",
+                        JobState::Syncing,
+                        Some(winner_name.clone()),
+                        || format!("[다른 사진 일괄 중복 해제] 중복 해제 완료: {}", winner_name),
+                    )
+                    .await;
+            }
+            Err(err) => {
+                failed_count += 1;
+                state
+                    .emit_warn(
+                        "repair",
+                        JobState::Syncing,
+                        Some(winner_name.clone()),
+                        format!(
+                            "[다른 사진 일괄 중복 해제] 안전 검증 실패로 건너뜀 ({}): {}",
                             dup_id, err
                         ),
                     )
@@ -3064,7 +3560,10 @@ pub async fn run_stack_immich_bursts_with_limit(
                 "repair",
                 JobState::Syncing,
                 None,
-                format!("[연사 후보 일괄 스택] 리포트 디스크 저장 경고: {}", err),
+                format!(
+                    "[다른 사진 일괄 중복 해제] 리포트 디스크 저장 경고: {}",
+                    err
+                ),
             )
             .await;
     }
@@ -3072,18 +3571,18 @@ pub async fn run_stack_immich_bursts_with_limit(
 
     let finish_msg = if state.is_stopping() {
         format!(
-            "[연사 후보 일괄 스택] 안전 일시정지되었습니다 (스택 완료 {}그룹 · 건너뜀 {}그룹 · 실패 {}그룹)",
-            stacked_count, skipped_count, failed_count
+            "[다른 사진 일괄 중복 해제] 안전 일시정지되었습니다 (해제 완료 {}그룹 · 건너뜀 {}그룹 · 실패 {}그룹)",
+            dismissed_count, skipped_count, failed_count
         )
     } else {
         format!(
-            "[연사 후보 일괄 스택] 완료 — 스택 묶음 {}그룹 (건너뜀 {}그룹 · 보류/실패 {}그룹)",
-            stacked_count, skipped_count, failed_count
+            "[다른 사진 일괄 중복 해제] 완료 — 중복 해제 {}그룹 (건너뜀 {}그룹 · 보류/실패 {}그룹)",
+            dismissed_count, skipped_count, failed_count
         )
     };
     state.finish_job("repair", finish_msg).await;
 
-    Ok(stacked_count)
+    Ok(dismissed_count)
 }
 
 #[cfg(test)]
@@ -4030,10 +4529,13 @@ mod tests {
                 .iter()
                 .find(|e| e.duplicate_id == "dup-gone-in-immich")
                 .unwrap();
-            assert!(
-                !gone.burst_candidate,
-                "missing live group must clear stale burst_candidate"
+            assert_eq!(
+                gone.resolution,
+                DuplicateMergeResolution::Dismissed,
+                "missing live group must transition to Dismissed without leaking into held_back_groups"
             );
+            assert!(gone.fingerprint.is_none());
+            assert_eq!(rep.summary.held_back_groups, 0);
             assert_eq!(rep.summary.pending_burst_groups, 1);
         }
 
@@ -4835,8 +5337,10 @@ mod tests {
             .unwrap();
         {
             let rep = state.duplicate_merge_report.read().await.clone().unwrap();
-            assert_eq!(rep.policy_version, 6);
+            assert_eq!(rep.policy_version, DUPLICATE_MERGE_POLICY_VERSION);
             assert_eq!(rep.summary.partial_edit_groups, 1);
+            assert_eq!(rep.summary.held_back_groups, 0);
+            assert_eq!(rep.summary.partial_hold_groups, 0);
 
             let bp = rep
                 .entries
@@ -4907,5 +5411,486 @@ mod tests {
                     .trashed
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_policy_v7_distinct_dismiss_and_similar_scene_bulk_stack() {
+        use image::{ImageFormat, Rgb, RgbImage};
+        use serde_json::json;
+        use std::io::Cursor;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn enc(img: &RgbImage, fmt: ImageFormat) -> Vec<u8> {
+            let mut buf = Vec::new();
+            img.write_to(&mut Cursor::new(&mut buf), fmt).unwrap();
+            buf
+        }
+
+        fn make_scene(w: u32, h: u32, shift: i32) -> RgbImage {
+            let mut img = RgbImage::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let sx = (x as i32 + shift).clamp(0, w as i32 - 1) as u32;
+                    let r = ((sx * 3 + y * 5) % 256) as u8;
+                    let g = ((sx * 7 + y * 2) % 256) as u8;
+                    let b = ((sx * 2 + y * 9) % 256) as u8;
+                    img.put_pixel(x, y, Rgb([r, g, b]));
+                }
+            }
+            img
+        }
+
+        let server = MockServer::start().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = CheckpointDB::connect(":memory:").await.unwrap();
+        let cfg = AppConfig {
+            db_path: tmp.path().join("dup_v7.db").to_str().unwrap().to_string(),
+            immich_url: server.uri(),
+            immich_api_key: "test-key".to_string(),
+            enable_immich_db_rename: false,
+            ..Default::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+
+        // 1. GraphicOrDocument screenshot pair with clear content diff -> DistinctCandidate
+        let ss_a = make_scene(120, 240, 0);
+        let mut ss_b = ss_a.clone();
+        for y in 20..56 {
+            for x in 10..110 {
+                ss_b.put_pixel(x, y, Rgb([250, 250, 250]));
+            }
+        }
+        // 2. NaturalPhoto retake 30s apart -> SimilarScene
+        let photo_a = make_scene(160, 120, 0);
+        let photo_b = make_scene(160, 120, 6);
+        // 3. PartialEdit (NaturalPhoto + small masked PNG) -> PartialEdit only
+        let mut pe_base = RgbImage::new(160, 120);
+        for y in 0..120 {
+            for x in 0..160 {
+                pe_base.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        ((x * 3 + y * 2) % 200) as u8,
+                        ((x * 2 + y * 5) % 200) as u8,
+                        ((x * 5 + y * 3) % 200) as u8,
+                    ]),
+                );
+            }
+        }
+        let mut pe_masked = pe_base.clone();
+        for y in 48..64 {
+            for x in 60..84 {
+                pe_masked.put_pixel(x, y, Rgb([255, 255, 255]));
+            }
+        }
+
+        let groups_json = json!([
+            {
+                "duplicateId": "dup-v7-distinct",
+                "assets": [
+                    {
+                        "id": "d-1", "originalFileName": "Screenshot_20250501-100000.png",
+                        "type": "IMAGE", "fileCreatedAt": "2025-05-01T10:00:00Z",
+                        "isTrashed": false, "isOffline": false,
+                        "exifInfo": { "exifImageWidth": 120, "exifImageHeight": 240, "fileSizeInByte": 50000 }
+                    },
+                    {
+                        "id": "d-2", "originalFileName": "Screenshot_20250501-100030.png",
+                        "type": "IMAGE", "fileCreatedAt": "2025-05-01T10:00:30Z",
+                        "isTrashed": false, "isOffline": false,
+                        "exifInfo": { "exifImageWidth": 120, "exifImageHeight": 240, "fileSizeInByte": 49000 }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-v7-similar",
+                "assets": [
+                    {
+                        "id": "s-1", "originalFileName": "IMG_1001.JPG",
+                        "type": "IMAGE", "fileCreatedAt": "2025-05-01T10:00:00Z",
+                        "isTrashed": false, "isOffline": false,
+                        "exifInfo": {
+                            "dateTimeOriginal": "2025-05-01T10:00:00Z",
+                            "make": "Apple", "model": "iPhone",
+                            "exifImageWidth": 160, "exifImageHeight": 120, "fileSizeInByte": 80000
+                        }
+                    },
+                    {
+                        "id": "s-2", "originalFileName": "IMG_1002.JPG",
+                        "type": "IMAGE", "fileCreatedAt": "2025-05-01T10:00:30Z",
+                        "isTrashed": false, "isOffline": false,
+                        "exifInfo": {
+                            "dateTimeOriginal": "2025-05-01T10:00:30Z",
+                            "make": "Apple", "model": "iPhone",
+                            "exifImageWidth": 160, "exifImageHeight": 120, "fileSizeInByte": 79000
+                        }
+                    }
+                ]
+            },
+            {
+                "duplicateId": "dup-v7-partial-edit",
+                "assets": [
+                    {
+                        "id": "p-1", "originalFileName": "IMG_6835.HEIC",
+                        "type": "IMAGE", "fileCreatedAt": "2025-05-01T10:00:00Z",
+                        "isTrashed": false, "isOffline": false,
+                        "exifInfo": {
+                            "dateTimeOriginal": "2025-05-01T10:00:00Z",
+                            "make": "Apple", "model": "iPhone",
+                            "exifImageWidth": 160, "exifImageHeight": 120, "fileSizeInByte": 90000
+                        }
+                    },
+                    {
+                        "id": "p-2", "originalFileName": "IMG_6859.PNG",
+                        "type": "IMAGE", "fileCreatedAt": "2025-05-04T10:00:00Z",
+                        "isTrashed": false, "isOffline": false,
+                        "exifInfo": {
+                            "dateTimeOriginal": "2025-05-04T10:00:00Z",
+                            "exifImageWidth": 160, "exifImageHeight": 120, "fileSizeInByte": 88000
+                        }
+                    }
+                ]
+            }
+        ]);
+
+        Mock::given(method("GET"))
+            .and(path("/api/duplicates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(groups_json))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/albums"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        for (id, bytes, mime) in [
+            ("d-1", enc(&ss_a, ImageFormat::Png), "image/png"),
+            ("d-2", enc(&ss_b, ImageFormat::Png), "image/png"),
+            ("s-1", enc(&photo_a, ImageFormat::Jpeg), "image/jpeg"),
+            ("s-2", enc(&photo_b, ImageFormat::Jpeg), "image/jpeg"),
+            ("p-1", enc(&pe_base, ImageFormat::Png), "image/png"),
+            ("p-2", enc(&pe_masked, ImageFormat::Png), "image/png"),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/assets/{id}/thumbnail")))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(bytes, mime))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/api/stacks"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "stack-sim-1",
+                "primaryAssetId": "s-1",
+                "assets": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/duplicates/dup-v7-similar"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/duplicates/dup-v7-distinct"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/duplicates/dup-v7-partial-edit"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        run_merge_immich_duplicates(state.clone(), cfg.clone(), true)
+            .await
+            .unwrap();
+        {
+            let rep = state.duplicate_merge_report.read().await.clone().unwrap();
+            assert_eq!(rep.policy_version, DUPLICATE_MERGE_POLICY_VERSION);
+            assert_eq!(rep.summary.held_back_groups, 0);
+            assert_eq!(rep.summary.partial_hold_groups, 0);
+            assert_eq!(rep.summary.partial_edit_groups, 1);
+            assert_eq!(rep.summary.distinct_candidate_groups, 1);
+            assert_eq!(rep.summary.pending_distinct_groups, 1);
+            assert_eq!(rep.summary.similar_scene_groups, 1);
+            assert_eq!(rep.summary.pending_similar_scene_groups, 1);
+            let d = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-v7-distinct")
+                .unwrap();
+            assert!(d.distinct_candidate && !d.similar_scene_candidate && !d.burst_candidate);
+            let p = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-v7-partial-edit")
+                .unwrap();
+            assert!(p.partial_edit_candidate && !p.distinct_candidate);
+        }
+
+        let stacked =
+            run_stack_immich_similar_scenes_with_limit(state.clone(), cfg.clone(), false, None)
+                .await
+                .unwrap();
+        assert_eq!(stacked, 1);
+        {
+            let rep = state.duplicate_merge_report.read().await.clone().unwrap();
+            assert_eq!(rep.summary.pending_similar_scene_groups, 0);
+            assert_eq!(rep.summary.stacked_groups, 1);
+            assert_eq!(rep.summary.pending_distinct_groups, 1);
+        }
+
+        let dismissed = run_dismiss_immich_distinct_with_limit(state.clone(), cfg, false, None)
+            .await
+            .unwrap();
+        assert_eq!(dismissed, 1);
+        {
+            let rep = state.duplicate_merge_report.read().await.clone().unwrap();
+            assert_eq!(rep.summary.pending_distinct_groups, 0);
+            assert_eq!(rep.summary.dismissed_groups, 1);
+            let p = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-v7-partial-edit")
+                .unwrap();
+            assert_eq!(p.resolution, DuplicateMergeResolution::Pending);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_policy_v7_partial_hold_gating_and_missing_or_mutated_live_group() {
+        use image::{ImageFormat, Rgb, RgbImage};
+        use serde_json::json;
+        use std::io::Cursor;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn enc(img: &RgbImage, fmt: ImageFormat) -> Vec<u8> {
+            let mut buf = Vec::new();
+            img.write_to(&mut Cursor::new(&mut buf), fmt).unwrap();
+            buf
+        }
+
+        let server = MockServer::start().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = CheckpointDB::connect(":memory:").await.unwrap();
+        let cfg = AppConfig {
+            db_path: tmp
+                .path()
+                .join("dup_v7_gate.db")
+                .to_str()
+                .unwrap()
+                .to_string(),
+            immich_url: server.uri(),
+            immich_api_key: "test-key".to_string(),
+            enable_immich_db_rename: false,
+            ..Default::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+
+        // Screenshot A + exact copy A' + distinct screenshot B -> PartialHold + distinct_candidate
+        let mut ss_a = RgbImage::new(120, 240);
+        for y in 0..240u32 {
+            for x in 0..120u32 {
+                ss_a.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        ((x * 3 + y * 5) % 256) as u8,
+                        ((x * 7 + y * 2) % 256) as u8,
+                        ((x * 2 + y * 9) % 256) as u8,
+                    ]),
+                );
+            }
+        }
+        let mut ss_b = ss_a.clone();
+        for y in 20..56 {
+            for x in 10..110 {
+                ss_b.put_pixel(x, y, Rgb([250, 250, 250]));
+            }
+        }
+
+        let mk_ss = |id: &str, name: &str, ts: &str, size: u64| {
+            json!({
+                "id": id,
+                "originalFileName": name,
+                "type": "IMAGE",
+                "fileCreatedAt": ts,
+                "isTrashed": false,
+                "isOffline": false,
+                "exifInfo": { "exifImageWidth": 120, "exifImageHeight": 240, "fileSizeInByte": size }
+            })
+        };
+
+        let dry_groups = json!([
+            {
+                "duplicateId": "dup-ph-distinct",
+                "assets": [
+                    mk_ss("ph-w", "Screenshot_20250501-100000.png", "2025-05-01T10:00:00Z", 50000),
+                    mk_ss("ph-dup", "Screenshot_20250501-100000(1).png", "2025-05-01T10:00:00Z", 49500),
+                    mk_ss("ph-b", "Screenshot_20250501-100030.png", "2025-05-01T10:00:30Z", 49000)
+                ]
+            },
+            {
+                "duplicateId": "dup-missing",
+                "assets": [
+                    mk_ss("ms-1", "Screenshot_20250502-100000.png", "2025-05-02T10:00:00Z", 50000),
+                    mk_ss("ms-2", "Screenshot_20250502-100030.png", "2025-05-02T10:00:30Z", 49000)
+                ]
+            },
+            {
+                "duplicateId": "dup-mutated",
+                "assets": [
+                    mk_ss("mt-1", "Screenshot_20250503-100000.png", "2025-05-03T10:00:00Z", 50000),
+                    mk_ss("mt-2", "Screenshot_20250503-100030.png", "2025-05-03T10:00:30Z", 49000)
+                ]
+            }
+        ]);
+
+        let g_handle = Mock::given(method("GET"))
+            .and(path("/api/duplicates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(dry_groups))
+            .mount_as_scoped(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/albums"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        for (id, img) in [
+            ("ph-w", &ss_a),
+            ("ph-dup", &ss_a),
+            ("ph-b", &ss_b),
+            ("ms-1", &ss_a),
+            ("ms-2", &ss_b),
+            ("mt-1", &ss_a),
+            ("mt-2", &ss_b),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/assets/{id}/thumbnail")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_raw(enc(img, ImageFormat::Png), "image/png"),
+                )
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("DELETE"))
+            .and(path("/api/assets"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        // 1. Dry-run: PartialHold pending distinct group must NOT be counted in pending_distinct_groups
+        run_merge_immich_duplicates(state.clone(), cfg.clone(), true)
+            .await
+            .unwrap();
+        {
+            let rep = state.duplicate_merge_report.read().await.clone().unwrap();
+            assert_eq!(rep.summary.distinct_candidate_groups, 3);
+            assert_eq!(rep.summary.pending_distinct_groups, 2);
+            assert_eq!(rep.summary.held_back_groups, 0);
+            assert_eq!(rep.summary.partial_hold_groups, 0);
+            let ph = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-ph-distinct")
+                .unwrap();
+            assert_eq!(ph.verdict, DuplicateMergeVerdict::PartialHold);
+            assert!(ph.awaits_merge_before_stack());
+            assert!(ph.distinct_candidate);
+        }
+
+        // 2. Execute merge: merges ph-dup, transitions dup-ph-distinct to PartiallyMerged -> now pending!
+        run_merge_immich_duplicates(state.clone(), cfg.clone(), false)
+            .await
+            .unwrap();
+        {
+            let rep = state.duplicate_merge_report.read().await.clone().unwrap();
+            assert_eq!(rep.summary.pending_distinct_groups, 3);
+            let ph = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-ph-distinct")
+                .unwrap();
+            assert_eq!(ph.resolution, DuplicateMergeResolution::PartiallyMerged);
+            assert!(!ph.awaits_merge_before_stack());
+        }
+
+        // 3. Swap live /api/duplicates:
+        //    - dup-ph-distinct: only surviving [ph-w, ph-b] -> should be dismissed
+        //    - dup-missing: removed from Immich -> skipped, marked Dismissed (NOT held_back!)
+        //    - dup-mutated: extra asset mt-3 added -> fail closed, NOT dismissed!
+        drop(g_handle);
+        Mock::given(method("GET"))
+            .and(path("/api/duplicates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "duplicateId": "dup-ph-distinct",
+                    "assets": [
+                        mk_ss("ph-w", "Screenshot_20250501-100000.png", "2025-05-01T10:00:00Z", 50000),
+                        mk_ss("ph-b", "Screenshot_20250501-100030.png", "2025-05-01T10:00:30Z", 49000)
+                    ]
+                },
+                {
+                    "duplicateId": "dup-mutated",
+                    "assets": [
+                        mk_ss("mt-1", "Screenshot_20250503-100000.png", "2025-05-03T10:00:00Z", 50000),
+                        mk_ss("mt-2", "Screenshot_20250503-100030.png", "2025-05-03T10:00:30Z", 49000),
+                        mk_ss("mt-3", "Screenshot_20250503-100045.png", "2025-05-03T10:00:45Z", 48000)
+                    ]
+                }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/duplicates/dup-ph-distinct"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/duplicates/dup-mutated"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let dismissed = run_dismiss_immich_distinct_with_limit(state.clone(), cfg, false, None)
+            .await
+            .unwrap();
+        assert_eq!(dismissed, 1);
+
+        let rep = state.duplicate_merge_report.read().await.clone().unwrap();
+        assert_eq!(
+            rep.summary.held_back_groups, 0,
+            "skipped missing group must NOT leak into held_back_groups"
+        );
+        assert_eq!(rep.summary.partial_hold_groups, 0);
+        assert_eq!(rep.summary.dismissed_groups, 2);
+        assert_eq!(rep.summary.pending_distinct_groups, 1);
+
+        let ms = rep
+            .entries
+            .iter()
+            .find(|e| e.duplicate_id == "dup-missing")
+            .unwrap();
+        assert_eq!(ms.resolution, DuplicateMergeResolution::Dismissed);
+        assert!(ms.distinct_candidate);
+        assert!(ms.fingerprint.is_none());
+
+        let mt = rep
+            .entries
+            .iter()
+            .find(|e| e.duplicate_id == "dup-mutated")
+            .unwrap();
+        assert_eq!(mt.resolution, DuplicateMergeResolution::Pending);
     }
 }

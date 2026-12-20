@@ -164,12 +164,14 @@
                     <button id="btnMergeDupExecute" class="btn btn-primary" onclick="startRepairJob('immich_duplicates', false)">2. 병합 실행</button>
                     <button id="btnOpenDupMergeModal" class="btn" onclick="openDupMergeModal()" disabled>비교 리포트 열기</button>
                     <button id="btnStackBurstsExecute" class="btn" onclick="confirmBulkBurstStack()" disabled>연사 일괄 스택</button>
+                    <button id="btnStackSimilarExecute" class="btn" onclick="confirmBulkSimilarSceneStack()" disabled>유사 장면 일괄 스택</button>
+                    <button id="btnDismissDistinctExecute" class="btn" onclick="confirmBulkDistinctDismiss()" disabled>다른 사진 일괄 해제</button>
                   </div>
                   <div id="dupMergeSummaryBar" class="audit-summary-bar" style="display:none;"></div>
                   <details class="detail-disclosure">
                     <summary>상세 기준 및 안전 가드 보기</summary>
                     <div class="detail-disclosure-body">
-                      포맷 등급(<span class="mono">RAW &gt; HEIC &gt; PNG &gt; JPG</span>) 및 해상도(5% 이내 동등)로 Winner를 선정합니다. <strong>연사 메타데이터(촬영시각·연번 파일명) · 0-시프트 8×8 국소 패치 · 상위 2% 미세 변화 · 2차 고해상도 프리뷰 정밀 비교 · 동영상 재생시간/썸네일 Fail-Closed · 스택 보호 가드</strong>를 통과한 항목만 자동 병합합니다. 보류된 그룹 중 촬영시각·연번 연속성과 인접 프레임 유사성을 모두 만족하는 연속 촬영 사진은 <strong>연사 후보</strong>로 분류되며, <strong>[연사 일괄 스택]</strong> 또는 <strong>[비교 리포트 열기]</strong>의 단건 <strong>[스택으로 묶기]</strong>로 Winner를 대표로 시간순 스택을 생성하고 중복 목록에서 해제할 수 있습니다.
+                      포맷 등급(<span class="mono">RAW &gt; HEIC &gt; PNG &gt; JPG</span>) 및 해상도(5% 이내 동등)로 Winner를 선정합니다. <strong>연사 메타데이터(촬영시각·연번 파일명) · 0-시프트 8×8 국소 패치 · 상위 2% 미세 변화 · 2차 고해상도 프리뷰 정밀 비교 · 동영상 재생시간/썸네일 Fail-Closed · 스택 보호 가드</strong>를 통과한 항목만 자동 병합합니다. 보류 항목은 <strong>부분 편집 의심</strong>(수동 검토 전용), <strong>다른 사진(해제 후보)</strong>(<strong>[다른 사진 일괄 해제]</strong>, 파일 삭제 없음), <strong>연사 후보</strong>(<strong>[연사 일괄 스택]</strong>), <strong>유사 장면 후보</strong>(자연 사진 전용, <strong>[유사 장면 일괄 스택]</strong>) 및 순수 <strong>보류 · 검토 필요</strong>로 상호 배타 분리되며, 스크린샷·문서·그래픽 이미지는 스택 후보에서 제외됩니다.
                     </div>
                   </details>
                 </div>
@@ -712,6 +714,8 @@
         </div>
         <div class="action-toolbar">
           <button id="btnModalStackBursts" class="btn btn-primary" onclick="confirmBulkBurstStack()" style="display:none;">연사 후보 일괄 스택</button>
+          <button id="btnModalStackSimilar" class="btn btn-primary" onclick="confirmBulkSimilarSceneStack()" style="display:none;">유사 장면 일괄 스택</button>
+          <button id="btnModalDismissDistinct" class="btn" onclick="confirmBulkDistinctDismiss()" style="display:none;">다른 사진 일괄 해제</button>
           <button id="btnReloadDupMergeReport" class="btn" onclick="reloadDupMergeReport()">새로고침</button>
           <button id="btnCloseDupMergeModal" class="btn btn-ghost" onclick="closeDupMergeModal()" aria-label="중복 리포트 닫기">닫기 (Esc)</button>
         </div>
