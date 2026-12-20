@@ -1125,7 +1125,9 @@
             ? (awaitsMergeBeforeStack ? `병합 후 ${stackKindLabel}(예상)` : `일부 병합 · ${stackKindLabel}`)
             : stackKindLabel)
           : (entry.partial_edit_candidate
-            ? '부분 편집 의심'
+            ? (entry.verdict === 'partial_hold'
+              ? (awaitsMergeBeforeStack ? '병합 후 부분 편집 의심' : '일부 병합 · 부분 편집 의심')
+              : '부분 편집 의심')
             : (entry.verdict === 'ready_to_merge'
               ? '검증 통과'
               : (entry.verdict === 'partial_hold' ? '일부 보류' : '보호 가드 보류')));

@@ -87,6 +87,8 @@ pub enum ContentDomain {
 pub struct DuplicatePairContext {
     pub same_unique_stem: bool,
     pub same_subsec_exif_and_dims: bool,
+    pub same_sec_exif_and_dims: bool,
+    pub same_sec_capture_and_near_dims: bool,
     pub domain_a: ContentDomain,
     pub domain_b: ContentDomain,
 }
@@ -645,6 +647,20 @@ pub(crate) fn parse_capture_iso_epoch_ms(iso: &str) -> Option<i64> {
         }
     }
     None
+}
+
+/// Extracts a trusted capture timestamp strictly from EXIF `dateTimeOriginal` or an embedded
+/// filename capture timestamp — never falling back to `file_created_at`/`file_modified_at`.
+pub(crate) fn extract_trusted_capture_epoch_ms(
+    file_name: &str,
+    exif_capture_iso: Option<&str>,
+) -> Option<i64> {
+    exif_capture_iso
+        .and_then(parse_capture_iso_epoch_ms)
+        .or_else(|| {
+            let stem = normalize_filename_stem(file_name);
+            parse_filename_capture_timestamp_ms(&stem).map(|(_, ms, _, _)| ms)
+        })
 }
 
 /// Returns `true` for filenames that look like screenshots or screen captures, which must keep
@@ -1634,6 +1650,8 @@ fn evaluate_stack_pair(
 
                 // Color-filter / tone derivative within 72h for natural photos
                 const COLOR_FILTER_DERIVATIVE_MAX_DIFF_MS: i64 = 72 * 3_600 * 1_000;
+                const BACKUP_DRIFT_SAME_CAMERA_MAX_DIFF_MS: i64 = 48 * 3_600 * 1_000;
+                const BACKUP_DRIFT_HIGH_SIM_MAX_DIFF_MS: i64 = 96 * 3_600 * 1_000;
                 let exif_diff_ms = match (a.exif_capture_iso, b.exif_capture_iso) {
                     (Some(iso_a), Some(iso_b)) => {
                         match (
@@ -1651,16 +1669,81 @@ fn evaluate_stack_pair(
                     meta_err,
                     TightBurstMetaError::ExifGapExceeded(_)
                         | TightBurstMetaError::FilenameGapExceeded(_)
+                        | TightBurstMetaError::NoSignal(_)
                 ) && any_diff_ms.is_some_and(|d| d <= COLOR_FILTER_DERIVATIVE_MAX_DIFF_MS)
-                    && sim.dhash_distance == 0
-                    && sim.rgb_correlation >= 0.985
+                    && fn_diff_ms.is_none_or(|d| d <= COLOR_FILTER_DERIVATIVE_MAX_DIFF_MS)
+                    && sim.dhash_distance <= 1
+                    && sim.rgb_correlation >= 0.98
                     && sim.aspect_ratio_diff <= 0.01
                     && sim.max_patch_mae <= 0.08
                     && sim.p98_luma_diff <= 0.08
+                    && sim.max_patch_mae <= sim.p98_luma_diff * 2.5 + 0.015
                 {
                     return Ok(StackPairOutcome::Progression(
                         format!(
                             "색감·필터 보정 파생본 ({} ↔ {})",
+                            a.file_name.trim(),
+                            b.file_name.trim()
+                        ),
+                        sim,
+                    ));
+                }
+
+                // Rule A: 48h same-camera-prefix backup timestamp drift (e.g. +25h15m export drift)
+                let same_camera_prefix = matches!(
+                    (
+                        split_trailing_counter(&stem_a),
+                        split_trailing_counter(&stem_b),
+                    ),
+                    (Some((pa, na, _)), Some((pb, nb, _)))
+                        if pa == pb
+                            && is_known_camera_counter_prefix(pa)
+                            && (1..=BURST_MAX_FILENAME_SEQ_DELTA).contains(&na.abs_diff(nb))
+                );
+                if !(a.has_camera_exif && b.has_camera_exif)
+                    && matches!(
+                        meta_err,
+                        TightBurstMetaError::ExifGapExceeded(_)
+                            | TightBurstMetaError::FilenameGapExceeded(_)
+                    )
+                    && same_camera_prefix
+                    && any_diff_ms.is_some_and(|d| d <= BACKUP_DRIFT_SAME_CAMERA_MAX_DIFF_MS)
+                    && fn_diff_ms.is_none_or(|d| d <= BACKUP_DRIFT_SAME_CAMERA_MAX_DIFF_MS)
+                    && sim.dhash_distance <= 10
+                    && sim.rgb_correlation >= 0.78
+                    && sim.aspect_ratio_diff <= 0.01
+                    && sim.chroma_mae <= 0.035
+                    && sim.p98_luma_diff >= 0.05
+                {
+                    return Ok(StackPairOutcome::Progression(
+                        format!(
+                            "동일 카메라 백업 시각 보정 ({} ↔ {})",
+                            a.file_name.trim(),
+                            b.file_name.trim()
+                        ),
+                        sim,
+                    ));
+                }
+
+                // Rule B: 96h high-visual-continuity NaturalPhoto backup drift (e.g. EXIF-stripped 1440px re-export)
+                if !(a.has_camera_exif && b.has_camera_exif)
+                    && matches!(
+                        meta_err,
+                        TightBurstMetaError::ExifGapExceeded(_)
+                            | TightBurstMetaError::FilenameGapExceeded(_)
+                            | TightBurstMetaError::NoSignal(_)
+                    )
+                    && any_diff_ms.is_some_and(|d| d <= BACKUP_DRIFT_HIGH_SIM_MAX_DIFF_MS)
+                    && fn_diff_ms.is_none_or(|d| d <= BACKUP_DRIFT_HIGH_SIM_MAX_DIFF_MS)
+                    && sim.dhash_distance <= 9
+                    && sim.rgb_correlation >= 0.94
+                    && sim.aspect_ratio_diff <= 0.02
+                    && sim.chroma_mae <= 0.045
+                    && sim.p98_luma_diff >= 0.05
+                {
+                    return Ok(StackPairOutcome::Progression(
+                        format!(
+                            "고유사 자연 사진 백업 시각 보정 ({} ↔ {})",
                             a.file_name.trim(),
                             b.file_name.trim()
                         ),
@@ -2846,9 +2929,9 @@ fn verify_cropped_natural_photo_copy(winner: &ImageSignature, loser: &ImageSigna
     roi_color_mae <= 0.05 && roi_chroma_mae <= 0.04 && roi_max_patch_chroma <= 0.08
 }
 
-/// Principled duplicate-pair verifier (Policy v5) that enforces strict 0-shift protection on
+/// Principled duplicate-pair verifier (Policy v6) that enforces strict 0-shift protection on
 /// `GraphicOrDocument` assets while allowing calibrated color-profile conversions, uniform
-/// recompression ringing, and `NaturalPhoto`-only rotation / crop-trim registration.
+/// recompression ringing, and `NaturalPhoto`-only rotation / crop-trim / near-dim resize registration.
 pub fn verify_duplicate_pair_advanced(
     winner: &ImageSignature,
     loser: &ImageSignature,
@@ -2870,7 +2953,24 @@ pub fn verify_duplicate_pair_advanced(
         if ctx.same_unique_stem && sim.dhash_distance == 0 && base_ok {
             return Ok((sim, Some("동일 파일명 저대비 사본")));
         }
-        if ctx.same_subsec_exif_and_dims && sim.dhash_distance <= 6 && base_ok {
+        if ctx.same_subsec_exif_and_dims
+            && base_ok
+            && (sim.dhash_distance <= 6
+                || (sim.dhash_distance <= 10
+                    && sim.max_patch_mae <= 0.005
+                    && sim.p98_luma_diff <= 0.005))
+        {
+            return Ok((sim, Some("동일 촬영시각 저대비 사본")));
+        }
+        if ctx.same_sec_exif_and_dims
+            && sim.dhash_distance == 0
+            && sim.aspect_ratio_diff <= 0.01
+            && sim.color_mae <= 0.002
+            && sim.chroma_mae <= 0.002
+            && sim.max_patch_chroma_mae <= 0.01
+            && sim.max_patch_mae <= 0.005
+            && sim.p98_luma_diff <= 0.005
+        {
             return Ok((sim, Some("동일 촬영시각 저대비 사본")));
         }
         return Err((sim, reason));
@@ -2905,7 +3005,10 @@ pub fn verify_duplicate_pair_advanced(
             && sim.max_patch_chroma_mae <= 0.06;
 
         if common_ok {
-            if sim.rgb_correlation >= 0.999
+            if (sim.rgb_correlation >= 0.999
+                || (sim.dhash_distance <= 6
+                    && sim.rgb_correlation >= 0.995
+                    && sim.max_patch_chroma_mae <= 0.01))
                 && sim.max_patch_mae <= 0.01
                 && sim.p98_luma_diff <= 0.01
                 && sim.chroma_mae <= 0.005
@@ -2947,6 +3050,25 @@ pub fn verify_duplicate_pair_advanced(
         }
     }
 
+    // 2.5. NaturalPhoto-only same-second capture with 1–2px backup resize difference
+    if ctx.same_sec_capture_and_near_dims
+        && ctx.domain_a == ContentDomain::NaturalPhoto
+        && ctx.domain_b == ContentDomain::NaturalPhoto
+        && sim.dhash_distance == 0
+        && sim.rgb_correlation >= 0.999
+        && sim.aspect_ratio_diff <= 0.01
+        && sim.color_mae <= SAFE_MAX_COLOR_MAE
+        && sim.chroma_mae <= 0.005
+        && sim.max_patch_chroma_mae <= 0.015
+    {
+        let (shifted_pm, shifted_p98) = compute_min_shifted_patch_metrics(winner, loser, 1);
+        if (shifted_pm <= SAFE_MAX_PATCH_MAE && shifted_p98 <= SAFE_MAX_P98_LUMA_DIFF)
+            || (shifted_pm <= 0.10 && shifted_p98 <= 0.10 && shifted_pm <= shifted_p98 * 1.5 + 0.01)
+        {
+            return Ok((sim, Some("동일 시각 미세 리사이즈 사본")));
+        }
+    }
+
     // 3. Distinct-filename uniform downscale ringing (blocks localized gifticon barcode edits via pm <= p98 * 1.2)
     if sim.rgb_correlation >= 0.9995
         && sim.dhash_distance == 0
@@ -2973,23 +3095,24 @@ pub fn verify_duplicate_pair_advanced(
     Err((sim, reason))
 }
 
-/// Detects a `NaturalPhoto` pair whose overall scene/background matches almost identically while
-/// 1–3 localized regions were edited, obscured, or painted over (mosaic/sticker/blur/highlighter).
-/// Intentionally keeps these pairs in manual review (`HeldBack`, never auto-merged or stacked).
+/// Detects a pair (with at least one `NaturalPhoto` asset) whose overall scene/background matches
+/// almost identically while 1–3 localized regions were edited, obscured, or painted over
+/// (mosaic/sticker/blur/highlighter/serial masking). Intentionally keeps these pairs in manual
+/// review (`HeldBack`/`PartialHold`, never auto-merged or stacked).
 pub fn detect_partial_edit_pair(
     a: &ImageSignature,
     b: &ImageSignature,
     domain_a: ContentDomain,
     domain_b: ContentDomain,
 ) -> Option<String> {
-    if domain_a != ContentDomain::NaturalPhoto || domain_b != ContentDomain::NaturalPhoto {
+    if domain_a != ContentDomain::NaturalPhoto && domain_b != ContentDomain::NaturalPhoto {
         return None;
     }
     let sim = compare_signatures(a, b);
     if sim.low_variance_warning
         || sim.aspect_ratio_diff > 0.01
-        || sim.dhash_distance > 4
-        || sim.rgb_correlation < 0.90
+        || sim.dhash_distance > 12
+        || sim.rgb_correlation < 0.75
     {
         return None;
     }
@@ -3032,21 +3155,45 @@ pub fn detect_partial_edit_pair(
         ))
     };
 
-    let delta_mean = (a.luma_128_mean - b.luma_128_mean) * 255.0;
+    // Robust median luma shift (50% breakdown point) via O(N) 511-bin histogram so medium/large
+    // localized masks (2.5%–22%) never pull the global offset off the matching background.
     let total_px = grid_a.len();
+    let mut hist = [0usize; 511];
+    for (&va, &vb) in grid_a.iter().zip(grid_b.iter()) {
+        let idx = (va as i16 - vb as i16 + 255) as usize;
+        hist[idx] += 1;
+    }
+    let target_rank = total_px / 2;
+    let mut cum = 0usize;
+    let mut delta_median = 0.0f32;
+    for (idx, &cnt) in hist.iter().enumerate() {
+        cum += cnt;
+        if cum > target_rank {
+            delta_median = (idx as i16 - 255) as f32;
+            break;
+        }
+    }
     let mut matching_px = 0usize;
+    let mut exact_bg_px = 0usize;
     let mut edited_px = 0usize;
     for (&va, &vb) in grid_a.iter().zip(grid_b.iter()) {
-        let d = (((va as f32 - vb as f32) - delta_mean).abs()) / 255.0;
+        let d = (((va as f32 - vb as f32) - delta_median).abs()) / 255.0;
         if d <= 0.03 {
             matching_px += 1;
+        }
+        if d <= 0.015 {
+            exact_bg_px += 1;
         }
         if d > 0.06 {
             edited_px += 1;
         }
     }
     let matching_px_ratio = matching_px as f32 / total_px as f32;
+    let exact_bg_ratio = exact_bg_px as f32 / total_px as f32;
     let edited_px_ratio = edited_px as f32 / total_px as f32;
+    let unedited_px = total_px.saturating_sub(edited_px).max(1);
+    let bg_matching_ratio = matching_px as f32 / unedited_px as f32;
+    let bg_exact_ratio = exact_bg_px as f32 / unedited_px as f32;
 
     // 8x8 block connected components (4-neighbor BFS)
     let gx = common_w / PATCH_BLOCK_SIZE;
@@ -3062,11 +3209,11 @@ pub fn detect_partial_edit_pair(
                 for px in 0..PATCH_BLOCK_SIZE {
                     let va = grid_a[row + px] as f32;
                     let vb = grid_b[row + px] as f32;
-                    sum_abs += ((va - vb) - delta_mean).abs();
+                    sum_abs += ((va - vb) - delta_median).abs();
                 }
             }
             let mae = sum_abs / ((PATCH_BLOCK_SIZE * PATCH_BLOCK_SIZE) as f32 * 255.0);
-            if mae > 0.04 {
+            if mae >= 0.04 {
                 diff_mask[by * gx + bx] = true;
                 total_diff_blocks += 1;
             }
@@ -3117,7 +3264,9 @@ pub fn detect_partial_edit_pair(
         let top2_share = top2 as f32 / total_diff_blocks as f32;
         let diff_block_ratio = total_diff_blocks as f32 / total_blocks.max(1) as f32;
 
-        if matching_px_ratio >= 0.80
+        if matching_px_ratio >= 0.76
+            && bg_matching_ratio >= 0.95
+            && bg_exact_ratio >= 0.94
             && (0.002..=0.22).contains(&edited_px_ratio)
             && (1..=3).contains(&comp_count)
             && top2_share >= 0.85
@@ -3130,9 +3279,27 @@ pub fn detect_partial_edit_pair(
                 edited_px_ratio * 100.0
             ));
         }
+        if matching_px_ratio >= 0.97
+            && exact_bg_ratio >= 0.95
+            && sim.p98_luma_diff <= 0.015
+            && sim.max_patch_mae >= 0.04
+            && (1..=3).contains(&comp_count)
+            && diff_block_ratio <= 0.08
+        {
+            return Some(format!(
+                "부분 편집·가림 의심 (배경 {:.1}% 일치 · 국소 마스킹 {}개 영역, 최대패치 {:.1}%)",
+                matching_px_ratio * 100.0,
+                comp_count,
+                sim.max_patch_mae * 100.0
+            ));
+        }
     }
 
-    if matching_px_ratio >= 0.85 && sim.chroma_mae <= 0.03 && sim.max_patch_chroma_mae >= 0.10 {
+    if matching_px_ratio >= 0.90
+        && bg_exact_ratio >= 0.92
+        && sim.chroma_mae <= 0.03
+        && sim.max_patch_chroma_mae >= 0.10
+    {
         return Some(format!(
             "부분 색상 편집·마킹 의심 (배경 {:.1}% 일치 · 국소 색차 {:.2})",
             matching_px_ratio * 100.0,
@@ -4853,7 +5020,28 @@ mod tests {
         assert_eq!(kind, StackCandidateKind::SimilarScene, "{reason}");
         assert!(reason.contains("EXIF 미보유 파생본"), "{reason}");
 
-        // > 3h apart -> rejected
+        // Moderate-similarity shifted pair (0.65 <= sim < 0.94, dH <= 10): still enforces 3h limit
+        let frame_mod = shift_image_horizontal(&frame1, 10);
+        let sig_mod = decode_image_signature(&encode_rgb(&frame_mod, ImageFormat::Png)).unwrap();
+        let sim_mod = compare_signatures(&sig1, &sig_mod);
+        assert!(
+            sim_mod.rgb_correlation >= 0.65
+                && sim_mod.rgb_correlation < 0.94
+                && sim_mod.dhash_distance <= 10,
+            "expected moderate similarity fixture: corr={}, dH={}",
+            sim_mod.rgb_correlation,
+            sim_mod.dhash_distance
+        );
+        let asym_mod_within_3h = vec![
+            asym_ok[0],
+            BurstFrameInput {
+                sig: &sig_mod,
+                ..asym_ok[1]
+            },
+        ];
+        assert!(evaluate_stack_sequence_candidate(&asym_mod_within_3h, &HashMap::new()).is_ok());
+
+        // > 3h apart with moderate similarity -> rejected
         let asym_late = vec![
             BurstFrameInput {
                 fallback_capture_iso: Some("2022-08-20T07:00:00Z"),
@@ -4861,10 +5049,24 @@ mod tests {
             },
             BurstFrameInput {
                 fallback_capture_iso: Some("2022-08-20T12:00:00Z"),
+                sig: &sig_mod,
                 ..asym_ok[1]
             },
         ];
         assert!(evaluate_stack_sequence_candidate(&asym_late, &HashMap::new()).is_err());
+
+        // > 96h apart even with high-similarity sig2 -> rejected
+        let asym_over_96h = vec![
+            BurstFrameInput {
+                fallback_capture_iso: Some("2022-08-20T07:00:00Z"),
+                ..asym_ok[0]
+            },
+            BurstFrameInput {
+                fallback_capture_iso: Some("2022-08-25T07:00:00Z"),
+                ..asym_ok[1]
+            },
+        ];
+        assert!(evaluate_stack_sequence_candidate(&asym_over_96h, &HashMap::new()).is_err());
 
         // Screenshot (.png) -> rejected
         let asym_ss = vec![
@@ -5027,7 +5229,18 @@ mod tests {
         assert_eq!(kind, StackCandidateKind::SimilarScene, "{reason}");
         assert!(reason.contains("EXIF 미보유 파생본"), "{reason}");
 
-        // 4h filename gap (> 3h) -> rejected
+        // 4h filename gap (> 3h) with moderate similarity (0.65 <= sim < 0.94) -> rejected
+        let frame_mod = shift_image_horizontal(&frame1, 10);
+        let sig_mod = decode_image_signature(&encode_rgb(&frame_mod, ImageFormat::Png)).unwrap();
+        let sim_mod = compare_signatures(&sig1, &sig_mod);
+        assert!(
+            sim_mod.rgb_correlation >= 0.65
+                && sim_mod.rgb_correlation < 0.94
+                && sim_mod.dhash_distance <= 10,
+            "expected moderate similarity fixture: corr={}, dH={}",
+            sim_mod.rgb_correlation,
+            sim_mod.dhash_distance
+        );
         let over_3h = vec![
             BurstFrameInput {
                 asset_id: "fn-ae-1",
@@ -5043,10 +5256,24 @@ mod tests {
                 exif_capture_iso: None,
                 fallback_capture_iso: Some("2022-08-20T11:00:00Z"),
                 has_camera_exif: false,
-                sig: &sig2,
+                sig: &sig_mod,
             },
         ];
         assert!(evaluate_stack_sequence_candidate(&over_3h, &HashMap::new()).is_err());
+
+        // > 96h filename gap even with high-similarity sig2 -> rejected
+        let over_96h = vec![
+            over_3h[0],
+            BurstFrameInput {
+                asset_id: "fn-ae-4",
+                file_name: "20220825_160000.jpg",
+                exif_capture_iso: None,
+                fallback_capture_iso: Some("2022-08-25T07:00:00Z"),
+                has_camera_exif: false,
+                sig: &sig2,
+            },
+        ];
+        assert!(evaluate_stack_sequence_candidate(&over_96h, &HashMap::new()).is_err());
     }
 
     #[test]
@@ -5200,12 +5427,16 @@ mod tests {
         let same_ctx = DuplicatePairContext {
             same_unique_stem: true,
             same_subsec_exif_and_dims: false,
+            same_sec_exif_and_dims: false,
+            same_sec_capture_and_near_dims: false,
             domain_a: ContentDomain::NaturalPhoto,
             domain_b: ContentDomain::NaturalPhoto,
         };
         let distinct_ctx = DuplicatePairContext {
             same_unique_stem: false,
             same_subsec_exif_and_dims: false,
+            same_sec_exif_and_dims: false,
+            same_sec_capture_and_near_dims: false,
             domain_a: ContentDomain::NaturalPhoto,
             domain_b: ContentDomain::NaturalPhoto,
         };
@@ -5232,6 +5463,8 @@ mod tests {
         let subsec_ctx = DuplicatePairContext {
             same_unique_stem: false,
             same_subsec_exif_and_dims: true,
+            same_sec_exif_and_dims: true,
+            same_sec_capture_and_near_dims: false,
             domain_a: ContentDomain::NaturalPhoto,
             domain_b: ContentDomain::NaturalPhoto,
         };
@@ -5295,12 +5528,16 @@ mod tests {
         let nat_ctx = DuplicatePairContext {
             same_unique_stem: false,
             same_subsec_exif_and_dims: false,
+            same_sec_exif_and_dims: false,
+            same_sec_capture_and_near_dims: false,
             domain_a: ContentDomain::NaturalPhoto,
             domain_b: ContentDomain::NaturalPhoto,
         };
         let ui_ctx = DuplicatePairContext {
             same_unique_stem: false,
             same_subsec_exif_and_dims: false,
+            same_sec_exif_and_dims: false,
+            same_sec_capture_and_near_dims: false,
             domain_a: ContentDomain::GraphicOrDocument,
             domain_b: ContentDomain::GraphicOrDocument,
         };
@@ -5480,5 +5717,493 @@ mod tests {
             evaluate_stack_sequence_candidate(&deriv_48h, &HashMap::new()).unwrap();
         assert_eq!(dkind, StackCandidateKind::SimilarScene, "{dreason}");
         assert!(dreason.contains("색감·필터 보정 파생본"), "{dreason}");
+    }
+
+    #[test]
+    fn test_policy_v6_low_var_flat_gradient_and_near_dims_resize() {
+        let base_ctx = DuplicatePairContext {
+            same_unique_stem: false,
+            same_subsec_exif_and_dims: false,
+            same_sec_exif_and_dims: false,
+            same_sec_capture_and_near_dims: false,
+            domain_a: ContentDomain::NaturalPhoto,
+            domain_b: ContentDomain::NaturalPhoto,
+        };
+
+        // 1. Low-variance same-subsec with dH=8 and tiny pm/p98 passes; different-day fails
+        let mut dark_a = RgbImage::from_pixel(128, 128, Rgb([10, 10, 10]));
+        let mut dark_b = dark_a.clone();
+        for y in 0..8 {
+            for x in 0..9 {
+                let d: u8 = if x % 2 == 0 { 1 } else { 0 };
+                dark_a.put_pixel(x * 14, y * 15, Rgb([10 + d, 10 + d, 10 + d]));
+                dark_b.put_pixel(x * 14, y * 15, Rgb([11 - d, 11 - d, 11 - d]));
+            }
+        }
+        let mut sig_da = decode_image_signature(&encode_rgb(&dark_a, ImageFormat::Png)).unwrap();
+        let mut sig_db = decode_image_signature(&encode_rgb(&dark_b, ImageFormat::Png)).unwrap();
+        sig_da.dhash = 0;
+        sig_da.dhash_edge_mask = 0xFFFF;
+        sig_db.dhash = 0x00FF; // 8 bits flipped
+        sig_db.dhash_edge_mask = 0xFFFF;
+        let subsec_ctx = DuplicatePairContext {
+            same_subsec_exif_and_dims: true,
+            same_sec_exif_and_dims: true,
+            ..base_ctx
+        };
+        let (_, tag_subsec) = verify_duplicate_pair_advanced(&sig_da, &sig_db, subsec_ctx).unwrap();
+        assert_eq!(tag_subsec, Some("동일 촬영시각 저대비 사본"));
+        assert!(verify_duplicate_pair_advanced(&sig_da, &sig_db, base_ctx).is_err());
+
+        // 2. Low-variance same-sec (.000) with dH=0 passes; different-day fails
+        let mut sig_db0 = sig_db.clone();
+        sig_db0.dhash = 0;
+        let same_sec_ctx = DuplicatePairContext {
+            same_sec_exif_and_dims: true,
+            ..base_ctx
+        };
+        let (_, tag_sec) = verify_duplicate_pair_advanced(&sig_da, &sig_db0, same_sec_ctx).unwrap();
+        assert_eq!(tag_sec, Some("동일 촬영시각 저대비 사본"));
+        assert!(verify_duplicate_pair_advanced(&sig_da, &sig_db0, base_ctx).is_err());
+
+        // 3. Same-unique-stem flat-gradient jitter with dH=4 and rgb_corr in [0.995, 0.999)
+        let mut grad = RgbImage::new(160, 160);
+        for y in 0..160 {
+            for x in 0..160 {
+                let v = (20 + (x * 40 / 160) + (y * 20 / 160)) as u8;
+                grad.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        let mut sig_ga = decode_image_signature(&encode_rgb(&grad, ImageFormat::Png)).unwrap();
+        let mut sig_gb = sig_ga.clone();
+        // Force a small uniform luma perturbation yielding corr ~ 0.997 and dH=4
+        sig_gb.dhash ^= 0b1111;
+        sig_ga.dhash_edge_mask = 0xFFFF;
+        sig_gb.dhash_edge_mask = 0xFFFF;
+        // Inject minor orthogonal energy on rgb_norm so correlation is ~0.997
+        for i in 0..sig_gb.rgb_norm.len() {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            sig_gb.rgb_norm[i] += sign * 0.003;
+        }
+        let norm: f32 = sig_gb.rgb_norm.iter().map(|v| v * v).sum::<f32>().sqrt();
+        for v in &mut sig_gb.rgb_norm {
+            *v /= norm;
+        }
+        let sim_g = compare_signatures(&sig_ga, &sig_gb);
+        assert!(
+            (0.995..0.999).contains(&sim_g.rgb_correlation),
+            "expected corr in [0.995, 0.999), got {}",
+            sim_g.rgb_correlation
+        );
+        let same_stem_ctx = DuplicatePairContext {
+            same_unique_stem: true,
+            ..base_ctx
+        };
+        let (_, tag_flat) =
+            verify_duplicate_pair_advanced(&sig_ga, &sig_gb, same_stem_ctx).unwrap();
+        assert_eq!(tag_flat, Some("동일 파일명 평탄 그라디언트 사본"));
+        assert!(verify_duplicate_pair_advanced(&sig_ga, &sig_gb, base_ctx).is_err());
+
+        // 4. NaturalPhoto-only same-second 1–2px backup resize: fails strict 0-shift, passes Section 2.5
+        // Smooth grayscale gradient + 1px fine vertical detail lines every 8px so a 1px shift keeps
+        // dH == 0, corr >= 0.999, chroma == 0.0, fails strict 0-shift `max_patch_mae`, and aligns at ±1px.
+        let mut pat = RgbImage::new(128, 128);
+        for y in 0..128u32 {
+            for x in 0..128u32 {
+                let base_v = (40 + x * 24 / 128 + y * 150 / 128) as u8;
+                let v = if (16..112).contains(&x) && (16..112).contains(&y) {
+                    if x % 16 == 0 {
+                        base_v.saturating_add(45)
+                    } else if x % 16 == 1 {
+                        base_v.saturating_sub(45)
+                    } else {
+                        base_v
+                    }
+                } else {
+                    base_v
+                };
+                pat.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        let pat_shift = shift_image_horizontal(&pat, 1);
+        let sig_225 = decode_image_signature(&encode_rgb(&pat, ImageFormat::Png)).unwrap();
+        let sig_shift = decode_image_signature(&encode_rgb(&pat_shift, ImageFormat::Png)).unwrap();
+        assert!(
+            verify_visual_duplicate_pair(&sig_225, &sig_shift).is_err(),
+            "1px shift fixture must fail strict 0-shift verifier to exercise Section 2.5"
+        );
+        let near_ctx = DuplicatePairContext {
+            same_sec_capture_and_near_dims: true,
+            ..base_ctx
+        };
+        let near_ui_ctx = DuplicatePairContext {
+            same_sec_capture_and_near_dims: true,
+            domain_a: ContentDomain::GraphicOrDocument,
+            domain_b: ContentDomain::GraphicOrDocument,
+            ..base_ctx
+        };
+        let (_, tag_near) = verify_duplicate_pair_advanced(&sig_225, &sig_shift, near_ctx).unwrap();
+        assert_eq!(tag_near, Some("동일 시각 미세 리사이즈 사본"));
+        assert!(
+            verify_duplicate_pair_advanced(&sig_225, &sig_shift, base_ctx).is_err(),
+            "without near-dims context, 1px shift on distinct filename must stay rejected"
+        );
+        assert!(
+            verify_duplicate_pair_advanced(&sig_225, &sig_shift, near_ui_ctx).is_err(),
+            "GraphicOrDocument must NEVER enter Section 2.5 ±1px shift bypass"
+        );
+
+        // Localized small barcode-like edit (high pm, tiny p98) MUST be rejected on near-dims path
+        let mut pat_bc = pat.clone();
+        for y in 58..70 {
+            for x in 58..70 {
+                pat_bc.put_pixel(x, y, Rgb([250, 250, 250]));
+            }
+        }
+        let sig_bc = decode_image_signature(&encode_rgb(&pat_bc, ImageFormat::Png)).unwrap();
+        assert!(verify_duplicate_pair_advanced(&sig_225, &sig_bc, near_ctx).is_err());
+    }
+
+    #[test]
+    fn test_policy_v6_stack_rules_and_partial_edit_small_mask() {
+        let base = make_colorful_pattern(240, 180);
+        let sig_base = decode_image_signature(&encode_rgb(&base, ImageFormat::Png)).unwrap();
+
+        // 1. 72h color-filter derivative with asymmetric EXIF (NoSignal) and dH<=1 passes
+        let mut filtered = base.clone();
+        for p in filtered.pixels_mut() {
+            *p = Rgb([
+                p[0].saturating_add(12),
+                p[1].saturating_add(5),
+                p[2].saturating_sub(9),
+            ]);
+        }
+        let mut sig_filt =
+            decode_image_signature(&encode_rgb(&filtered, ImageFormat::Png)).unwrap();
+        sig_filt.dhash = sig_base.dhash ^ 1;
+        let nosig_72h = vec![
+            BurstFrameInput {
+                asset_id: "ns-1",
+                file_name: "IMG_1384.JPG",
+                exif_capture_iso: Some("2020-10-25T05:55:19Z"),
+                fallback_capture_iso: Some("2020-10-25T05:55:19Z"),
+                has_camera_exif: true,
+                sig: &sig_base,
+            },
+            BurstFrameInput {
+                asset_id: "ns-2",
+                file_name: "P20201026_134646634_TEST.JPG",
+                exif_capture_iso: None,
+                fallback_capture_iso: Some("2020-10-26T04:46:46Z"),
+                has_camera_exif: false,
+                sig: &sig_filt,
+            },
+        ];
+        let (kind_ns, reason_ns) =
+            evaluate_stack_sequence_candidate(&nosig_72h, &HashMap::new()).unwrap();
+        assert_eq!(kind_ns, StackCandidateKind::SimilarScene, "{reason_ns}");
+        assert!(reason_ns.contains("색감·필터 보정 파생본"), "{reason_ns}");
+
+        // 2. Localized serial masking (high pm, near-zero p98) MUST be rejected from 72h stacking
+        //    AND detected by detect_partial_edit_pair across (NaturalPhoto, GraphicOrDocument)
+        let mut masked = base.clone();
+        for y in 84..94 {
+            for x in 110..120 {
+                masked.put_pixel(x, y, Rgb([250, 250, 250]));
+            }
+        }
+        let sig_masked = decode_image_signature(&encode_rgb(&masked, ImageFormat::Png)).unwrap();
+        let sim_mask = compare_signatures(&sig_base, &sig_masked);
+        assert!(
+            sim_mask.max_patch_mae >= 0.04 && sim_mask.p98_luma_diff <= 0.015,
+            "fixture check: pm={}, p98={}",
+            sim_mask.max_patch_mae,
+            sim_mask.p98_luma_diff
+        );
+        let masked_72h = vec![
+            BurstFrameInput {
+                asset_id: "mk-1",
+                file_name: "IMG_6835.HEIC",
+                exif_capture_iso: Some("2022-07-03T08:49:57Z"),
+                fallback_capture_iso: Some("2022-07-03T08:49:57Z"),
+                has_camera_exif: true,
+                sig: &sig_base,
+            },
+            BurstFrameInput {
+                asset_id: "mk-2",
+                file_name: "IMG_6859_MASK.JPG",
+                exif_capture_iso: None,
+                fallback_capture_iso: Some("2022-07-06T03:39:16Z"),
+                has_camera_exif: false,
+                sig: &sig_masked,
+            },
+        ];
+        assert!(
+            evaluate_stack_sequence_candidate(&masked_72h, &HashMap::new()).is_err(),
+            "localized serial masking must NOT be auto-stacked by 72h filter derivative rule"
+        );
+
+        let pe_msg = detect_partial_edit_pair(
+            &sig_base,
+            &sig_masked,
+            ContentDomain::NaturalPhoto,
+            ContentDomain::GraphicOrDocument,
+        )
+        .expect("small-area masking on HEIC+PNG pair must be flagged");
+        assert!(pe_msg.contains("부분 편집·가림 의심"), "{pe_msg}");
+        assert!(
+            detect_partial_edit_pair(
+                &sig_base,
+                &sig_masked,
+                ContentDomain::GraphicOrDocument,
+                ContentDomain::GraphicOrDocument,
+            )
+            .is_none(),
+            "GraphicOrDocument+GraphicOrDocument must never trigger partial-edit detection"
+        );
+
+        // 3. 25h same-camera-prefix backup drift passes SimilarScene; Screenshot PNG at 25h stays rejected
+        let shifted = shift_image_horizontal(&base, 6);
+        let sig_shifted = decode_image_signature(&encode_rgb(&shifted, ImageFormat::Png)).unwrap();
+        let cam_25h = vec![
+            BurstFrameInput {
+                asset_id: "cd-1",
+                file_name: "IMG_3117.JPG",
+                exif_capture_iso: Some("2021-04-11T13:15:46Z"),
+                fallback_capture_iso: Some("2021-04-11T13:15:46Z"),
+                has_camera_exif: false,
+                sig: &sig_base,
+            },
+            BurstFrameInput {
+                asset_id: "cd-2",
+                file_name: "IMG_3118.JPG",
+                exif_capture_iso: Some("2021-04-12T14:29:34Z"),
+                fallback_capture_iso: Some("2021-04-12T14:29:34Z"),
+                has_camera_exif: false,
+                sig: &sig_shifted,
+            },
+        ];
+        let (kind_cd, reason_cd) =
+            evaluate_stack_sequence_candidate(&cam_25h, &HashMap::new()).unwrap();
+        assert_eq!(kind_cd, StackCandidateKind::SimilarScene, "{reason_cd}");
+        assert!(
+            reason_cd.contains("동일 카메라 백업 시각 보정"),
+            "{reason_cd}"
+        );
+
+        let cam_25h_both_exif = vec![
+            BurstFrameInput {
+                has_camera_exif: true,
+                ..cam_25h[0]
+            },
+            BurstFrameInput {
+                has_camera_exif: true,
+                ..cam_25h[1]
+            },
+        ];
+        assert!(
+            evaluate_stack_sequence_candidate(&cam_25h_both_exif, &HashMap::new()).is_err(),
+            "two trusted camera-EXIF frames 25h apart (non-TZ-aligned) must stay rejected"
+        );
+
+        let scr_25h = vec![
+            BurstFrameInput {
+                asset_id: "sc-1",
+                file_name: "IMG_3117.PNG",
+                exif_capture_iso: Some("2021-04-11T13:15:46Z"),
+                fallback_capture_iso: Some("2021-04-11T13:15:46Z"),
+                has_camera_exif: false,
+                sig: &sig_base,
+            },
+            BurstFrameInput {
+                asset_id: "sc-2",
+                file_name: "IMG_3118.PNG",
+                exif_capture_iso: Some("2021-04-12T14:29:34Z"),
+                fallback_capture_iso: Some("2021-04-12T14:29:34Z"),
+                has_camera_exif: false,
+                sig: &sig_shifted,
+            },
+        ];
+        assert!(
+            evaluate_stack_sequence_candidate(&scr_25h, &HashMap::new()).is_err(),
+            "screenshot PNGs 25h apart must stay rejected"
+        );
+
+        // 4. 79h high-visual-continuity NaturalPhoto passes SimilarScene (Rule B)
+        let mut mild_shift = base.clone();
+        for p in mild_shift.pixels_mut() {
+            *p = Rgb([
+                p[0].saturating_add(16),
+                p[1].saturating_add(14),
+                p[2].saturating_add(10),
+            ]);
+        }
+        // Add a real localized contrast change so p98 >= 0.05 (not identical copy)
+        for y in 40..70 {
+            for x in 40..70 {
+                let p = mild_shift.get_pixel(x, y);
+                mild_shift.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        p[0].saturating_sub(35),
+                        p[1].saturating_sub(35),
+                        p[2].saturating_sub(35),
+                    ]),
+                );
+            }
+        }
+        let sig_mild = decode_image_signature(&encode_rgb(&mild_shift, ImageFormat::Png)).unwrap();
+        let high_sim_79h = vec![
+            BurstFrameInput {
+                asset_id: "hs-1",
+                file_name: "IMG_4149.JPG",
+                exif_capture_iso: Some("2021-04-09T09:57:16Z"),
+                fallback_capture_iso: Some("2021-04-09T09:57:16Z"),
+                has_camera_exif: true,
+                sig: &sig_base,
+            },
+            BurstFrameInput {
+                asset_id: "hs-2",
+                file_name: "REEXPORT_4652.JPG",
+                exif_capture_iso: None,
+                fallback_capture_iso: Some("2021-04-12T17:13:24Z"),
+                has_camera_exif: false,
+                sig: &sig_mild,
+            },
+        ];
+        let (kind_hs, reason_hs) =
+            evaluate_stack_sequence_candidate(&high_sim_79h, &HashMap::new()).unwrap();
+        assert_eq!(kind_hs, StackCandidateKind::SimilarScene, "{reason_hs}");
+        assert!(
+            reason_hs.contains("고유사 자연 사진 백업 시각 보정"),
+            "{reason_hs}"
+        );
+
+        // 5. Partial edit rejects low exact_bg_ratio (< 0.92) handheld/wave burst noise
+        let mut noisy = base.clone();
+        for y in 0..180 {
+            for x in 0..240 {
+                let p = noisy.get_pixel(x, y);
+                let delta: i16 = if ((x / 4) + (y / 4)) % 2 == 0 {
+                    12
+                } else {
+                    -12
+                };
+                noisy.put_pixel(
+                    x,
+                    y,
+                    Rgb([
+                        (p[0] as i16 + delta).clamp(0, 255) as u8,
+                        (p[1] as i16 + delta).clamp(0, 255) as u8,
+                        (p[2] as i16 + delta).clamp(0, 255) as u8,
+                    ]),
+                );
+            }
+        }
+        for y in 108..124 {
+            for x in 148..164 {
+                noisy.put_pixel(x, y, Rgb([245, 240, 230]));
+            }
+        }
+        let sig_noisy = decode_image_signature(&encode_rgb(&noisy, ImageFormat::Png)).unwrap();
+        assert!(
+            detect_partial_edit_pair(
+                &sig_base,
+                &sig_noisy,
+                ContentDomain::NaturalPhoto,
+                ContentDomain::NaturalPhoto,
+            )
+            .is_none(),
+            "burst-like background noise with exact_bg_ratio < 0.92 must not trigger partial edit"
+        );
+
+        // 6. Medium-sized (~7.5% area) bright white-box mask MUST be detected via median shift
+        let mut med_mask = base.clone();
+        for y in 68..122 {
+            for x in 20..80 {
+                med_mask.put_pixel(x, y, Rgb([250, 250, 250]));
+            }
+        }
+        let sig_med_mask =
+            decode_image_signature(&encode_rgb(&med_mask, ImageFormat::Png)).unwrap();
+        let sim_med = compare_signatures(&sig_base, &sig_med_mask);
+        let med_msg = detect_partial_edit_pair(
+            &sig_base,
+            &sig_med_mask,
+            ContentDomain::NaturalPhoto,
+            ContentDomain::NaturalPhoto,
+        )
+        .unwrap_or_else(|| {
+            panic!(
+                "medium ~7.5% white-box mask must be detected (dH={}, corr={}, pm={}, p98={})",
+                sim_med.dhash_distance,
+                sim_med.rgb_correlation,
+                sim_med.max_patch_mae,
+                sim_med.p98_luma_diff
+            )
+        });
+        assert!(med_msg.contains("부분 편집·가림 의심"), "{med_msg}");
+
+        // 7. Rule A rejects large counter delta (e.g. IMG_3117 vs IMG_3490, 25h apart)
+        // Use a moderate-similarity frame (0.78 <= corr < 0.94) so Rule B cannot match instead of Rule A.
+        let mod_shifted = shift_image_horizontal(&base, 18);
+        let sig_mod_shifted =
+            decode_image_signature(&encode_rgb(&mod_shifted, ImageFormat::Png)).unwrap();
+        let sim_mod_shifted = compare_signatures(&sig_base, &sig_mod_shifted);
+        assert!(
+            sim_mod_shifted.rgb_correlation >= 0.78
+                && sim_mod_shifted.rgb_correlation < 0.94
+                && sim_mod_shifted.dhash_distance <= 10,
+            "expected Rule-A-only moderate similarity fixture: corr={}, dH={}",
+            sim_mod_shifted.rgb_correlation,
+            sim_mod_shifted.dhash_distance
+        );
+        let large_delta_25h = vec![
+            BurstFrameInput {
+                asset_id: "ld-1",
+                file_name: "IMG_3117.JPG",
+                exif_capture_iso: Some("2021-04-11T13:15:46Z"),
+                fallback_capture_iso: Some("2021-04-11T13:15:46Z"),
+                has_camera_exif: false,
+                sig: &sig_base,
+            },
+            BurstFrameInput {
+                asset_id: "ld-2",
+                file_name: "IMG_3490.JPG",
+                exif_capture_iso: Some("2021-04-12T14:29:34Z"),
+                fallback_capture_iso: Some("2021-04-12T14:29:34Z"),
+                has_camera_exif: false,
+                sig: &sig_mod_shifted,
+            },
+        ];
+        assert!(
+            evaluate_stack_sequence_candidate(&large_delta_25h, &HashMap::new()).is_err(),
+            "large camera counter delta (373) must NOT be stacked by Rule A"
+        );
+
+        // 8. Large filename timestamp gap (1 year) must NOT be bypassed by close EXIF in Rules A/B/72h
+        let fn_gap_override = vec![
+            BurstFrameInput {
+                asset_id: "fg-1",
+                file_name: "IMG_20210411_131546.JPG",
+                exif_capture_iso: Some("2021-04-11T13:15:46Z"),
+                fallback_capture_iso: Some("2021-04-11T13:15:46Z"),
+                has_camera_exif: false,
+                sig: &sig_base,
+            },
+            BurstFrameInput {
+                asset_id: "fg-2",
+                file_name: "IMG_20220411_131546.JPG",
+                exif_capture_iso: Some("2021-04-12T13:15:46Z"),
+                fallback_capture_iso: Some("2021-04-12T13:15:46Z"),
+                has_camera_exif: false,
+                sig: &sig_filt,
+            },
+        ];
+        assert!(
+            evaluate_stack_sequence_candidate(&fn_gap_override, &HashMap::new()).is_err(),
+            "1-year filename timestamp gap must NOT be bypassed by close EXIF"
+        );
     }
 }

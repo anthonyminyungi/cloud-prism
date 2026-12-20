@@ -18,11 +18,11 @@ use crate::targets::immich::{
 use crate::visual::{
     classify_content_domain, decode_high_res_image_signature, decode_image_signature,
     detect_burst_metadata_mismatch_with_exif, detect_partial_edit_pair,
-    evaluate_stack_sequence_candidate, find_longest_stackable_subrun,
-    is_same_unique_asset_stem_pair, parse_capture_iso_epoch_ms, verify_duplicate_pair_advanced,
-    verify_ultra_strict_burst_override, verify_visual_duplicate_video_pair, BurstFrameInput,
-    DuplicatePairContext, HighResPreviewOutcome, ImageSignature, StackCandidateKind,
-    VisualSimilarity,
+    evaluate_stack_sequence_candidate, extract_trusted_capture_epoch_ms,
+    find_longest_stackable_subrun, is_same_unique_asset_stem_pair, parse_capture_iso_epoch_ms,
+    verify_duplicate_pair_advanced, verify_ultra_strict_burst_override,
+    verify_visual_duplicate_video_pair, BurstFrameInput, DuplicatePairContext,
+    HighResPreviewOutcome, ImageSignature, StackCandidateKind, VisualSimilarity,
 };
 use anyhow::{anyhow, Result};
 use futures::stream::{self, StreamExt};
@@ -80,18 +80,41 @@ fn build_duplicate_pair_context(
 ) -> DuplicatePairContext {
     let same_unique_stem =
         is_same_unique_asset_stem_pair(&a.original_file_name, &b.original_file_name);
-    let same_subsec_exif_and_dims = match (
-        asset_exif_capture_iso(a).and_then(|s| parse_capture_iso_epoch_ms(&s)),
-        asset_exif_capture_iso(b).and_then(|s| parse_capture_iso_epoch_ms(&s)),
-        a.exif_info
-            .as_ref()
-            .and_then(|e| Some((e.exif_image_width?, e.exif_image_height?))),
-        b.exif_info
-            .as_ref()
-            .and_then(|e| Some((e.exif_image_width?, e.exif_image_height?))),
-    ) {
-        (Some(ms_a), Some(ms_b), Some(dims_a), Some(dims_b)) => {
-            ms_a % 1000 != 0 && ms_a == ms_b && dims_a == dims_b
+    let exif_ms_a = asset_exif_capture_iso(a).and_then(|s| parse_capture_iso_epoch_ms(&s));
+    let exif_ms_b = asset_exif_capture_iso(b).and_then(|s| parse_capture_iso_epoch_ms(&s));
+    let dims_a = a.exif_info.as_ref().and_then(|e| {
+        let (w, h) = (e.exif_image_width?, e.exif_image_height?);
+        (w > 0 && h > 0).then_some((w, h))
+    });
+    let dims_b = b.exif_info.as_ref().and_then(|e| {
+        let (w, h) = (e.exif_image_width?, e.exif_image_height?);
+        (w > 0 && h > 0).then_some((w, h))
+    });
+    let same_subsec_exif_and_dims = match (exif_ms_a, exif_ms_b, dims_a, dims_b) {
+        (Some(ms_a), Some(ms_b), Some(da), Some(db)) => {
+            ms_a % 1000 != 0 && ms_a == ms_b && da == db
+        }
+        _ => false,
+    };
+    let same_sec_exif_and_dims = match (exif_ms_a, exif_ms_b, dims_a, dims_b) {
+        (Some(ms_a), Some(ms_b), Some(da), Some(db)) => (ms_a - ms_b).abs() <= 1_000 && da == db,
+        _ => false,
+    };
+    // Strictly require EXIF dateTimeOriginal or embedded filename timestamp (never fileCreatedAt).
+    let cap_ms_a = extract_trusted_capture_epoch_ms(
+        &a.original_file_name,
+        asset_exif_capture_iso(a).as_deref(),
+    );
+    let cap_ms_b = extract_trusted_capture_epoch_ms(
+        &b.original_file_name,
+        asset_exif_capture_iso(b).as_deref(),
+    );
+    let same_sec_capture_and_near_dims = match (cap_ms_a, cap_ms_b, dims_a, dims_b) {
+        (Some(ms_a), Some(ms_b), Some((wa, ha)), Some((wb, hb))) => {
+            (ms_a - ms_b).abs() <= 1_000
+                && (wa, ha) != (wb, hb)
+                && wa.abs_diff(wb) <= 2
+                && ha.abs_diff(hb) <= 2
         }
         _ => false,
     };
@@ -100,9 +123,51 @@ fn build_duplicate_pair_context(
     DuplicatePairContext {
         same_unique_stem,
         same_subsec_exif_and_dims,
+        same_sec_exif_and_dims,
+        same_sec_capture_and_near_dims,
         domain_a,
         domain_b,
     }
+}
+
+fn detect_group_partial_edit_reason(
+    winner: &ImmichDuplicateAssetDto,
+    held_losers: &[&ImmichDuplicateAssetDto],
+    winner_kind: &str,
+    had_transient_hold: bool,
+    chunk_sigs: &HashMap<String, (Option<ImageSignature>, bool, bool)>,
+    hires_cache: &HashMap<String, HiresSig>,
+) -> Option<String> {
+    if winner_kind != "IMAGE" || held_losers.len() != 1 || had_transient_hold {
+        return None;
+    }
+    let loser = held_losers[0];
+    if normalized_asset_media_kind(loser) != "IMAGE"
+        || loser.is_offline
+        || asset_stack_id(loser).is_some()
+    {
+        return None;
+    }
+    // Resolve each asset's best available signature independently (matching `resolve_hires_outcome`)
+    // so mixed high-res sources (`chunk_sigs` high-res + `hires_cache`) are preserved.
+    let best_sig = |id: &str| -> Option<&ImageSignature> {
+        if let Some((Some(sig), true, _)) = chunk_sigs.get(id) {
+            return Some(sig);
+        }
+        if let Some(HiresSig::Ready(sig)) = hires_cache.get(id) {
+            return Some(sig);
+        }
+        chunk_sigs.get(id).and_then(|(s, _, _)| s.as_ref())
+    };
+    let sig_pair = match (best_sig(&winner.id), best_sig(&loser.id)) {
+        (Some(ws), Some(ls)) => Some((ws, ls)),
+        _ => None,
+    };
+    sig_pair.and_then(|(ws, ls)| {
+        let da = classify_content_domain(&winner.original_file_name, has_camera_exif(winner), ws);
+        let db = classify_content_domain(&loser.original_file_name, has_camera_exif(loser), ls);
+        detect_partial_edit_pair(ws, ls, da, db)
+    })
 }
 
 /// Resolves the 2nd-pass outcome for a pair from chunk signatures that are already high-res, or
@@ -1998,58 +2063,9 @@ async fn run_merge_immich_duplicates_core(
 
             if verified_losers.is_empty() && secondary_plans.is_empty() {
                 skipped_visual_groups += 1;
-                let partial_edit_reason = if winner_kind == "IMAGE"
-                    && initial_plan.losers.len() == 1
-                    && !had_transient_hold
-                {
-                    let loser = &initial_plan.losers[0];
-                    if normalized_asset_media_kind(loser) != "IMAGE"
-                        || loser.is_offline
-                        || asset_stack_id(loser).is_some()
-                    {
-                        None
-                    } else {
-                        let hi_pair = match (
-                            hires_cache.get(&initial_plan.winner.id),
-                            hires_cache.get(&loser.id),
-                        ) {
-                            (Some(HiresSig::Ready(hw)), Some(HiresSig::Ready(hl))) => {
-                                Some((hw, hl))
-                            }
-                            _ => None,
-                        };
-                        let sig_pair = hi_pair.or_else(|| {
-                            match (
-                                chunk_sigs
-                                    .get(&initial_plan.winner.id)
-                                    .and_then(|(s, _, _)| s.as_ref()),
-                                chunk_sigs.get(&loser.id).and_then(|(s, _, _)| s.as_ref()),
-                            ) {
-                                (Some(ws), Some(ls)) => Some((ws, ls)),
-                                _ => None,
-                            }
-                        });
-                        sig_pair.and_then(|(ws, ls)| {
-                            let da = classify_content_domain(
-                                &initial_plan.winner.original_file_name,
-                                has_camera_exif(&initial_plan.winner),
-                                ws,
-                            );
-                            let db = classify_content_domain(
-                                &loser.original_file_name,
-                                has_camera_exif(loser),
-                                ls,
-                            );
-                            detect_partial_edit_pair(ws, ls, da, db)
-                        })
-                    }
-                } else {
-                    None
-                };
-                let is_partial_edit = partial_edit_reason.is_some();
-                let classification = if winner_kind == "IMAGE" && !is_partial_edit {
-                    let loser_refs: Vec<&ImmichDuplicateAssetDto> =
-                        initial_plan.losers.iter().collect();
+                let loser_refs: Vec<&ImmichDuplicateAssetDto> =
+                    initial_plan.losers.iter().collect();
+                let mut classification = if winner_kind == "IMAGE" {
                     classify_group_stack_candidate(
                         &initial_plan.winner,
                         &loser_refs,
@@ -2059,6 +2075,23 @@ async fn run_merge_immich_duplicates_core(
                 } else {
                     StackClassification::default()
                 };
+                // Never flag genuine continuous-shooting bursts as partial edits.
+                let partial_edit_reason = if !classification.burst {
+                    detect_group_partial_edit_reason(
+                        &initial_plan.winner,
+                        &loser_refs,
+                        winner_kind,
+                        had_transient_hold,
+                        &chunk_sigs,
+                        &hires_cache,
+                    )
+                } else {
+                    None
+                };
+                let is_partial_edit = partial_edit_reason.is_some();
+                if is_partial_edit {
+                    classification = StackClassification::default();
+                }
                 let summary_reason = if let Some(ref pe_msg) = partial_edit_reason {
                     pe_msg.clone()
                 } else if hold_reasons.is_empty() {
@@ -2251,7 +2284,7 @@ async fn run_merge_immich_duplicates_core(
 
             // Classify remaining held frames once; Dry-Run shows it as a predicted (post-merge)
             // candidate, execution applies it after the verified copies are trashed.
-            let partial_classification = if had_partial_hold
+            let mut partial_classification = if had_partial_hold
                 && winner_kind == "IMAGE"
                 && !remaining_held_losers.is_empty()
             {
@@ -2266,11 +2299,34 @@ async fn run_merge_immich_duplicates_core(
             } else {
                 StackClassification::default()
             };
+            let partial_edit_reason_ph = if had_partial_hold && !partial_classification.burst {
+                let rem_refs: Vec<&ImmichDuplicateAssetDto> =
+                    remaining_held_losers.iter().collect();
+                detect_group_partial_edit_reason(
+                    &plan.winner,
+                    &rem_refs,
+                    winner_kind,
+                    had_transient_hold,
+                    &chunk_sigs,
+                    &hires_cache,
+                )
+            } else {
+                None
+            };
+            let is_partial_edit_ph = partial_edit_reason_ph.is_some();
+            if is_partial_edit_ph {
+                partial_classification = StackClassification::default();
+            }
 
             if dry_run {
                 merged_groups += 1;
                 trashed_assets += total_verified_count as u64;
-                let entry_reason = if had_partial_hold {
+                let entry_reason = if let Some(ref pe_msg) = partial_edit_reason_ph {
+                    format!(
+                        "일부 중복본({})은 검증 통과, 나머지 수동 검토 필요: {}",
+                        total_verified_count, pe_msg
+                    )
+                } else if had_partial_hold {
                     format!(
                         "일부 중복본({})은 검증 통과, 나머지 보류: {}",
                         total_verified_count,
@@ -2300,8 +2356,8 @@ async fn run_merge_immich_duplicates_core(
                     similar_scene_candidate: false,
                     stack_reject_reason: None,
                     partial_stack_hint: None,
-                    partial_edit_candidate: false,
-                    partial_edit_reason: None,
+                    partial_edit_candidate: is_partial_edit_ph,
+                    partial_edit_reason: partial_edit_reason_ph,
                     fingerprint: None,
                 });
                 if let Some(last) = report_entries.last_mut() {
@@ -2572,13 +2628,13 @@ async fn run_merge_immich_duplicates_core(
                 .filter(|l| !l.trashed)
                 .map(|l| l.reason.clone())
                 .collect();
-            let final_classification =
+            let (mut final_classification, final_pe_reason) =
                 if effective_partial && actually_trashed_count < total_verified_count {
                     let surviving: Vec<&ImmichDuplicateAssetDto> = all_initial_losers
                         .iter()
                         .filter(|l| !trashed_loser_set.contains(&l.id))
                         .collect();
-                    if winner_kind == "IMAGE" && !surviving.is_empty() {
+                    let cls = if winner_kind == "IMAGE" && !surviving.is_empty() {
                         classify_group_stack_candidate(
                             &plan.winner,
                             &surviving,
@@ -2587,11 +2643,33 @@ async fn run_merge_immich_duplicates_core(
                         )
                     } else {
                         StackClassification::default()
-                    }
+                    };
+                    let pe = if !cls.burst {
+                        detect_group_partial_edit_reason(
+                            &plan.winner,
+                            &surviving,
+                            winner_kind,
+                            had_transient_hold,
+                            &chunk_sigs,
+                            &hires_cache,
+                        )
+                    } else {
+                        None
+                    };
+                    (cls, pe)
                 } else {
-                    partial_classification
+                    (partial_classification, partial_edit_reason_ph)
                 };
-            let done_reason = if effective_partial {
+            let is_final_partial_edit = final_pe_reason.is_some();
+            if is_final_partial_edit {
+                final_classification = StackClassification::default();
+            }
+            let done_reason = if let Some(ref pe_msg) = final_pe_reason {
+                format!(
+                    "검증 통과 {}건 휴지통 이동 완료 (잔여 수동 검토 필요: {})",
+                    actually_trashed_count, pe_msg
+                )
+            } else if effective_partial {
                 format!(
                     "검증 통과 {}건 휴지통 이동 완료 (잔여 보류 항목 검토 필요: {})",
                     actually_trashed_count,
@@ -2599,6 +2677,11 @@ async fn run_merge_immich_duplicates_core(
                 )
             } else {
                 format!("중복 {}건 휴지통 이동 완료", actually_trashed_count)
+            };
+            let final_verdict = if effective_partial {
+                DuplicateMergeVerdict::PartialHold
+            } else {
+                DuplicateMergeVerdict::ReadyToMerge
             };
             let entry_resolution = if effective_partial {
                 DuplicateMergeResolution::PartiallyMerged
@@ -2618,7 +2701,7 @@ async fn run_merge_immich_duplicates_core(
                 duplicate_id: plan.duplicate_id.clone(),
                 winner: winner_summary,
                 losers: loser_reports,
-                verdict,
+                verdict: final_verdict,
                 resolution: entry_resolution,
                 absorbed_summary: absorbed_summary.clone(),
                 reason: done_reason,
@@ -2631,8 +2714,8 @@ async fn run_merge_immich_duplicates_core(
                 similar_scene_candidate: false,
                 stack_reject_reason: None,
                 partial_stack_hint: None,
-                partial_edit_candidate: false,
-                partial_edit_reason: None,
+                partial_edit_candidate: is_final_partial_edit,
+                partial_edit_reason: final_pe_reason,
                 fingerprint: None,
             };
             final_classification.apply_to(&mut done_entry);
@@ -2757,7 +2840,9 @@ pub async fn run_stack_immich_bursts_with_limit(
         let candidate =
             in_mem.or_else(|| load_duplicate_merge_report(&config.duplicate_merge_report_path()));
         candidate.filter(|r| {
-            normalize_immich_url_key(&r.immich_url) == normalize_immich_url_key(&config.immich_url)
+            r.policy_version == DUPLICATE_MERGE_POLICY_VERSION
+                && normalize_immich_url_key(&r.immich_url)
+                    == normalize_immich_url_key(&config.immich_url)
                 && r.summary.pending_burst_groups > 0
         })
     } else {
@@ -4067,12 +4152,16 @@ mod tests {
         let same_stem_ctx = DuplicatePairContext {
             same_unique_stem: true,
             same_subsec_exif_and_dims: false,
+            same_sec_exif_and_dims: false,
+            same_sec_capture_and_near_dims: false,
             domain_a: crate::visual::ContentDomain::NaturalPhoto,
             domain_b: crate::visual::ContentDomain::NaturalPhoto,
         };
         let distinct_ctx = DuplicatePairContext {
             same_unique_stem: false,
             same_subsec_exif_and_dims: false,
+            same_sec_exif_and_dims: false,
+            same_sec_capture_and_near_dims: false,
             domain_a: crate::visual::ContentDomain::GraphicOrDocument,
             domain_b: crate::visual::ContentDomain::GraphicOrDocument,
         };
@@ -4518,6 +4607,8 @@ mod tests {
                     DuplicatePairContext {
                         same_unique_stem: true,
                         same_subsec_exif_and_dims: false,
+                        same_sec_exif_and_dims: false,
+                        same_sec_capture_and_near_dims: false,
                         domain_a: crate::visual::ContentDomain::NaturalPhoto,
                         domain_b: crate::visual::ContentDomain::NaturalPhoto,
                     },
@@ -4618,5 +4709,203 @@ mod tests {
             pref_ids.contains(&"pw-l1".to_string()) && pref_ids.contains(&"pw-l2".to_string()),
             "cross-pair (pw-l1, pw-l2) must be prefetched even though pw-l1 passed 1st-pass against pw-win: {pref_ids:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_policy_v6_burst_precedence_and_partial_hold_partial_edit() {
+        use image::{ImageFormat, Rgb, RgbImage};
+        use serde_json::json;
+        use std::io::Cursor;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = CheckpointDB::connect(":memory:").await.unwrap();
+        let cfg = AppConfig {
+            db_path: tmp.path().join("v6.db").to_str().unwrap().to_string(),
+            immich_url: server.uri(),
+            immich_api_key: "k".to_string(),
+            enable_immich_db_rename: false,
+            rate_limit_rps: 200.0,
+            ..Default::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+
+        let make_nat = |w: u32, h: u32| {
+            let mut img = RgbImage::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let fx = x as f32 / w as f32;
+                    let fy = y as f32 / h as f32;
+                    let r =
+                        ((fx * 180.0 + (fy * 12.0).sin() * 35.0 + 35.0).clamp(0.0, 255.0)) as u8;
+                    let g =
+                        ((fy * 180.0 + (fx * 10.0).cos() * 35.0 + 35.0).clamp(0.0, 255.0)) as u8;
+                    let b = (((fx + fy) * 90.0 + ((fx * fy) * 20.0).sin() * 40.0 + 40.0)
+                        .clamp(0.0, 255.0)) as u8;
+                    img.put_pixel(x, y, Rgb([r, g, b]));
+                }
+            }
+            img
+        };
+        let encode_png = |img: &RgbImage| {
+            let mut buf = Vec::new();
+            img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+                .unwrap();
+            buf
+        };
+
+        let nat_a = make_nat(240, 180);
+        // Burst frame: 0.4s apart with localized subject change on static background
+        let mut nat_burst = nat_a.clone();
+        for y in 72..108 {
+            for x in 100..136 {
+                nat_burst.put_pixel(x, y, Rgb([240, 235, 225]));
+            }
+        }
+        // Small-area masked PNG export of a HEIC photo (pm >= 0.04, p98 <= 0.015)
+        let mut nat_masked = nat_a.clone();
+        for y in 84..94 {
+            for x in 110..120 {
+                nat_masked.put_pixel(x, y, Rgb([250, 250, 250]));
+            }
+        }
+
+        let bytes_a = encode_png(&nat_a);
+        let bytes_burst = encode_png(&nat_burst);
+        let bytes_masked = encode_png(&nat_masked);
+
+        let duplicates_payload = json!([
+            {
+                "duplicateId": "dup-v6-burst-pe",
+                "assets": [
+                    { "id": "bp-w", "originalFileName": "P20210413_020829941_A.JPG", "type": "IMAGE",
+                      "exifInfo": { "make": "Apple", "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 900000, "dateTimeOriginal": "2021-04-13T02:08:29.941Z" } },
+                    { "id": "bp-l", "originalFileName": "P20210413_020829523_B.JPG", "type": "IMAGE",
+                      "exifInfo": { "make": "Apple", "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 850000, "dateTimeOriginal": "2021-04-13T02:08:29.523Z" } }
+                ]
+            },
+            {
+                "duplicateId": "dup-v6-ph-mask",
+                "assets": [
+                    { "id": "pm-heic", "originalFileName": "IMG_6835.HEIC", "type": "IMAGE",
+                      "exifInfo": { "make": "Apple", "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 2000000, "dateTimeOriginal": "2022-07-03T08:49:57Z" } },
+                    { "id": "pm-png", "originalFileName": "IMG_6859.PNG", "type": "IMAGE",
+                      "exifInfo": { "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 1500000, "dateTimeOriginal": "2022-07-06T03:39:16Z" } },
+                    { "id": "pm-jpg", "originalFileName": "IMG_6859.jpg", "type": "IMAGE",
+                      "exifInfo": { "exifImageWidth": 240, "exifImageHeight": 180, "fileSizeInByte": 800000, "dateTimeOriginal": "2022-07-06T03:39:16Z" } }
+                ]
+            }
+        ]);
+
+        Mock::given(method("GET"))
+            .and(path("/api/duplicates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(duplicates_payload))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/albums"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        for (aid, body) in [
+            ("bp-w", &bytes_a),
+            ("bp-l", &bytes_burst),
+            ("pm-heic", &bytes_a),
+            ("pm-png", &bytes_masked),
+            ("pm-jpg", &bytes_masked),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/assets/{aid}/thumbnail")))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body.clone(), "image/png"))
+                .mount(&server)
+                .await;
+        }
+
+        Mock::given(method("DELETE"))
+            .and(path("/api/assets"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1) // pm-jpg ONLY
+            .mount(&server)
+            .await;
+
+        run_merge_immich_duplicates(state.clone(), cfg.clone(), true)
+            .await
+            .unwrap();
+        {
+            let rep = state.duplicate_merge_report.read().await.clone().unwrap();
+            assert_eq!(rep.policy_version, 6);
+            assert_eq!(rep.summary.partial_edit_groups, 1);
+
+            let bp = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-v6-burst-pe")
+                .unwrap();
+            assert!(bp.burst_candidate, "0.4s burst must be classified as burst");
+            assert!(
+                !bp.partial_edit_candidate,
+                "0.4s burst must NOT be flagged as partial_edit"
+            );
+
+            let pm = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-v6-ph-mask")
+                .unwrap();
+            assert_eq!(pm.verdict, DuplicateMergeVerdict::PartialHold);
+            assert!(
+                pm.partial_edit_candidate,
+                "PartialHold with 1 surviving small-area masked PNG must be flagged as partial_edit"
+            );
+            assert!(!pm.burst_candidate && !pm.similar_scene_candidate);
+            assert!(
+                pm.losers
+                    .iter()
+                    .find(|l| l.asset.id == "pm-jpg")
+                    .unwrap()
+                    .verified
+            );
+            assert!(
+                !pm.losers
+                    .iter()
+                    .find(|l| l.asset.id == "pm-png")
+                    .unwrap()
+                    .verified
+            );
+        }
+
+        // Execution mode: trash pm-jpg only, retain pm-heic/pm-png as PartialHold + partial_edit
+        run_merge_immich_duplicates(state.clone(), cfg, false)
+            .await
+            .unwrap();
+        {
+            let rep = state.duplicate_merge_report.read().await.clone().unwrap();
+            assert_eq!(rep.summary.partial_edit_groups, 1);
+            let pm = rep
+                .entries
+                .iter()
+                .find(|e| e.duplicate_id == "dup-v6-ph-mask")
+                .unwrap();
+            assert_eq!(pm.verdict, DuplicateMergeVerdict::PartialHold);
+            assert_eq!(pm.resolution, DuplicateMergeResolution::PartiallyMerged);
+            assert!(pm.partial_edit_candidate);
+            assert!(!pm.burst_candidate && !pm.similar_scene_candidate);
+            assert!(
+                pm.losers
+                    .iter()
+                    .find(|l| l.asset.id == "pm-jpg")
+                    .unwrap()
+                    .trashed
+            );
+            assert!(
+                !pm.losers
+                    .iter()
+                    .find(|l| l.asset.id == "pm-png")
+                    .unwrap()
+                    .trashed
+            );
+        }
     }
 }

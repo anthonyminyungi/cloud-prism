@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 /// Bump whenever verification or stack-candidate classification rules change so stale holds are
 /// never carried over into an execution run.
-pub const DUPLICATE_MERGE_POLICY_VERSION: u32 = 5;
+pub const DUPLICATE_MERGE_POLICY_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,8 +118,8 @@ pub struct DuplicateMergeGroupEntry {
     /// stacking on its own. Informational only; stacking still requires the whole group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial_stack_hint: Option<String>,
-    /// True when a `NaturalPhoto` pair matches globally with 1–3 localized edits/occlusions;
-    /// kept in manual review (`HeldBack`, never auto-merged or auto-stacked).
+    /// True when a pair (at least one `NaturalPhoto`) matches globally with 1–3 localized edits or
+    /// occlusions; kept in manual review (`HeldBack` or `PartialHold`, never auto-merged or stacked).
     #[serde(default)]
     pub partial_edit_candidate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
