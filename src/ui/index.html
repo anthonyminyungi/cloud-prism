@@ -301,12 +301,12 @@
                 <div class="tool-card-header">
                   <div class="tool-card-title-wrap">
                     <span class="tool-card-title">휴지통 중복 패자 역검증 및 안전 영구 삭제</span>
-                    <span class="role-tag">이미지 자동 대상 · 동영상 수동 검토</span>
+                    <span class="role-tag">사진·동영상 정밀 역검증</span>
                   </div>
                 </div>
                 <div class="tool-card-body">
                   <p class="tool-summary">
-                    Immich 휴지통의 사진(<span class="mono">IMAGE</span>)이 활성 사진첩에 동등 이상 화질로 안전하게 존재하는지 역검증한 뒤, <strong>중복 확인됨</strong> 항목만 선별 영구 삭제합니다.
+                    Immich 휴지통의 사진(<span class="mono">IMAGE</span>)과 동영상(<span class="mono">VIDEO</span>)이 활성 라이브러리에 동등 이상 화질·재생시간으로 안전하게 존재하는지 역검증한 뒤, <strong>중복 확인됨</strong> 항목만 선별 영구 삭제합니다.
                   </p>
                   <div class="tool-actions">
                     <button id="btnAuditTrashDryRun" class="btn" onclick="startRepairJob('audit_immich_trash', true)">1. 역검증 스캔 (Dry-run)</button>
@@ -317,7 +317,7 @@
                   <details class="detail-disclosure">
                     <summary>엄격 시각 기준 및 복원 안내 보기</summary>
                     <div class="detail-disclosure-body">
-                      중복 병합으로 휴지통에 이동된 패자 사진에 대해 활성 사진첩(타임라인+보관함)에 동등 이상 화질의 동일 원본이 살아 있는지 <strong>0-시프트 8×8 패치 · 상위 2% 미세 변화 · 2차 고해상도 프리뷰 · 연사 메타데이터 가드</strong>로 역검증합니다. 자동 일괄 삭제는 <strong>중복 확인됨</strong> 이미지만 대상으로 하며 동영상(<span class="mono">VIDEO</span>)은 제외됩니다. 단독 삭제본을 포함한 모든 항목은 <strong>[비교 리포트 열기]</strong>에서 좌우 비교 후 직접 영구 삭제하거나 사진첩으로 복원할 수 있습니다.
+                      사진은 스마트병합(Policy v7)과 동일한 <strong>고급 시각 검증기 · PNG/극단 비율 프리뷰 우선 비교 · 0-시프트 8×8 패치 · 2차 고해상도 프리뷰(재시도 1회) · 연사 메타데이터 가드</strong>로 역검증합니다. 동영상은 <strong>SHA-1 체크섬 완전 일치 · 재생시간/해상도/용량 역전 방지 · 활성 라이브포토 연결 영상 보호 · 2차 고해상도 키프레임 프리뷰</strong>로 검증합니다. 단독 삭제본을 포함한 모든 항목은 <strong>[비교 리포트 열기]</strong>에서 좌우 비교 후 직접 영구 삭제하거나 사진첩으로 복원할 수 있습니다.
                     </div>
                   </details>
                 </div>

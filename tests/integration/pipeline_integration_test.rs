@@ -2972,10 +2972,10 @@ async fn test_audit_immich_trash_archive_matching_reverify_guard_and_video_exclu
                         "exifInfo": { "exifImageWidth": 1600, "exifImageHeight": 1200, "fileSizeInByte": 500000, "dateTimeOriginal": "2025-05-04T10:00:00Z" }
                     },
                     {
-                        "id": "trashed-video-skip",
-                        "originalFileName": "CLIP_0001.MOV",
+                        "id": "trashed-audio-skip",
+                        "originalFileName": "MEMO_0001.m4a",
                         "isTrashed": true,
-                        "type": "VIDEO"
+                        "type": "AUDIO"
                     }
                 ],
                 "nextPage": null
@@ -3263,19 +3263,25 @@ async fn test_audit_immich_trash_stop_during_reverify_skips_destructive_delete()
                 trashed: TrashAuditAssetSummary {
                     id: "t-stop-1".to_string(),
                     original_file_name: "IMG_1.jpg".to_string(),
+                    media_kind: "IMAGE".to_string(),
                     width: Some(1000),
                     height: Some(1000),
                     file_size: Some(100_000),
                     capture_time: None,
+                    duration_secs: None,
+                    live_photo_video_id: None,
                     duplicate_id: None,
                 },
                 matched: Some(TrashAuditAssetSummary {
                     id: "m-stop-1".to_string(),
                     original_file_name: "IMG_1.heic".to_string(),
+                    media_kind: "IMAGE".to_string(),
                     width: Some(1000),
                     height: Some(1000),
                     file_size: Some(120_000),
                     capture_time: None,
+                    duration_secs: None,
+                    live_photo_video_id: None,
                     duplicate_id: None,
                 }),
                 verdict: TrashAuditVerdict::SafeDuplicate,
@@ -3293,19 +3299,25 @@ async fn test_audit_immich_trash_stop_during_reverify_skips_destructive_delete()
                 trashed: TrashAuditAssetSummary {
                     id: "t-stop-2".to_string(),
                     original_file_name: "IMG_2.jpg".to_string(),
+                    media_kind: "IMAGE".to_string(),
                     width: Some(1000),
                     height: Some(1000),
                     file_size: Some(100_000),
                     capture_time: None,
+                    duration_secs: None,
+                    live_photo_video_id: None,
                     duplicate_id: None,
                 },
                 matched: Some(TrashAuditAssetSummary {
                     id: "m-stop-2".to_string(),
                     original_file_name: "IMG_2.heic".to_string(),
+                    media_kind: "IMAGE".to_string(),
                     width: Some(1000),
                     height: Some(1000),
                     file_size: Some(120_000),
                     capture_time: None,
+                    duration_secs: None,
+                    live_photo_video_id: None,
                     duplicate_id: None,
                 }),
                 verdict: TrashAuditVerdict::SafeDuplicate,
@@ -5175,19 +5187,25 @@ async fn test_preview_transient_500_fails_closed_positive_preview_passes_and_leg
             trashed: TrashAuditAssetSummary {
                 id: "stale-burst-id".to_string(),
                 original_file_name: "IMG_0001.jpg".to_string(),
+                media_kind: "IMAGE".to_string(),
                 width: Some(1000),
                 height: Some(1000),
                 file_size: Some(100_000),
                 capture_time: None,
+                duration_secs: None,
+                live_photo_video_id: None,
                 duplicate_id: None,
             },
             matched: Some(TrashAuditAssetSummary {
                 id: "stale-match-id".to_string(),
                 original_file_name: "IMG_0002.jpg".to_string(),
+                media_kind: "IMAGE".to_string(),
                 width: Some(1000),
                 height: Some(1000),
                 file_size: Some(100_000),
                 capture_time: None,
+                duration_secs: None,
+                live_photo_video_id: None,
                 duplicate_id: None,
             }),
             verdict: TrashAuditVerdict::SafeDuplicate,
@@ -7871,19 +7889,25 @@ async fn test_audit_immich_trash_execute_holds_when_matched_goes_offline_on_live
             trashed: TrashAuditAssetSummary {
                 id: "t-live-offline".to_string(),
                 original_file_name: "IMG_7777.jpg".to_string(),
+                media_kind: "IMAGE".to_string(),
                 width: Some(4032),
                 height: Some(3024),
                 file_size: Some(2_000_000),
                 capture_time: None,
+                duration_secs: None,
+                live_photo_video_id: None,
                 duplicate_id: None,
             },
             matched: Some(TrashAuditAssetSummary {
                 id: "a-went-offline".to_string(),
                 original_file_name: "IMG_7777.heic".to_string(),
+                media_kind: "IMAGE".to_string(),
                 width: Some(4032),
                 height: Some(3024),
                 file_size: Some(2_500_000),
                 capture_time: None,
+                duration_secs: None,
+                live_photo_video_id: None,
                 duplicate_id: None,
             }),
             verdict: TrashAuditVerdict::SafeDuplicate,
@@ -8148,4 +8172,890 @@ async fn test_audit_immich_trash_large_duplicate_group_does_not_starve_stem_or_s
         report.entries[0].matched.as_ref().map(|m| m.id.as_str()),
         Some("a-real-stem")
     );
+}
+
+#[tokio::test]
+async fn test_audit_immich_trash_video_verification_checksum_live_photo_and_regression_guards() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use mybox_immich_sync::trash_audit::{
+        run_audit_immich_trash_with_limit, TrashAuditResolution, TrashAuditVerdict,
+    };
+    use std::io::Cursor;
+    use wiremock::matchers::{body_json, body_partial_json, query_param};
+
+    fn make_frame(seed: u8, w: u32, h: u32) -> Vec<u8> {
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w.max(1) as f32;
+                let fy = y as f32 / h.max(1) as f32;
+                let px = if seed == 1 {
+                    if fy < 0.45 {
+                        Rgb([35, (120.0 + fx * 110.0) as u8, 225])
+                    } else if fx < 0.5 {
+                        Rgb([205, 55, 45])
+                    } else {
+                        Rgb([45, 165, 65])
+                    }
+                } else {
+                    let stripe = if ((x / 12) + (y / 12)) % 2 == 0 { 230 } else { 25 };
+                    Rgb([stripe, 30, 255 - stripe])
+                };
+                img.put_pixel(x, y, px);
+            }
+        }
+        let mut cur = Cursor::new(Vec::new());
+        img.write_to(&mut cur, ImageFormat::Png).unwrap();
+        cur.into_inner()
+    }
+
+    let frame1 = make_frame(1, 160, 120);
+    let frame2 = make_frame(2, 160, 120);
+    let mock_server = MockServer::start().await;
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("trash_video_audit.db");
+
+    let ck_same = "0123456789abcdef0123456789abcdef01234567";
+    let ck_lp = "fedcba9876543210fedcba9876543210fedcba98";
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "withDeleted": true,
+            "visibility": "archive"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "withDeleted": true })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "v-trashed-checksum",
+                        "originalFileName": "CLIP_1001_dup.mp4",
+                        "isTrashed": true,
+                        "type": "VIDEO",
+                        "checksum": ck_same,
+                        "duration": "0:00:15.000",
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 12000000 }
+                    },
+                    {
+                        "id": "v-trashed-visual",
+                        "originalFileName": "CLIP_2002.mp4",
+                        "isTrashed": true,
+                        "type": "VIDEO",
+                        "checksum": "1111111111111111111111111111111111111111",
+                        "duplicateId": "dup-vid-visual",
+                        "duration": "0:00:20.000",
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 14000000 }
+                    },
+                    {
+                        "id": "v-trashed-longer",
+                        "originalFileName": "CLIP_3003.mp4",
+                        "isTrashed": true,
+                        "type": "VIDEO",
+                        "duplicateId": "dup-vid-longer",
+                        "duration": "0:00:35.000",
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 25000000 }
+                    },
+                    {
+                        "id": "v-trashed-livephoto",
+                        "originalFileName": "IMG_4004.MOV",
+                        "isTrashed": true,
+                        "type": "VIDEO",
+                        "checksum": ck_lp,
+                        "duration": "0:00:03.000",
+                        "exifInfo": { "exifImageWidth": 1440, "exifImageHeight": 1920, "fileSizeInByte": 3000000 }
+                    },
+                    {
+                        "id": "v-trashed-solo",
+                        "originalFileName": "SOLO_5005.mp4",
+                        "isTrashed": true,
+                        "type": "VIDEO",
+                        "duration": "0:00:12.000",
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 8000000 }
+                    },
+                    {
+                        "id": "v-trashed-stacked-lp-solo",
+                        "originalFileName": "IMG_6006.MOV",
+                        "isTrashed": true,
+                        "type": "VIDEO",
+                        "duration": "0:00:03.000",
+                        "exifInfo": { "exifImageWidth": 1440, "exifImageHeight": 1920, "fileSizeInByte": 2500000 }
+                    },
+                    {
+                        "id": "t-trashed-review-lp-still",
+                        "originalFileName": "IMG_7007.HEIC",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "livePhotoVideoId": "v-trashed-companion-of-review",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2500000 }
+                    },
+                    {
+                        "id": "v-trashed-companion-of-review",
+                        "originalFileName": "IMG_7007.MOV",
+                        "isTrashed": true,
+                        "type": "VIDEO",
+                        "checksum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "duration": "0:00:03.000",
+                        "exifInfo": { "exifImageWidth": 1440, "exifImageHeight": 1920, "fileSizeInByte": 2600000 }
+                    },
+                    {
+                        "id": "v-trashed-preview-500",
+                        "originalFileName": "CLIP_8008.mp4",
+                        "isTrashed": true,
+                        "type": "VIDEO",
+                        "duplicateId": "dup-vid-p500",
+                        "duration": "0:00:18.000",
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 10000000 }
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // Active images include a Live Photo referencing `v-trashed-livephoto`
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "isTrashed": false,
+            "type": "IMAGE",
+            "visibility": "archive"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "isTrashed": false,
+            "type": "IMAGE",
+            "withStacked": true
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "active-livephoto-still",
+                        "originalFileName": "IMG_4004.HEIC",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "livePhotoVideoId": "v-trashed-livephoto"
+                    },
+                    {
+                        "id": "active-stacked-livephoto-still",
+                        "originalFileName": "IMG_6006.HEIC",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "stack": { "id": "stack-1", "assetCount": 2 },
+                        "livePhotoVideoId": "v-trashed-stacked-lp-solo"
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // Active videos
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "isTrashed": false,
+            "type": "VIDEO",
+            "visibility": "archive"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({
+            "isTrashed": false,
+            "type": "VIDEO"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "v-active-checksum",
+                        "originalFileName": "CLIP_1001.mp4",
+                        "isTrashed": false,
+                        "type": "VIDEO",
+                        "checksum": ck_same,
+                        "duration": "0:00:15.000",
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 12000000 }
+                    },
+                    {
+                        "id": "v-active-visual",
+                        "originalFileName": "CLIP_2002.mov",
+                        "isTrashed": false,
+                        "type": "VIDEO",
+                        "checksum": "2222222222222222222222222222222222222222",
+                        "duplicateId": "dup-vid-visual",
+                        "duration": "0:00:20.200",
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 15000000 }
+                    },
+                    {
+                        "id": "v-active-shorter",
+                        "originalFileName": "CLIP_3003.mp4",
+                        "isTrashed": false,
+                        "type": "VIDEO",
+                        "duplicateId": "dup-vid-longer",
+                        "duration": "0:00:33.500",
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 10000000 }
+                    },
+                    {
+                        "id": "v-active-lp-copy",
+                        "originalFileName": "IMG_4004_copy.MOV",
+                        "isTrashed": false,
+                        "type": "VIDEO",
+                        "checksum": ck_lp,
+                        "duration": "0:00:03.000",
+                        "exifInfo": { "exifImageWidth": 1440, "exifImageHeight": 1920, "fileSizeInByte": 3000000 }
+                    },
+                    {
+                        "id": "v-active-companion-copy",
+                        "originalFileName": "IMG_7007_copy.MOV",
+                        "isTrashed": false,
+                        "type": "VIDEO",
+                        "checksum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "duration": "0:00:03.000",
+                        "exifInfo": { "exifImageWidth": 1440, "exifImageHeight": 1920, "fileSizeInByte": 2600000 }
+                    },
+                    {
+                        "id": "v-active-preview-500",
+                        "originalFileName": "CLIP_8008.mp4",
+                        "isTrashed": false,
+                        "type": "VIDEO",
+                        "duplicateId": "dup-vid-p500",
+                        "duration": "0:00:18.000",
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 10000000 }
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/smart"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&mock_server)
+        .await;
+
+    for aid in [
+        "v-trashed-checksum",
+        "v-active-checksum",
+        "v-trashed-visual",
+        "v-active-visual",
+        "v-trashed-longer",
+        "v-active-shorter",
+        "v-trashed-livephoto",
+        "v-active-lp-copy",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "thumbnail"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(frame1.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "preview"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(frame1.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/assets/v-trashed-solo/thumbnail"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(frame2.clone(), "image/png"))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/t-trashed-review-lp-still/thumbnail"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(frame2, "image/png"))
+        .mount(&mock_server)
+        .await;
+    for aid in ["v-trashed-preview-500", "v-active-preview-500"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "thumbnail"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(frame1.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "preview"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&mock_server)
+            .await;
+    }
+
+    let db = CheckpointDB::connect(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "test-key".to_string(),
+        rate_limit_rps: 200.0,
+        max_retries: 0,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    let safe_found = run_audit_immich_trash_with_limit(state.clone(), cfg.clone(), true, None)
+        .await
+        .unwrap();
+    assert_eq!(safe_found, 2);
+
+    let rep = state.trash_audit_report.read().await.clone().unwrap();
+    assert_eq!(rep.summary.total_trashed_images, 1);
+    assert_eq!(rep.summary.total_trashed_videos, 8);
+    assert_eq!(rep.summary.safe_duplicate, 2);
+    assert_eq!(rep.summary.needs_review, 5);
+    assert_eq!(rep.summary.no_match, 2);
+
+    let find = |id: &str| rep.entries.iter().find(|e| e.trashed.id == id).unwrap();
+    assert_eq!(find("v-trashed-checksum").verdict, TrashAuditVerdict::SafeDuplicate);
+    assert_eq!(find("v-trashed-checksum").match_source.as_deref(), Some("checksum"));
+    assert_eq!(find("v-trashed-visual").verdict, TrashAuditVerdict::SafeDuplicate);
+    assert!(find("v-trashed-visual").reason.contains("고해상도 프리뷰 정밀 검증 통과"));
+    assert_eq!(find("v-trashed-longer").verdict, TrashAuditVerdict::NeedsReview);
+    assert!(find("v-trashed-longer").reason.contains("재생시간 역전"));
+    assert_eq!(find("v-trashed-livephoto").verdict, TrashAuditVerdict::NeedsReview);
+    assert!(find("v-trashed-livephoto").reason.contains("라이브포토"));
+    assert_eq!(find("v-trashed-stacked-lp-solo").verdict, TrashAuditVerdict::NeedsReview);
+    assert!(find("v-trashed-stacked-lp-solo").reason.contains("라이브포토"));
+    assert!(find("v-trashed-stacked-lp-solo").matched.is_none());
+    assert_eq!(find("v-trashed-companion-of-review").verdict, TrashAuditVerdict::NeedsReview);
+    assert!(find("v-trashed-companion-of-review").reason.contains("라이브포토"));
+    assert_eq!(find("v-trashed-preview-500").verdict, TrashAuditVerdict::NeedsReview);
+    assert!(find("v-trashed-preview-500").reason.contains("고해상도 프리뷰"));
+    assert_eq!(find("v-trashed-solo").verdict, TrashAuditVerdict::NoMatch);
+
+    // Execute mode deletes ONLY `v-trashed-checksum` and `v-trashed-visual`
+    for (id, is_trashed) in [
+        ("v-trashed-checksum", true),
+        ("v-active-checksum", false),
+        ("v-trashed-visual", true),
+        ("v-active-visual", false),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}", id)))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "id": id, "isTrashed": is_trashed })),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+    }
+
+    Mock::given(method("DELETE"))
+        .and(path("/api/assets"))
+        .and(body_json(json!({
+            "ids": ["v-trashed-checksum", "v-trashed-visual"],
+            "force": true
+        })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let deleted = run_audit_immich_trash_with_limit(state.clone(), cfg, false, None)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 2);
+
+    let after = state.trash_audit_report.read().await.clone().unwrap();
+    assert_eq!(after.summary.deleted_count, 2);
+    assert_eq!(
+        after.entries.iter().find(|e| e.trashed.id == "v-trashed-livephoto").unwrap().resolution,
+        TrashAuditResolution::Pending
+    );
+}
+
+#[tokio::test]
+async fn test_audit_immich_trash_smart_merge_v7_image_parity_and_preview_retry() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use mybox_immich_sync::trash_audit::{run_audit_immich_trash_with_limit, TrashAuditVerdict};
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use wiremock::matchers::{body_partial_json, query_param};
+
+    fn make_natural_photo(w: u32, h: u32) -> RgbImage {
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w.max(1) as f32;
+                let fy = y as f32 / h.max(1) as f32;
+                let r = (30.0 + fx * 190.0 + ((y as f32 * 0.13).sin() * 20.0)).clamp(0.0, 255.0) as u8;
+                let g = (40.0 + fy * 170.0 + ((x as f32 * 0.11).cos() * 20.0)).clamp(0.0, 255.0) as u8;
+                let b = (180.0 - fx * 90.0 + (((x + y) as f32 * 0.07).sin() * 25.0)).clamp(0.0, 255.0) as u8;
+                img.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        img
+    }
+
+    fn encode_png(img: &RgbImage) -> Vec<u8> {
+        let mut cur = Cursor::new(Vec::new());
+        img.write_to(&mut cur, ImageFormat::Png).unwrap();
+        cur.into_inner()
+    }
+
+    let base = make_natural_photo(240, 180);
+    let rot90 = image::imageops::rotate90(&base);
+    let cropped = image::imageops::crop_imm(&base, 30, 0, 180, 180).to_image();
+
+    let base_png = encode_png(&base);
+    let rot_png = encode_png(&rot90);
+    let crop_png = encode_png(&cropped);
+
+    let mock_server = MockServer::start().await;
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("trash_v7_parity.db");
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "withDeleted": true, "visibility": "archive" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "withDeleted": true })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "t-rot",
+                        "originalFileName": "IMG_101.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-rot",
+                        "exifInfo": { "exifImageWidth": 3024, "exifImageHeight": 4032, "fileSizeInByte": 1500000, "make": "Apple", "dateTimeOriginal": "2025-06-01T10:00:00Z" }
+                    },
+                    {
+                        "id": "t-crop",
+                        "originalFileName": "IMG_202_crop.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-crop",
+                        "exifInfo": { "exifImageWidth": 3024, "exifImageHeight": 3024, "fileSizeInByte": 1400000, "make": "Apple", "dateTimeOriginal": "2025-06-02T10:00:00Z" }
+                    },
+                    {
+                        "id": "t-rev-full",
+                        "originalFileName": "IMG_303.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-rev",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2000000, "make": "Apple", "dateTimeOriginal": "2025-06-03T10:00:00Z" }
+                    },
+                    {
+                        "id": "t-png-first",
+                        "originalFileName": "SHOT_404.png",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-png",
+                        "exifInfo": { "exifImageWidth": 1080, "exifImageHeight": 2340, "fileSizeInByte": 500000 }
+                    },
+                    {
+                        "id": "t-retry-ok",
+                        "originalFileName": "IMG_505.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-retry",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1800000, "make": "Apple", "dateTimeOriginal": "2025-06-05T10:00:00Z" }
+                    },
+                    {
+                        "id": "t-404-no-retry",
+                        "originalFileName": "IMG_606.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-404",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 1800000, "make": "Apple", "dateTimeOriginal": "2025-06-06T10:00:00Z" }
+                    },
+                    {
+                        "id": "t-mix-jpg",
+                        "originalFileName": "MIX_707.jpg",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-mix",
+                        "exifInfo": { "exifImageWidth": 4000, "exifImageHeight": 3000, "fileSizeInByte": 1200000 }
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "isTrashed": false, "visibility": "archive" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // Active video search MUST NOT be called when zero trashed videos exist.
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "isTrashed": false, "type": "VIDEO" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "isTrashed": false })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "a-rot-orig",
+                        "originalFileName": "IMG_101.heic",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-rot",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2000000, "make": "Apple", "dateTimeOriginal": "2025-06-01T10:00:00Z" }
+                    },
+                    {
+                        "id": "a-crop-full",
+                        "originalFileName": "IMG_202.heic",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-crop",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2200000, "make": "Apple", "dateTimeOriginal": "2025-06-02T10:00:00Z" }
+                    },
+                    {
+                        "id": "a-rev-crop",
+                        "originalFileName": "IMG_303_crop.jpg",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-rev",
+                        "exifInfo": { "exifImageWidth": 3024, "exifImageHeight": 3024, "fileSizeInByte": 1400000, "make": "Apple", "dateTimeOriginal": "2025-06-03T10:00:00Z" }
+                    },
+                    {
+                        "id": "a-png-first",
+                        "originalFileName": "SHOT_404.png",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-png",
+                        "exifInfo": { "exifImageWidth": 1080, "exifImageHeight": 2340, "fileSizeInByte": 550000 }
+                    },
+                    {
+                        "id": "a-retry-ok",
+                        "originalFileName": "IMG_505.heic",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-retry",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2100000, "make": "Apple", "dateTimeOriginal": "2025-06-05T10:00:00Z" }
+                    },
+                    {
+                        "id": "a-404-no-retry",
+                        "originalFileName": "IMG_606.heic",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-404",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 2100000, "make": "Apple", "dateTimeOriginal": "2025-06-06T10:00:00Z" }
+                    },
+                    {
+                        "id": "a-mix-png",
+                        "originalFileName": "MIX_707.png",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-mix",
+                        "exifInfo": { "exifImageWidth": 4000, "exifImageHeight": 3000, "fileSizeInByte": 1500000 }
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/smart"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&mock_server)
+        .await;
+
+    // Rotation, crop, reverse-crop pairs
+    for (aid, body) in [
+        ("t-rot", rot_png.clone()),
+        ("a-rot-orig", base_png.clone()),
+        ("t-crop", crop_png.clone()),
+        ("a-crop-full", base_png.clone()),
+        ("t-rev-full", base_png.clone()),
+        ("a-rev-crop", crop_png.clone()),
+        ("t-retry-ok", base_png.clone()),
+        ("a-retry-ok", base_png.clone()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "thumbnail"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+        if aid != "t-retry-ok" {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/assets/{}/thumbnail", aid)))
+                .and(query_param("size", "preview"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body, "image/png"))
+                .mount(&mock_server)
+                .await;
+        }
+    }
+
+    // PNG / tall image: ONLY serve `size=preview` (thumbnail returns 500) to prove preview-first!
+    for aid in ["t-png-first", "a-png-first"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "preview"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(base_png.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "thumbnail"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+    }
+
+    // `t-retry-ok` preview returns 500 on 1st attempt, then 200 on retry
+    let retry_counter = Arc::new(AtomicUsize::new(0));
+    let retry_counter_clone = Arc::clone(&retry_counter);
+    let retry_png = base_png.clone();
+    Mock::given(method("GET"))
+        .and(path("/api/assets/t-retry-ok/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let n = retry_counter_clone.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(500)
+            } else {
+                ResponseTemplate::new(200).set_body_raw(retry_png.clone(), "image/png")
+            }
+        })
+        .expect(2)
+        .mount(&mock_server)
+        .await;
+
+    // `t-404-no-retry` preview returns 404 ONCE (must NOT be retried!)
+    Mock::given(method("GET"))
+        .and(path("/api/assets/t-404-no-retry/thumbnail"))
+        .and(query_param("size", "thumbnail"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(base_png.clone(), "image/png"))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/t-404-no-retry/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/a-404-no-retry/thumbnail"))
+        .and(query_param("size", "thumbnail"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(base_png.clone(), "image/png"))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/a-404-no-retry/thumbnail"))
+        .and(query_param("size", "preview"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(base_png.clone(), "image/png"))
+        .mount(&mock_server)
+        .await;
+
+    // Mixed JPG↔PNG pair: symmetric 1st-pass preview-first fetches `size=preview` for BOTH!
+    for aid in ["t-mix-jpg", "a-mix-png"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "preview"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(base_png.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "thumbnail"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+    }
+
+    let db = CheckpointDB::connect(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "test-key".to_string(),
+        rate_limit_rps: 200.0,
+        max_retries: 0,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    let safe_found = run_audit_immich_trash_with_limit(state.clone(), cfg, true, None)
+        .await
+        .unwrap();
+    assert_eq!(safe_found, 6);
+
+    let rep = state.trash_audit_report.read().await.clone().unwrap();
+    let find = |id: &str| rep.entries.iter().find(|e| e.trashed.id == id).unwrap();
+    assert_eq!(find("t-rot").verdict, TrashAuditVerdict::SafeDuplicate);
+    assert!(find("t-rot").reason.contains("회전 사본"));
+    assert_eq!(find("t-crop").verdict, TrashAuditVerdict::SafeDuplicate);
+    assert!(find("t-crop").reason.contains("크롭·테두리 잘림 사본"));
+    assert_ne!(find("t-rev-full").verdict, TrashAuditVerdict::SafeDuplicate);
+    assert_eq!(find("t-png-first").verdict, TrashAuditVerdict::SafeDuplicate);
+    assert_eq!(find("t-retry-ok").verdict, TrashAuditVerdict::SafeDuplicate);
+    assert!(find("t-retry-ok").reason.contains("고해상도 프리뷰 정밀 검증 통과"));
+    assert_eq!(find("t-404-no-retry").verdict, TrashAuditVerdict::SafeDuplicate);
+    assert_eq!(find("t-mix-jpg").verdict, TrashAuditVerdict::SafeDuplicate);
+}
+
+#[tokio::test]
+async fn test_single_restore_live_photo_downgrades_pending_companion_video() {
+    use mybox_immich_sync::trash_audit::{
+        execute_single_trash_action, TrashAuditAssetSummary, TrashAuditEntry, TrashAuditReport,
+        TrashAuditResolution, TrashAuditSummary, TrashAuditVerdict, TrashSingleAction,
+        TRASH_AUDIT_POLICY_VERSION,
+    };
+
+    let mock_server = MockServer::start().await;
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("restore_lp_guard.db");
+    let db = CheckpointDB::connect(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "test-key".to_string(),
+        rate_limit_rps: 200.0,
+        max_retries: 0,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    let mut report = TrashAuditReport {
+        generated_at: "2026-12-25T00:00:00Z".to_string(),
+        immich_url: cfg.immich_url.clone(),
+        policy_version: TRASH_AUDIT_POLICY_VERSION,
+        summary: TrashAuditSummary::default(),
+        entries: vec![
+            TrashAuditEntry {
+                trashed: TrashAuditAssetSummary {
+                    id: "lp-still".to_string(),
+                    original_file_name: "IMG_9001.HEIC".to_string(),
+                    media_kind: "IMAGE".to_string(),
+                    width: Some(4032),
+                    height: Some(3024),
+                    file_size: Some(2_000_000),
+                    capture_time: None,
+                    duration_secs: None,
+                    live_photo_video_id: Some("lp-mov".to_string()),
+                    duplicate_id: None,
+                },
+                matched: None,
+                verdict: TrashAuditVerdict::NeedsReview,
+                resolution: TrashAuditResolution::Pending,
+                match_source: None,
+                dhash_distance: None,
+                similarity_score: None,
+                chroma_mae: None,
+                max_patch_mae: None,
+                p98_luma_diff: None,
+                aspect_ratio_diff: None,
+                reason: "review".to_string(),
+            },
+            TrashAuditEntry {
+                trashed: TrashAuditAssetSummary {
+                    id: "lp-mov".to_string(),
+                    original_file_name: "IMG_9001.MOV".to_string(),
+                    media_kind: "VIDEO".to_string(),
+                    width: Some(1440),
+                    height: Some(1920),
+                    file_size: Some(3_000_000),
+                    capture_time: None,
+                    duration_secs: Some(3.0),
+                    live_photo_video_id: None,
+                    duplicate_id: None,
+                },
+                matched: Some(TrashAuditAssetSummary {
+                    id: "lp-mov-active".to_string(),
+                    original_file_name: "IMG_9001_copy.MOV".to_string(),
+                    media_kind: "VIDEO".to_string(),
+                    width: Some(1440),
+                    height: Some(1920),
+                    file_size: Some(3_000_000),
+                    capture_time: None,
+                    duration_secs: Some(3.0),
+                    live_photo_video_id: None,
+                    duplicate_id: None,
+                }),
+                verdict: TrashAuditVerdict::SafeDuplicate,
+                resolution: TrashAuditResolution::Pending,
+                match_source: Some("checksum".to_string()),
+                dhash_distance: None,
+                similarity_score: None,
+                chroma_mae: None,
+                max_patch_mae: None,
+                p98_luma_diff: None,
+                aspect_ratio_diff: None,
+                reason: "checksum".to_string(),
+            },
+        ],
+    };
+    report.recompute_summary();
+    *state.trash_audit_report.write().await = Some(report);
+
+    Mock::given(method("POST"))
+        .and(path("/api/trash/restore/assets"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "count": 1 })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let res = execute_single_trash_action(&state, "lp-still", TrashSingleAction::Restore)
+        .await
+        .unwrap();
+    assert_eq!(res.resolution, TrashAuditResolution::Restored);
+
+    let updated = state.trash_audit_report.read().await.clone().unwrap();
+    let mov = updated.entries.iter().find(|e| e.trashed.id == "lp-mov").unwrap();
+    assert_eq!(mov.verdict, TrashAuditVerdict::NeedsReview);
+    assert!(mov.reason.contains("라이브포토"));
+    assert_eq!(updated.summary.pending_safe_duplicate, 0);
 }

@@ -20,7 +20,7 @@
 
     function buildTrashAuditSummaryKey(genAt, summary) {
       if (!summary) return '';
-      return `${genAt || ''}|${summary.deleted_count}|${summary.restored_count}|${summary.pending_safe_duplicate}|${summary.needs_review}|${summary.no_match}|${summary.total_trashed_images}`;
+      return `${genAt || ''}|${summary.deleted_count}|${summary.restored_count}|${summary.pending_safe_duplicate}|${summary.needs_review}|${summary.no_match}|${summary.total_trashed_images}|${summary.total_trashed_videos || 0}`;
     }
 
     function formatAuditTimestamp(iso) {
@@ -42,6 +42,7 @@
     }
 
     function formatMatchSourceLabel(src) {
+      if (src === 'checksum') return 'SHA-1 체크섬 일치';
       if (src === 'duplicate_id') return 'Immich 중복ID';
       if (src === 'smart_search') return 'Smart Search(CLIP)';
       if (src === 'filename_stem') return '파일명 일치';
@@ -51,12 +52,15 @@
 
     function renderTrashAuditSummaryPills(s, clickable) {
       if (!s) return '';
-      const total = Number(s.total_trashed_images || 0).toLocaleString();
+      const totalImg = Number(s.total_trashed_images || 0);
+      const totalVid = Number(s.total_trashed_videos || 0);
+      const total = totalImg.toLocaleString();
+      const totalVidStr = totalVid.toLocaleString();
       const safe = Number(s.safe_duplicate || 0).toLocaleString();
       const pendingSafe = Number(s.pending_safe_duplicate || 0).toLocaleString();
       const needsReview = Number(s.needs_review || 0).toLocaleString();
       const noMatch = Number(s.no_match || 0).toLocaleString();
-      const skippedVideos = Number(s.skipped_videos || 0).toLocaleString();
+      const skippedOther = Number(s.skipped_videos || 0);
       const hits = Number(s.smart_search_hits || 0).toLocaleString();
       const fallback = Number(s.smart_search_fallback || 0).toLocaleString();
 
@@ -65,11 +69,11 @@
         : `<span class="audit-pill ${cls}">${escapeHtml(label)}</span>`;
 
       return `
-        ${pill('all', 'num', `스캔 사진 ${total}건`, '전체 비교 리포트 열기')}
+        ${pill('all', 'num', `스캔 사진 ${total}건 · 동영상 ${totalVidStr}건`, '전체 비교 리포트 열기')}
         ${pill('safe_duplicate', 'ok num', `중복 확인 ${safe}건 (대기 ${pendingSafe}건)`, '중복 확인됨 목록 열기')}
         ${pill('needs_review', 'warn num', `확인 필요 ${needsReview}건`, '확인 필요 목록 열기')}
         ${pill('no_match', 'muted num', `유사본 없음(단독) ${noMatch}건`, '유사본 없음 목록 열기')}
-        <span class="audit-pill muted num">동영상 제외 ${skippedVideos}건</span>
+        ${skippedOther > 0 ? `<span class="audit-pill muted num">기타 제외 ${skippedOther.toLocaleString()}건</span>` : ''}
         <span class="audit-pill muted num">CLIP 조회 ${hits}건 / 폴백 ${fallback}건</span>
         ${(s.deleted_count || 0) > 0 ? `<span class="audit-pill muted num">영구 삭제됨 ${Number(s.deleted_count).toLocaleString()}건</span>` : ''}
         ${(s.restored_count || 0) > 0 ? `<span class="audit-pill ok num">복원됨 ${Number(s.restored_count).toLocaleString()}건</span>` : ''}
@@ -114,7 +118,7 @@
       const btnOpen = document.getElementById('btnOpenTrashAuditModal');
       if (btnOpen) {
         if (summary) {
-          const total = Number(summary.total_trashed_images || 0).toLocaleString();
+          const total = (Number(summary.total_trashed_images || 0) + Number(summary.total_trashed_videos || 0)).toLocaleString();
           btnOpen.disabled = false;
           btnOpen.textContent = `비교 리포트 열기 (${total}건)`;
         } else {
@@ -339,8 +343,8 @@
       const sampleLimit = getSelectedSampleLimit();
       const scanScopeLabel = sampleLimit ? `최대 ${sampleLimit.toLocaleString()}건 샘플 역검증 스캔` : '전체 역검증 스캔';
       const msg = pendingSafe > 0
-        ? `역검증에서 '중복 확인됨'으로 판정된 휴지통 사진 ${pendingSafe.toLocaleString()}건에 대해 매칭 보관본 생존을 최종 재확인한 뒤 영구 삭제(force: true)합니다.\n('확인 필요', '유사본 없음', 동영상 항목은 자동 삭제에서 제외됩니다.)\n계속하시겠습니까?`
-        : `저장된 리포트가 없거나 대기 중인 '중복 확인됨' 항목이 없어 ${scanScopeLabel} 후 '중복 확인됨' 사진만 최종 생존 재확인을 거쳐 영구 삭제합니다.\n계속하시겠습니까?`;
+        ? `역검증에서 '중복 확인됨'으로 판정된 휴지통 항목(사진·동영상) ${pendingSafe.toLocaleString()}건에 대해 매칭 보관본 생존을 최종 재확인한 뒤 영구 삭제(force: true)합니다.\n('확인 필요', '유사본 없음' 항목은 자동 삭제에서 제외됩니다.)\n계속하시겠습니까?`
+        : `저장된 리포트가 없거나 대기 중인 '중복 확인됨' 항목이 없어 ${scanScopeLabel} 후 '중복 확인됨' 항목(사진·동영상)만 최종 생존 재확인을 거쳐 영구 삭제합니다.\n계속하시겠습니까?`;
       if (!window.confirm(msg)) return;
       // When confirmed against an existing report's pending safe duplicates, pass limit=null so the backend reuses the exact reviewed report
       startRepairJob('audit_immich_trash', false, pendingSafe > 0 ? null : undefined);
@@ -379,6 +383,10 @@
         `;
       }
       const dims = (asset.width && asset.height) ? `${asset.width}×${asset.height}` : '해상도 미상';
+      const dur = (asset.duration_secs !== null && asset.duration_secs !== undefined)
+        ? ` · ${Number(asset.duration_secs).toFixed(1)}초`
+        : '';
+      const kindLabel = asset.media_kind || 'IMAGE';
       const sz = formatFileSizeBytes(asset.file_size);
       const dt = asset.capture_time ? String(asset.capture_time).slice(0, 19).replace('T', ' ') : '-';
       const link = buildImmichPhotoLink(immichUrl, asset.id);
@@ -387,9 +395,9 @@
         <div class="audit-side">
           <img class="audit-thumb" loading="lazy" src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(asset.original_file_name)}" onerror="this.style.opacity='0.25'" />
           <div class="audit-meta">
-            <div class="audit-side-tag">${escapeHtml(title)}</div>
+            <div class="audit-side-tag">${escapeHtml(title)} (${escapeHtml(kindLabel)})</div>
             <div class="audit-filename mono">${escapeHtml(asset.original_file_name || asset.id)}</div>
-            <div class="num">${escapeHtml(dims)} · ${escapeHtml(sz)}</div>
+            <div class="num">${escapeHtml(dims)} · ${escapeHtml(sz)}${escapeHtml(dur)}</div>
             <div class="num">${escapeHtml(dt)}</div>
             ${link ? `<div style="margin-top:3px;"><a href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer" class="link-btn">Immich에서 보기</a></div>` : ''}
           </div>
@@ -531,17 +539,24 @@
           `;
         }
 
+        const isVideo = entry.trashed && entry.trashed.media_kind === 'VIDEO';
+        const leftTitle = isVideo ? '휴지통 동영상 (좌)' : '휴지통 사진 (좌)';
+        const rightTitle = isVideo ? '보관본 동영상 (우)' : '사진첩 보관본 (우)';
+        const emptyRightText = isVideo
+          ? '유사한 보관본 없음 — 직접 삭제한 단독 동영상일 수 있음'
+          : '유사한 보관본 없음 — 직접 삭제한 단독 사진일 수 있음';
+
         return `
           <div class="audit-card">
             <div class="audit-grid">
-              ${renderAuditAssetSide('휴지통 사진 (좌)', entry.trashed, immichUrl, '')}
+              ${renderAuditAssetSide(leftTitle, entry.trashed, immichUrl, '')}
               <div class="audit-center">
                 <div><span class="audit-pill ${verdictClass}">${escapeHtml(verdictLabel)}</span></div>
                 <div class="audit-metrics num">${escapeHtml(metricParts.join(' · ') || '시각 지표 없음')}</div>
                 <div class="audit-metrics">탐색 경로: ${escapeHtml(sourceLabel)}</div>
                 <div class="audit-reason">${escapeHtml(entry.reason || '')}</div>
               </div>
-              ${renderAuditAssetSide('사진첩 보관본 (우)', entry.matched, immichUrl, '유사한 보관본 없음 — 직접 삭제한 단독 사진일 수 있음')}
+              ${renderAuditAssetSide(rightTitle, entry.matched, immichUrl, emptyRightText)}
             </div>
             <div class="audit-actions">
               ${actionHtml}
@@ -564,7 +579,7 @@
     async function executeTrashSingleAction(assetId, action, _btnEl) {
       if (!assetId) return;
       if (action === 'delete') {
-        const ok = window.confirm('이 휴지통 사진을 Immich에서 영구 삭제(force: true)합니다. 복구할 수 없습니다. 계속하시겠습니까?');
+        const ok = window.confirm('이 휴지통 항목을 Immich에서 영구 삭제(force: true)합니다. 복구할 수 없습니다. 계속하시겠습니까?');
         if (!ok) return;
       }
       setTrashAuditAssetButtonsBusy(assetId, true);

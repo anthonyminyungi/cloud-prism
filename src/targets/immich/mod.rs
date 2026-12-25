@@ -849,26 +849,69 @@ impl ImmichTarget {
         size: u32,
         visibility: Option<&str>,
     ) -> Result<(Vec<ImmichDuplicateAssetDto>, Option<u32>)> {
+        self.search_active_assets_page(page, size, "IMAGE", visibility)
+            .await
+    }
+
+    pub async fn search_active_videos_page(
+        &self,
+        page: u32,
+        size: u32,
+        visibility: Option<&str>,
+    ) -> Result<(Vec<ImmichDuplicateAssetDto>, Option<u32>)> {
+        self.search_active_assets_page(page, size, "VIDEO", visibility)
+            .await
+    }
+
+    async fn search_active_assets_page(
+        &self,
+        page: u32,
+        size: u32,
+        media_type: &str,
+        visibility: Option<&str>,
+    ) -> Result<(Vec<ImmichDuplicateAssetDto>, Option<u32>)> {
         let url = self.endpoint(ENDPOINT_SEARCH_METADATA);
-        let mut payload = json!({
-            "isTrashed": false,
-            "type": "IMAGE",
-            "withExif": true,
-            "size": size,
-            "page": page
-        });
-        if let Some(vis) = visibility {
-            payload["visibility"] = json!(vis);
+        let label = if media_type == "VIDEO" {
+            "동영상"
+        } else {
+            "사진"
+        };
+        let mut resp = None;
+        for include_stacked in [true, false] {
+            let mut payload = json!({
+                "isTrashed": false,
+                "type": media_type,
+                "withExif": true,
+                "size": size,
+                "page": page
+            });
+            if include_stacked {
+                payload["withStacked"] = json!(true);
+            }
+            if let Some(vis) = visibility {
+                payload["visibility"] = json!(vis);
+            }
+            let r = self
+                .limiter
+                .send_with_retry(|| {
+                    self.client
+                        .post(&url)
+                        .header(HEADER_API_KEY, &self.api_key)
+                        .json(&payload)
+                })
+                .await?;
+            let status = r.status();
+            if include_stacked
+                && (status == reqwest::StatusCode::BAD_REQUEST
+                    || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY)
+            {
+                // Older Immich versions reject `withStacked`; retry once without it.
+                continue;
+            }
+            resp = Some(r);
+            break;
         }
-        let resp = self
-            .limiter
-            .send_with_retry(|| {
-                self.client
-                    .post(&url)
-                    .header(HEADER_API_KEY, &self.api_key)
-                    .json(&payload)
-            })
-            .await?;
+        let resp = resp.expect("search_active_assets_page loop always sets resp on second attempt");
 
         let status = resp.status();
         if visibility.is_some()
@@ -880,7 +923,8 @@ impl ImmichTarget {
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(anyhow!(
-                "Immich 활성 사진 검색 실패 (HTTP {}): {}",
+                "Immich 활성 {} 검색 실패 (HTTP {}): {}",
+                label,
                 status,
                 text
             ));
@@ -907,10 +951,20 @@ impl ImmichTarget {
         query_asset_id: &str,
         size: u32,
     ) -> Result<SmartSearchOutcome> {
+        self.search_smart_by_asset_id_for_type(query_asset_id, "IMAGE", size)
+            .await
+    }
+
+    pub async fn search_smart_by_asset_id_for_type(
+        &self,
+        query_asset_id: &str,
+        media_type: &str,
+        size: u32,
+    ) -> Result<SmartSearchOutcome> {
         let url = self.endpoint(ENDPOINT_SEARCH_SMART);
         let payload = json!({
             "queryAssetId": query_asset_id,
-            "type": "IMAGE",
+            "type": media_type,
             "isTrashed": false,
             "withExif": true,
             "size": size
