@@ -8314,6 +8314,24 @@ async fn test_audit_immich_trash_video_verification_checksum_live_photo_and_regr
                         "duplicateId": "dup-vid-p500",
                         "duration": "0:00:18.000",
                         "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 10000000 }
+                    },
+                    {
+                        "id": "t-trashed-rr-lp-still",
+                        "originalFileName": "IMG_8100.HEIC",
+                        "isTrashed": true,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-img-rr-lp",
+                        "livePhotoVideoId": "v-trashed-companion-of-rr",
+                        "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 3500000 }
+                    },
+                    {
+                        "id": "v-trashed-companion-of-rr",
+                        "originalFileName": "IMG_8100.MOV",
+                        "isTrashed": true,
+                        "type": "VIDEO",
+                        "checksum": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "duration": "0:00:03.000",
+                        "exifInfo": { "exifImageWidth": 1440, "exifImageHeight": 1920, "fileSizeInByte": 2600000 }
                     }
                 ],
                 "nextPage": null
@@ -8360,6 +8378,14 @@ async fn test_audit_immich_trash_video_verification_checksum_live_photo_and_regr
                         "type": "IMAGE",
                         "stack": { "id": "stack-1", "assetCount": 2 },
                         "livePhotoVideoId": "v-trashed-stacked-lp-solo"
+                    },
+                    {
+                        "id": "active-rr-lp-lowres",
+                        "originalFileName": "IMG_8100.JPG",
+                        "isTrashed": false,
+                        "type": "IMAGE",
+                        "duplicateId": "dup-img-rr-lp",
+                        "exifInfo": { "exifImageWidth": 800, "exifImageHeight": 600, "fileSizeInByte": 300000 }
                     }
                 ],
                 "nextPage": null
@@ -8445,6 +8471,15 @@ async fn test_audit_immich_trash_video_verification_checksum_live_photo_and_regr
                         "duplicateId": "dup-vid-p500",
                         "duration": "0:00:18.000",
                         "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 10000000 }
+                    },
+                    {
+                        "id": "v-active-rr-companion-copy",
+                        "originalFileName": "IMG_8100_copy.MOV",
+                        "isTrashed": false,
+                        "type": "VIDEO",
+                        "checksum": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "duration": "0:00:03.000",
+                        "exifInfo": { "exifImageWidth": 1440, "exifImageHeight": 1920, "fileSizeInByte": 2600000 }
                     }
                 ],
                 "nextPage": null
@@ -8468,6 +8503,8 @@ async fn test_audit_immich_trash_video_verification_checksum_live_photo_and_regr
         "v-active-shorter",
         "v-trashed-livephoto",
         "v-active-lp-copy",
+        "t-trashed-rr-lp-still",
+        "active-rr-lp-lowres",
     ] {
         Mock::given(method("GET"))
             .and(path(format!("/api/assets/{}/thumbnail", aid)))
@@ -8526,10 +8563,12 @@ async fn test_audit_immich_trash_video_verification_checksum_live_photo_and_regr
     assert_eq!(safe_found, 2);
 
     let rep = state.trash_audit_report.read().await.clone().unwrap();
-    assert_eq!(rep.summary.total_trashed_images, 1);
-    assert_eq!(rep.summary.total_trashed_videos, 8);
+    assert_eq!(rep.summary.total_trashed_images, 2);
+    assert_eq!(rep.summary.total_trashed_videos, 9);
     assert_eq!(rep.summary.safe_duplicate, 2);
-    assert_eq!(rep.summary.needs_review, 5);
+    assert_eq!(rep.summary.restore_recommended, 5);
+    assert_eq!(rep.summary.pending_restore_recommended, 5);
+    assert_eq!(rep.summary.needs_review, 2);
     assert_eq!(rep.summary.no_match, 2);
 
     let find = |id: &str| rep.entries.iter().find(|e| e.trashed.id == id).unwrap();
@@ -8537,15 +8576,19 @@ async fn test_audit_immich_trash_video_verification_checksum_live_photo_and_regr
     assert_eq!(find("v-trashed-checksum").match_source.as_deref(), Some("checksum"));
     assert_eq!(find("v-trashed-visual").verdict, TrashAuditVerdict::SafeDuplicate);
     assert!(find("v-trashed-visual").reason.contains("고해상도 프리뷰 정밀 검증 통과"));
-    assert_eq!(find("v-trashed-longer").verdict, TrashAuditVerdict::NeedsReview);
+    assert_eq!(find("v-trashed-longer").verdict, TrashAuditVerdict::RestoreRecommended);
     assert!(find("v-trashed-longer").reason.contains("재생시간 역전"));
-    assert_eq!(find("v-trashed-livephoto").verdict, TrashAuditVerdict::NeedsReview);
+    assert_eq!(find("v-trashed-livephoto").verdict, TrashAuditVerdict::RestoreRecommended);
     assert!(find("v-trashed-livephoto").reason.contains("라이브포토"));
-    assert_eq!(find("v-trashed-stacked-lp-solo").verdict, TrashAuditVerdict::NeedsReview);
+    assert_eq!(find("v-trashed-stacked-lp-solo").verdict, TrashAuditVerdict::RestoreRecommended);
     assert!(find("v-trashed-stacked-lp-solo").reason.contains("라이브포토"));
     assert!(find("v-trashed-stacked-lp-solo").matched.is_none());
     assert_eq!(find("v-trashed-companion-of-review").verdict, TrashAuditVerdict::NeedsReview);
     assert!(find("v-trashed-companion-of-review").reason.contains("라이브포토"));
+    assert!(find("v-trashed-companion-of-review").reason.contains("자동 삭제 보호 보류"));
+    assert_eq!(find("t-trashed-rr-lp-still").verdict, TrashAuditVerdict::RestoreRecommended);
+    assert_eq!(find("v-trashed-companion-of-rr").verdict, TrashAuditVerdict::RestoreRecommended);
+    assert!(find("v-trashed-companion-of-rr").reason.contains("라이브포토"));
     assert_eq!(find("v-trashed-preview-500").verdict, TrashAuditVerdict::NeedsReview);
     assert!(find("v-trashed-preview-500").reason.contains("고해상도 프리뷰"));
     assert_eq!(find("v-trashed-solo").verdict, TrashAuditVerdict::NoMatch);
@@ -8587,6 +8630,10 @@ async fn test_audit_immich_trash_video_verification_checksum_live_photo_and_regr
     assert_eq!(after.summary.deleted_count, 2);
     assert_eq!(
         after.entries.iter().find(|e| e.trashed.id == "v-trashed-livephoto").unwrap().resolution,
+        TrashAuditResolution::Pending
+    );
+    assert_eq!(
+        after.entries.iter().find(|e| e.trashed.id == "v-trashed-companion-of-review").unwrap().resolution,
         TrashAuditResolution::Pending
     );
 }
@@ -9055,7 +9102,430 @@ async fn test_single_restore_live_photo_downgrades_pending_companion_video() {
 
     let updated = state.trash_audit_report.read().await.clone().unwrap();
     let mov = updated.entries.iter().find(|e| e.trashed.id == "lp-mov").unwrap();
-    assert_eq!(mov.verdict, TrashAuditVerdict::NeedsReview);
+    assert_eq!(mov.verdict, TrashAuditVerdict::RestoreRecommended);
     assert!(mov.reason.contains("라이브포토"));
     assert_eq!(updated.summary.pending_safe_duplicate, 0);
+    assert_eq!(updated.summary.restore_recommended, 1);
+    assert_eq!(updated.summary.pending_restore_recommended, 1);
+}
+
+#[tokio::test]
+async fn test_audit_immich_trash_bulk_restore_recommended_restores_only_recommended_items() {
+    use mybox_immich_sync::trash_audit::{
+        load_report, run_restore_recommended_trash_with_limit, save_report, TrashAuditAssetSummary,
+        TrashAuditEntry, TrashAuditReport, TrashAuditResolution, TrashAuditSummary,
+        TrashAuditVerdict, TRASH_AUDIT_POLICY_VERSION,
+    };
+    use wiremock::matchers::body_json;
+
+    let mock_server = MockServer::start().await;
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("bulk_restore_rec.db");
+    let db = CheckpointDB::connect(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "test-key".to_string(),
+        rate_limit_rps: 200.0,
+        max_retries: 0,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    let make_entry = |id: &str, name: &str, kind: &str, verdict: TrashAuditVerdict| TrashAuditEntry {
+        trashed: TrashAuditAssetSummary {
+            id: id.to_string(),
+            original_file_name: name.to_string(),
+            media_kind: kind.to_string(),
+            width: Some(1920),
+            height: Some(1080),
+            file_size: Some(20_000_000),
+            capture_time: None,
+            duration_secs: (kind == "VIDEO").then_some(15.0),
+            live_photo_video_id: None,
+            duplicate_id: None,
+        },
+        matched: None,
+        verdict,
+        resolution: TrashAuditResolution::Pending,
+        match_source: None,
+        dhash_distance: None,
+        similarity_score: None,
+        chroma_mae: None,
+        max_patch_mae: None,
+        p98_luma_diff: None,
+        aspect_ratio_diff: None,
+        reason: "seeded".to_string(),
+    };
+
+    let mut report = TrashAuditReport {
+        generated_at: "2026-12-25T00:00:00Z".to_string(),
+        immich_url: cfg.immich_url.clone(),
+        policy_version: TRASH_AUDIT_POLICY_VERSION,
+        summary: TrashAuditSummary::default(),
+        entries: vec![
+            make_entry("rr-ok", "ORIG.mp4", "VIDEO", TrashAuditVerdict::RestoreRecommended),
+            make_entry("rr-already", "RESTORED.mp4", "VIDEO", TrashAuditVerdict::RestoreRecommended),
+            make_entry("rr-gone", "DELETED.mp4", "VIDEO", TrashAuditVerdict::RestoreRecommended),
+            make_entry("nr-hold", "AMBIG.mp4", "VIDEO", TrashAuditVerdict::NeedsReview),
+            make_entry("sd-dup", "DUP.mp4", "VIDEO", TrashAuditVerdict::SafeDuplicate),
+        ],
+    };
+    report.recompute_summary();
+    save_report(&cfg.trash_audit_report_path(), &report).unwrap();
+    *state.trash_audit_report.write().await = Some(report);
+
+    Mock::given(method("GET"))
+        .and(path("/api/assets/rr-ok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "rr-ok", "isTrashed": true })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/rr-already"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "rr-already", "isTrashed": false })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/assets/rr-gone"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/trash/restore/assets"))
+        .and(body_json(json!({ "ids": ["rr-ok"] })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "count": 1 })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/assets"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
+    let restored = run_restore_recommended_trash_with_limit(state.clone(), cfg.clone(), false, None)
+        .await
+        .unwrap();
+    assert_eq!(restored, 1);
+
+    let after = load_report(&cfg.trash_audit_report_path()).unwrap();
+    let find = |id: &str| after.entries.iter().find(|e| e.trashed.id == id).unwrap();
+    assert_eq!(find("rr-ok").resolution, TrashAuditResolution::Restored);
+    assert_eq!(find("rr-already").resolution, TrashAuditResolution::Restored);
+    assert_eq!(find("rr-gone").resolution, TrashAuditResolution::Deleted);
+    assert_eq!(find("nr-hold").resolution, TrashAuditResolution::Pending);
+    assert_eq!(find("sd-dup").resolution, TrashAuditResolution::Pending);
+    assert_eq!(after.summary.pending_restore_recommended, 0);
+    assert_eq!(after.summary.restored_count, 2);
+    assert_eq!(after.summary.deleted_count, 1);
+}
+
+#[tokio::test]
+async fn test_audit_immich_trash_bulk_restore_recommended_edge_cases_and_companion_upgrade() {
+    use mybox_immich_sync::trash_audit::{
+        execute_single_trash_action, load_report, run_restore_recommended_trash_with_limit,
+        save_report, TrashAuditAssetSummary, TrashAuditEntry, TrashAuditReport,
+        TrashAuditResolution, TrashAuditSummary, TrashAuditVerdict, TrashSingleAction,
+        TRASH_AUDIT_POLICY_VERSION,
+    };
+    use wiremock::matchers::body_partial_json;
+
+    let make_entry = |id: &str, name: &str, kind: &str, verdict: TrashAuditVerdict, lp_vid: Option<&str>| {
+        TrashAuditEntry {
+            trashed: TrashAuditAssetSummary {
+                id: id.to_string(),
+                original_file_name: name.to_string(),
+                media_kind: kind.to_string(),
+                width: Some(1920),
+                height: Some(1080),
+                file_size: Some(20_000_000),
+                capture_time: None,
+                duration_secs: (kind == "VIDEO").then_some(15.0),
+                live_photo_video_id: lp_vid.map(str::to_string),
+                duplicate_id: None,
+            },
+            matched: None,
+            verdict,
+            resolution: TrashAuditResolution::Pending,
+            match_source: None,
+            dhash_distance: None,
+            similarity_score: None,
+            chroma_mae: None,
+            max_patch_mae: None,
+            p98_luma_diff: None,
+            aspect_ratio_diff: None,
+            reason: "seeded".to_string(),
+        }
+    };
+
+    // 1. dry_run=true scans and returns count without calling POST /api/trash/restore/assets
+    {
+        let mock_server = MockServer::start().await;
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("dry.db");
+        let db = CheckpointDB::connect(db_path.to_str().unwrap())
+            .await
+            .unwrap();
+        let cfg = AppConfig {
+            db_path: db_path.to_str().unwrap().to_string(),
+            immich_url: mock_server.uri(),
+            immich_api_key: "test-key".to_string(),
+            rate_limit_rps: 200.0,
+            max_retries: 0,
+            ..AppConfig::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .and(body_partial_json(json!({ "withDeleted": true, "visibility": "archive" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "assets": { "items": [], "nextPage": null }
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .and(body_partial_json(json!({ "withDeleted": true })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "assets": {
+                    "items": [
+                        {
+                            "id": "dry-lp-vid",
+                            "originalFileName": "IMG_1000.MOV",
+                            "isTrashed": true,
+                            "type": "VIDEO",
+                            "duration": "0:00:03.000",
+                            "exifInfo": { "exifImageWidth": 1440, "exifImageHeight": 1920, "fileSizeInByte": 3000000 }
+                        }
+                    ],
+                    "nextPage": null
+                }
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .and(body_partial_json(json!({ "isTrashed": false, "type": "IMAGE", "visibility": "archive" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "assets": { "items": [], "nextPage": null }
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .and(body_partial_json(json!({ "isTrashed": false, "type": "IMAGE", "withStacked": true })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "assets": {
+                    "items": [
+                        {
+                            "id": "dry-active-lp",
+                            "originalFileName": "IMG_1000.HEIC",
+                            "isTrashed": false,
+                            "type": "IMAGE",
+                            "livePhotoVideoId": "dry-lp-vid"
+                        }
+                    ],
+                    "nextPage": null
+                }
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .and(body_partial_json(json!({ "isTrashed": false, "type": "VIDEO" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "assets": { "items": [], "nextPage": null }
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/search/smart"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/trash/restore/assets"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+
+        let count = run_restore_recommended_trash_with_limit(state.clone(), cfg, true, None)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    // 2. Batch failure (HTTP 500) keeps entry Pending and returns 0
+    {
+        let mock_server = MockServer::start().await;
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("fail.db");
+        let db = CheckpointDB::connect(db_path.to_str().unwrap()).await.unwrap();
+        let cfg = AppConfig {
+            db_path: db_path.to_str().unwrap().to_string(),
+            immich_url: mock_server.uri(),
+            immich_api_key: "test-key".to_string(),
+            rate_limit_rps: 200.0,
+            max_retries: 0,
+            ..AppConfig::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+        let mut report = TrashAuditReport {
+            generated_at: "2026-12-25T00:00:00Z".to_string(),
+            immich_url: cfg.immich_url.clone(),
+            policy_version: TRASH_AUDIT_POLICY_VERSION,
+            summary: TrashAuditSummary::default(),
+            entries: vec![
+                make_entry("rr-fail", "FAIL.mp4", "VIDEO", TrashAuditVerdict::RestoreRecommended, None),
+                make_entry("rr-ext", "EXT.HEIC", "IMAGE", TrashAuditVerdict::RestoreRecommended, Some("nr-comp")),
+                make_entry("nr-comp", "EXT.MOV", "VIDEO", TrashAuditVerdict::NeedsReview, None),
+            ],
+        };
+        report.recompute_summary();
+        save_report(&cfg.trash_audit_report_path(), &report).unwrap();
+        *state.trash_audit_report.write().await = Some(report);
+
+        Mock::given(method("GET"))
+            .and(path("/api/assets/rr-fail"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "rr-fail", "isTrashed": true })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/assets/rr-ext"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "rr-ext",
+                "isTrashed": false,
+                "livePhotoVideoId": "nr-comp"
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/trash/restore/assets"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let restored = run_restore_recommended_trash_with_limit(state.clone(), cfg.clone(), false, None)
+            .await
+            .unwrap();
+        assert_eq!(restored, 0);
+
+        let after = load_report(&cfg.trash_audit_report_path()).unwrap();
+        let find = |id: &str| after.entries.iter().find(|e| e.trashed.id == id).unwrap();
+        assert_eq!(find("rr-fail").resolution, TrashAuditResolution::Pending);
+        assert_eq!(find("rr-ext").resolution, TrashAuditResolution::Restored);
+        assert_eq!(find("nr-comp").verdict, TrashAuditVerdict::RestoreRecommended);
+        assert_eq!(find("nr-comp").resolution, TrashAuditResolution::Pending);
+        assert!(find("nr-comp").reason.contains("라이브포토"));
+    }
+
+    // 3. Stale Policy v5 report is NOT reused (triggers rescan via /api/search/metadata)
+    {
+        let mock_server = MockServer::start().await;
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("stale.db");
+        let db = CheckpointDB::connect(db_path.to_str().unwrap()).await.unwrap();
+        let cfg = AppConfig {
+            db_path: db_path.to_str().unwrap().to_string(),
+            immich_url: mock_server.uri(),
+            immich_api_key: "test-key".to_string(),
+            rate_limit_rps: 200.0,
+            max_retries: 0,
+            ..AppConfig::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+        let mut stale = TrashAuditReport {
+            generated_at: "2026-12-20T00:00:00Z".to_string(),
+            immich_url: cfg.immich_url.clone(),
+            policy_version: 5,
+            summary: TrashAuditSummary::default(),
+            entries: vec![make_entry(
+                "rr-stale",
+                "STALE.mp4",
+                "VIDEO",
+                TrashAuditVerdict::RestoreRecommended,
+                None,
+            )],
+        };
+        stale.recompute_summary();
+        save_report(&cfg.trash_audit_report_path(), &stale).unwrap();
+        *state.trash_audit_report.write().await = Some(stale);
+
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .and(body_partial_json(json!({ "withDeleted": true })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "assets": { "items": [], "nextPage": null }
+            })))
+            .expect(2)
+            .mount(&mock_server)
+            .await;
+
+        let restored = run_restore_recommended_trash_with_limit(state.clone(), cfg.clone(), false, None)
+            .await
+            .unwrap();
+        assert_eq!(restored, 0);
+        let refreshed = load_report(&cfg.trash_audit_report_path()).unwrap();
+        assert_eq!(refreshed.policy_version, TRASH_AUDIT_POLICY_VERSION);
+    }
+
+    // 4. execute_single_trash_action(Restore) on a NoMatch Live Photo upgrades its NeedsReview companion
+    {
+        let mock_server = MockServer::start().await;
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("single_nr_lp.db");
+        let db = CheckpointDB::connect(db_path.to_str().unwrap()).await.unwrap();
+        let cfg = AppConfig {
+            db_path: db_path.to_str().unwrap().to_string(),
+            immich_url: mock_server.uri(),
+            immich_api_key: "test-key".to_string(),
+            rate_limit_rps: 200.0,
+            max_retries: 0,
+            ..AppConfig::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+        let mut report = TrashAuditReport {
+            generated_at: "2026-12-25T00:00:00Z".to_string(),
+            immich_url: cfg.immich_url.clone(),
+            policy_version: TRASH_AUDIT_POLICY_VERSION,
+            summary: TrashAuditSummary::default(),
+            entries: vec![
+                make_entry("nm-still", "IMG_5555.HEIC", "IMAGE", TrashAuditVerdict::NoMatch, Some("nr-mov")),
+                make_entry("nr-mov", "IMG_5555.MOV", "VIDEO", TrashAuditVerdict::NeedsReview, None),
+            ],
+        };
+        report.recompute_summary();
+        *state.trash_audit_report.write().await = Some(report);
+
+        Mock::given(method("POST"))
+            .and(path("/api/trash/restore/assets"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "count": 1 })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let res = execute_single_trash_action(&state, "nm-still", TrashSingleAction::Restore)
+            .await
+            .unwrap();
+        assert_eq!(res.resolution, TrashAuditResolution::Restored);
+
+        let updated = state.trash_audit_report.read().await.clone().unwrap();
+        let mov = updated.entries.iter().find(|e| e.trashed.id == "nr-mov").unwrap();
+        assert_eq!(mov.verdict, TrashAuditVerdict::RestoreRecommended);
+        assert_eq!(mov.resolution, TrashAuditResolution::Pending);
+        assert!(mov.reason.contains("라이브포토"));
+        assert_eq!(updated.summary.needs_review, 0);
+        assert_eq!(updated.summary.pending_restore_recommended, 1);
+    }
 }

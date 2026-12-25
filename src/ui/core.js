@@ -74,6 +74,7 @@
       'repair:immich_broken_assets': 'Immich 깨진 파일 복구',
       'repair:restore_trashed_movs': '휴지통 .MOV 복원',
       'repair:audit_trash': 'Immich 휴지통 역감사',
+      'repair:restore_recommended_trash': 'Immich 휴지통 복원 권장 일괄 복원',
       'repair:takeout_reconcile': 'Takeout 누락 점검·보충',
       'repair:all': '사후 보정 일괄 실행'
     };

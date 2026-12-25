@@ -14,6 +14,7 @@
       --ok: #10b981;
       --warn: #f59e0b;
       --err: #ef4444;
+      --info: #38bdf8;
       --shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
     }
 
@@ -32,6 +33,7 @@
       --ok: #059669;
       --warn: #d97706;
       --err: #dc2626;
+      --info: #0284c7;
       --shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
     }
 
@@ -466,6 +468,16 @@
     .btn-danger-outline:hover:not(:disabled) {
       background: rgba(239, 68, 68, 0.1);
       border-color: var(--err);
+    }
+
+    .btn-info-outline {
+      color: var(--info);
+      border-color: var(--border);
+    }
+
+    .btn-info-outline:hover:not(:disabled) {
+      background: rgba(56, 189, 248, 0.12);
+      border-color: var(--info);
     }
 
     .btn-danger {
@@ -1724,6 +1736,11 @@
     .audit-pill.warn {
       border-color: var(--warn);
       color: var(--warn);
+    }
+
+    .audit-pill.info {
+      border-color: var(--info);
+      color: var(--info);
     }
 
     .audit-pill.muted {

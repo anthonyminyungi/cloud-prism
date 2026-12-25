@@ -56,7 +56,7 @@ const VIDEO_PREVIEW_MAX_COLOR_MAE: f32 = 0.08;
 const VIDEO_PREVIEW_MAX_PATCH_MAE: f32 = 0.12;
 const VIDEO_PREVIEW_MAX_P98_LUMA_DIFF: f32 = 0.20;
 
-pub const TRASH_AUDIT_POLICY_VERSION: u32 = 5;
+pub const TRASH_AUDIT_POLICY_VERSION: u32 = 6;
 
 fn default_media_kind_image() -> String {
     "IMAGE".to_string()
@@ -66,6 +66,7 @@ fn default_media_kind_image() -> String {
 #[serde(rename_all = "snake_case")]
 pub enum TrashAuditVerdict {
     SafeDuplicate,
+    RestoreRecommended,
     NeedsReview,
     NoMatch,
 }
@@ -174,9 +175,13 @@ pub struct TrashAuditSummary {
     /// Counts skipped non-IMAGE / non-VIDEO items (e.g., AUDIO/other); field name kept for JSON compatibility.
     pub skipped_videos: u64,
     pub safe_duplicate: u64,
+    #[serde(default)]
+    pub restore_recommended: u64,
     pub needs_review: u64,
     pub no_match: u64,
     pub pending_safe_duplicate: u64,
+    #[serde(default)]
+    pub pending_restore_recommended: u64,
     pub deleted_count: u64,
     pub restored_count: u64,
     pub smart_search_hits: u64,
@@ -216,9 +221,11 @@ impl TrashAuditReport {
         let mut total_trashed_images = 0u64;
         let mut total_trashed_videos = 0u64;
         let mut safe_duplicate = 0u64;
+        let mut restore_recommended = 0u64;
         let mut needs_review = 0u64;
         let mut no_match = 0u64;
         let mut pending_safe_duplicate = 0u64;
+        let mut pending_restore_recommended = 0u64;
         let mut deleted_count = 0u64;
         let mut restored_count = 0u64;
 
@@ -235,6 +242,12 @@ impl TrashAuditReport {
                         pending_safe_duplicate += 1;
                     }
                 }
+                TrashAuditVerdict::RestoreRecommended => {
+                    restore_recommended += 1;
+                    if entry.resolution == TrashAuditResolution::Pending {
+                        pending_restore_recommended += 1;
+                    }
+                }
                 TrashAuditVerdict::NeedsReview => needs_review += 1,
                 TrashAuditVerdict::NoMatch => no_match += 1,
             }
@@ -248,9 +261,11 @@ impl TrashAuditReport {
         self.summary.total_trashed_images = total_trashed_images;
         self.summary.total_trashed_videos = total_trashed_videos;
         self.summary.safe_duplicate = safe_duplicate;
+        self.summary.restore_recommended = restore_recommended;
         self.summary.needs_review = needs_review;
         self.summary.no_match = no_match;
         self.summary.pending_safe_duplicate = pending_safe_duplicate;
+        self.summary.pending_restore_recommended = pending_restore_recommended;
         self.summary.deleted_count = deleted_count;
         self.summary.restored_count = restored_count;
     }
@@ -440,22 +455,34 @@ fn classify_candidate_match_detailed(
                 ),
                 None,
             );
-        } else {
-            let burst_only = if non_burst_downgrades == 0 {
-                burst_reason_opt
-            } else {
-                None
-            };
+        }
+        let pure_quality_regression =
+            (raw_downgrade || resolution_downgrade) && non_burst_downgrades == (raw_downgrade as usize + resolution_downgrade as usize) && burst_reason_opt.is_none();
+        if pure_quality_regression {
             return (
-                TrashAuditVerdict::NeedsReview,
+                TrashAuditVerdict::RestoreRecommended,
                 format!(
-                    "시각 유사도 통과({:.1}%)했으나 보호 가드로 보류: {}",
+                    "원본 화질 역전 감지 — 휴지통 사진이 보관본보다 상위 원본으로 복원 권장 ({:.1}%): {}",
                     display_sim_pct,
                     downgrade_reasons.join(" · ")
                 ),
-                burst_only,
+                None,
             );
         }
+        let burst_only = if non_burst_downgrades == 0 {
+            burst_reason_opt
+        } else {
+            None
+        };
+        return (
+            TrashAuditVerdict::NeedsReview,
+            format!(
+                "시각 유사도 통과({:.1}%)했으나 보호 가드로 보류: {}",
+                display_sim_pct,
+                downgrade_reasons.join(" · ")
+            ),
+            burst_only,
+        );
     }
 
     if sim.dhash_distance <= REVIEW_MAX_DHASH_DISTANCE
@@ -801,7 +828,7 @@ async fn get_or_fetch_active_hires_signature(
     result
 }
 
-/// Builds `DuplicatePairContext` in exact Smart-Merge Policy v7 semantics with
+/// Builds `DuplicatePairContext` in exact Smart-Merge Policy v8 semantics with
 /// `winner` = surviving active asset and `loser` = trashed asset (preserving crop directionality).
 fn build_trash_pair_context(
     winner_meta: &ActiveImageMeta,
@@ -868,7 +895,7 @@ fn build_trash_pair_context(
     }
 }
 
-/// Classifies an image candidate pair using Smart-Merge Policy v7's `verify_duplicate_pair_advanced`
+/// Classifies an image candidate pair using Smart-Merge Policy v8's `verify_duplicate_pair_advanced`
 /// while preserving reverse-audit's `check_quality_regression` guard and existing fallback messages.
 #[allow(clippy::too_many_arguments)]
 fn classify_image_candidate_with_signatures(
@@ -929,6 +956,27 @@ fn classify_image_candidate_with_signatures(
                 (
                     sim,
                     TrashAuditVerdict::SafeDuplicate,
+                    reason,
+                    None,
+                    match_tag,
+                )
+            } else if (raw_downgrade || resolution_downgrade) && burst_reason_opt.is_none() {
+                let reason = match match_tag {
+                    Some(tag) => format!(
+                        "원본 화질 역전 감지 — 휴지통 사진이 보관본보다 상위 원본으로 복원 권장 ({}, {:.1}%): {}",
+                        tag,
+                        display_sim_pct,
+                        downgrade_reasons.join(" · ")
+                    ),
+                    None => format!(
+                        "원본 화질 역전 감지 — 휴지통 사진이 보관본보다 상위 원본으로 복원 권장 ({:.1}%): {}",
+                        display_sim_pct,
+                        downgrade_reasons.join(" · ")
+                    ),
+                };
+                (
+                    sim,
+                    TrashAuditVerdict::RestoreRecommended,
                     reason,
                     None,
                     match_tag,
@@ -1022,6 +1070,18 @@ pub fn check_video_quality_regression(
 /// guards, and sequential-capture holds (including EXIF-missing capture epoch fallback; no burst
 /// override for videos).
 /// Returns `(verdict, reason, sim_opt, skip_hires_checksum_exact)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LivePhotoVideoRef {
+    None,
+    /// Referenced by an active (timeline/archive/stacked) Live Photo OR a trashed Live Photo
+    /// classified as `RestoreRecommended` (both still + companion will be restored together).
+    ActiveOrRestoreRecommended,
+    /// Referenced by a trashed Live Photo classified as `NeedsReview` or `NoMatch`.
+    /// Protected from auto-deletion (`SafeDuplicate`), but held in `NeedsReview` so bulk restore
+    /// does NOT resurrect intentionally deleted or ambiguous `.MOV` clips as orphaned videos.
+    TrashedHold,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn classify_video_candidate_match(
     trashed: &TrashAuditAssetSummary,
@@ -1037,7 +1097,7 @@ fn classify_video_candidate_match(
     source: CandidateSource,
     same_checksum: bool,
     has_same_stem: bool,
-    is_live_photo_referenced: bool,
+    live_photo_ref: LivePhotoVideoRef,
     has_duplicate_id_candidate: bool,
 ) -> (TrashAuditVerdict, String, Option<VisualSimilarity>, bool) {
     let sim_opt_if_both = match (matched_sig, trashed_sig) {
@@ -1045,21 +1105,40 @@ fn classify_video_candidate_match(
         _ => None,
     };
 
-    if is_live_photo_referenced {
-        let detail = if same_checksum {
-            "SHA-1 체크섬 일치 후보 존재"
-        } else {
-            "자동 삭제 보호 보류"
-        };
-        return (
-            TrashAuditVerdict::NeedsReview,
-            format!(
-                "활성 라이브포토(Live Photo)에서 참조 중인 연결 영상(livePhotoVideoId) — {} · 수동 확인 필요",
-                detail
-            ),
-            sim_opt_if_both,
-            false,
-        );
+    match live_photo_ref {
+        LivePhotoVideoRef::ActiveOrRestoreRecommended => {
+            let detail = if same_checksum {
+                "SHA-1 체크섬 일치 후보 존재"
+            } else {
+                "삭제 금지 · 복원 권장"
+            };
+            return (
+                TrashAuditVerdict::RestoreRecommended,
+                format!(
+                    "활성 또는 복원 권장 라이브포토(Live Photo)에서 참조 중인 연결 영상(livePhotoVideoId) — {}",
+                    detail
+                ),
+                sim_opt_if_both,
+                false,
+            );
+        }
+        LivePhotoVideoRef::TrashedHold => {
+            let detail = if same_checksum {
+                "SHA-1 체크섬 일치 후보 존재"
+            } else {
+                "사진 복원 여부와 함께 판단 필요"
+            };
+            return (
+                TrashAuditVerdict::NeedsReview,
+                format!(
+                    "휴지통의 확인 필요·단독 삭제 라이브포토에서 참조 중인 연결 영상(livePhotoVideoId) — 자동 삭제 보호 보류 ({})",
+                    detail
+                ),
+                sim_opt_if_both,
+                false,
+            );
+        }
+        LivePhotoVideoRef::None => {}
     }
 
     if same_checksum {
@@ -1079,7 +1158,8 @@ fn classify_video_candidate_match(
         trashed.duration_secs,
     ) {
         Ok(sim) => {
-            let mut downgrade_reasons = check_video_quality_regression(trashed, matched, false);
+            let mut regression_reasons = check_video_quality_regression(trashed, matched, false);
+            let mut ambiguity_reasons: Vec<String> = Vec::new();
 
             // Stricter irreversible-delete duration gate closes short-clip truncation (2.0s vs 1.1s),
             // long-clip truncation (3600s vs 3565s), and distinct short-take (2.0s vs 3.9s) holes.
@@ -1092,17 +1172,17 @@ fn classify_video_candidate_match(
                         && rel_diff <= VIDEO_DURATION_DOWNGRADE_REL);
                 if !strict_ok {
                     if td > md {
-                        let already_reported = downgrade_reasons
+                        let already_reported = regression_reasons
                             .iter()
                             .any(|r| r.contains("재생시간 역전"));
                         if !already_reported {
-                            downgrade_reasons.push(format!(
+                            regression_reasons.push(format!(
                                 "재생시간 역전 우려(휴지통 영상이 보관본보다 길어 잘림본 의심: {:.1}초 ↔ {:.1}초)",
                                 td, md
                             ));
                         }
                     } else {
-                        downgrade_reasons.push(format!(
+                        ambiguity_reasons.push(format!(
                             "영상 재생시간 차이 ({:.1}초 ↔ {:.1}초)",
                             td, md
                         ));
@@ -1117,7 +1197,7 @@ fn classify_video_candidate_match(
             ) || has_duplicate_id_candidate
                 || has_same_stem;
             if !has_strong_corroboration {
-                downgrade_reasons.push(
+                ambiguity_reasons.push(
                     "체크섬·중복ID·파일명 일치 없는 단일 키프레임 유사 후보 — 수동 확인 필요"
                         .to_string(),
                 );
@@ -1136,7 +1216,7 @@ fn classify_video_candidate_match(
                 if burst_reason.contains("촬영시각") {
                     has_time_delta_reason = true;
                 }
-                downgrade_reasons.push(burst_reason);
+                ambiguity_reasons.push(burst_reason);
             }
 
             // Fallback capture-epoch delta guard for MP4/MOV clips missing comparable camera EXIF.
@@ -1144,7 +1224,7 @@ fn classify_video_candidate_match(
                 if let (Some(te), Some(me)) = (trashed_capture_epoch, matched_capture_epoch) {
                     let delta = te.abs_diff(me);
                     if (2..=600).contains(&delta) {
-                        downgrade_reasons.push(format!(
+                        ambiguity_reasons.push(format!(
                             "동영상 촬영시각 {}초 차이(연속 촬영 의심)",
                             delta
                         ));
@@ -1153,7 +1233,7 @@ fn classify_video_candidate_match(
             }
 
             let display_sim_pct = (sim.rgb_correlation.clamp(0.0, 1.0)) * 100.0;
-            if downgrade_reasons.is_empty() {
+            if regression_reasons.is_empty() && ambiguity_reasons.is_empty() {
                 (
                     TrashAuditVerdict::SafeDuplicate,
                     format!(
@@ -1163,13 +1243,26 @@ fn classify_video_candidate_match(
                     Some(sim),
                     false,
                 )
+            } else if !regression_reasons.is_empty() && ambiguity_reasons.is_empty() {
+                (
+                    TrashAuditVerdict::RestoreRecommended,
+                    format!(
+                        "원본 화질·용량 역전 감지 — 휴지통 영상이 보관본보다 상위 원본으로 복원 권장 ({:.1}%): {}",
+                        display_sim_pct,
+                        regression_reasons.join(" · ")
+                    ),
+                    Some(sim),
+                    false,
+                )
             } else {
+                let mut all_reasons = regression_reasons;
+                all_reasons.extend(ambiguity_reasons);
                 (
                     TrashAuditVerdict::NeedsReview,
                     format!(
                         "동영상 기본 검증 통과({:.1}%)했으나 보호 가드로 보류: {}",
                         display_sim_pct,
-                        downgrade_reasons.join(" · ")
+                        all_reasons.join(" · ")
                     ),
                     Some(sim),
                     false,
@@ -1274,8 +1367,9 @@ fn is_better_video_candidate_match(
 
 fn verdict_rank_with_burst(verdict: TrashAuditVerdict, burst_only: bool) -> u8 {
     match verdict {
-        TrashAuditVerdict::SafeDuplicate => 3,
-        TrashAuditVerdict::NeedsReview if burst_only => 2,
+        TrashAuditVerdict::SafeDuplicate => 4,
+        TrashAuditVerdict::NeedsReview if burst_only => 3,
+        TrashAuditVerdict::RestoreRecommended => 2,
         TrashAuditVerdict::NeedsReview => 1,
         TrashAuditVerdict::NoMatch => 0,
     }
@@ -1898,7 +1992,8 @@ async fn evaluate_single_trashed_video(
     immich_target: &ImmichTarget,
     trashed: &ImmichDuplicateAssetDto,
     active_video_index: &ActiveImageIndex,
-    referenced_live_video_ids: &HashSet<String>,
+    restore_recommended_live_video_ids: &HashSet<String>,
+    trashed_hold_live_video_ids: &HashSet<String>,
     sig_cache: &RwLock<HashMap<String, FirstPassSig>>,
     hires_cache: &RwLock<HashMap<String, HiresSig>>,
     smart_hits: &AtomicU64,
@@ -1911,7 +2006,13 @@ async fn evaluate_single_trashed_video(
         asset_aspect_ratio_opt(trashed_summary.width, trashed_summary.height);
     let trashed_checksum_hex = decode_immich_checksum_to_hex(trashed.checksum.as_deref());
     let trashed_duration = trashed_summary.duration_secs;
-    let is_live_photo_referenced = referenced_live_video_ids.contains(trashed.id.trim());
+    let live_photo_ref = if restore_recommended_live_video_ids.contains(trashed.id.trim()) {
+        LivePhotoVideoRef::ActiveOrRestoreRecommended
+    } else if trashed_hold_live_video_ids.contains(trashed.id.trim()) {
+        LivePhotoVideoRef::TrashedHold
+    } else {
+        LivePhotoVideoRef::None
+    };
 
     let mut candidates: Vec<(ActiveImageMeta, CandidateSource)> = Vec::new();
     let mut seen_cand_ids: HashSet<String> = HashSet::new();
@@ -2117,22 +2218,42 @@ async fn evaluate_single_trashed_video(
     }
 
     if candidates.is_empty() {
-        if is_live_photo_referenced {
-            return TrashAuditEntry {
-                trashed: trashed_summary,
-                matched: None,
-                verdict: TrashAuditVerdict::NeedsReview,
-                resolution: TrashAuditResolution::Pending,
-                match_source: None,
-                dhash_distance: None,
-                similarity_score: None,
-                chroma_mae: None,
-                max_patch_mae: None,
-                p98_luma_diff: None,
-                aspect_ratio_diff: None,
-                reason: "활성 라이브포토(Live Photo)에서 참조 중인 연결 영상(livePhotoVideoId) — 자동 삭제 보호 보류"
-                    .to_string(),
-            };
+        match live_photo_ref {
+            LivePhotoVideoRef::ActiveOrRestoreRecommended => {
+                return TrashAuditEntry {
+                    trashed: trashed_summary,
+                    matched: None,
+                    verdict: TrashAuditVerdict::RestoreRecommended,
+                    resolution: TrashAuditResolution::Pending,
+                    match_source: None,
+                    dhash_distance: None,
+                    similarity_score: None,
+                    chroma_mae: None,
+                    max_patch_mae: None,
+                    p98_luma_diff: None,
+                    aspect_ratio_diff: None,
+                    reason: "활성 또는 복원 권장 라이브포토(Live Photo)에서 참조 중인 연결 영상(livePhotoVideoId) — 삭제 금지 · 복원 권장"
+                        .to_string(),
+                };
+            }
+            LivePhotoVideoRef::TrashedHold => {
+                return TrashAuditEntry {
+                    trashed: trashed_summary,
+                    matched: None,
+                    verdict: TrashAuditVerdict::NeedsReview,
+                    resolution: TrashAuditResolution::Pending,
+                    match_source: None,
+                    dhash_distance: None,
+                    similarity_score: None,
+                    chroma_mae: None,
+                    max_patch_mae: None,
+                    p98_luma_diff: None,
+                    aspect_ratio_diff: None,
+                    reason: "휴지통의 확인 필요·단독 삭제 라이브포토에서 참조 중인 연결 영상(livePhotoVideoId) — 자동 삭제 보호 보류 (사진 복원 여부와 함께 판단 필요)"
+                        .to_string(),
+                };
+            }
+            LivePhotoVideoRef::None => {}
         }
         return TrashAuditEntry {
             trashed: trashed_summary,
@@ -2152,7 +2273,7 @@ async fn evaluate_single_trashed_video(
     }
 
     // Fast path: non-Live-Photo SHA-1 checksum exact match skips thumbnail downloads completely.
-    if !is_live_photo_referenced {
+    if live_photo_ref == LivePhotoVideoRef::None {
         if let Some((ck_meta, ck_source)) = candidates
             .iter()
             .find(|(_, src)| *src == CandidateSource::Checksum)
@@ -2219,7 +2340,7 @@ async fn evaluate_single_trashed_video(
             *source,
             same_checksum,
             has_same_stem,
-            is_live_photo_referenced,
+            live_photo_ref,
             is_dup_id_cand,
         );
         let replace = match &best {
@@ -2455,7 +2576,8 @@ async fn scan_and_build_trash_audit_report(
 
     // 1b. Collect active images across timeline + archive AND record referenced livePhotoVideoIds
     let mut active_image_index = ActiveImageIndex::new();
-    let mut referenced_live_video_ids: HashSet<String> = HashSet::new();
+    let mut restore_recommended_live_video_ids: HashSet<String> = HashSet::new();
+    let mut trashed_hold_live_video_ids: HashSet<String> = HashSet::new();
     for vis in [None, Some("archive")] {
         let mut page: u32 = 1;
         loop {
@@ -2485,7 +2607,7 @@ async fn scan_and_build_trash_audit_report(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    referenced_live_video_ids.insert(vid_id.to_string());
+                    restore_recommended_live_video_ids.insert(vid_id.to_string());
                 }
                 if asset.is_offline {
                     active_image_index.record_offline(clean_id.to_string());
@@ -2646,9 +2768,15 @@ async fn scan_and_build_trash_audit_report(
             .await;
 
         for entry in &chunk_entries {
-            if entry.verdict != TrashAuditVerdict::SafeDuplicate {
-                if let Some(ref vid_id) = entry.trashed.live_photo_video_id {
-                    referenced_live_video_ids.insert(vid_id.clone());
+            if let Some(ref vid_id) = entry.trashed.live_photo_video_id {
+                match entry.verdict {
+                    TrashAuditVerdict::RestoreRecommended => {
+                        restore_recommended_live_video_ids.insert(vid_id.clone());
+                    }
+                    TrashAuditVerdict::NeedsReview | TrashAuditVerdict::NoMatch => {
+                        trashed_hold_live_video_ids.insert(vid_id.clone());
+                    }
+                    TrashAuditVerdict::SafeDuplicate => {}
                 }
             }
         }
@@ -2670,8 +2798,9 @@ async fn scan_and_build_trash_audit_report(
             .await;
     }
 
-    // Pass 2: Evaluate trashed videos with the enriched Live Photo reference set.
-    let referenced_live_video_ids = Arc::new(referenced_live_video_ids);
+    // Pass 2: Evaluate trashed videos with the split Live Photo reference sets.
+    let restore_recommended_live_video_ids = Arc::new(restore_recommended_live_video_ids);
+    let trashed_hold_live_video_ids = Arc::new(trashed_hold_live_video_ids);
     for chunk in trashed_videos.chunks(VERIFY_CHUNK_SIZE) {
         if state.is_stopping() {
             state
@@ -2693,7 +2822,8 @@ async fn scan_and_build_trash_audit_report(
             .map(|trashed_asset| {
                 let target = Arc::clone(immich_target);
                 let vid_index = Arc::clone(&active_video_index);
-                let live_ids = Arc::clone(&referenced_live_video_ids);
+                let rr_live_ids = Arc::clone(&restore_recommended_live_video_ids);
+                let hold_live_ids = Arc::clone(&trashed_hold_live_video_ids);
                 let cache = Arc::clone(&sig_cache);
                 let hi_cache = Arc::clone(&hires_cache);
                 let hits = Arc::clone(&smart_hits);
@@ -2703,7 +2833,8 @@ async fn scan_and_build_trash_audit_report(
                         &target,
                         &trashed_asset,
                         &vid_index,
-                        &live_ids,
+                        &rr_live_ids,
+                        &hold_live_ids,
                         &cache,
                         &hi_cache,
                         &hits,
@@ -2735,9 +2866,10 @@ async fn scan_and_build_trash_audit_report(
 
     entries.sort_by(|a, b| {
         let rank = |v: TrashAuditVerdict| match v {
-            TrashAuditVerdict::NeedsReview => 0u8,
-            TrashAuditVerdict::NoMatch => 1u8,
-            TrashAuditVerdict::SafeDuplicate => 2u8,
+            TrashAuditVerdict::RestoreRecommended => 0u8,
+            TrashAuditVerdict::NeedsReview => 1u8,
+            TrashAuditVerdict::NoMatch => 2u8,
+            TrashAuditVerdict::SafeDuplicate => 3u8,
         };
         rank(a.verdict)
             .cmp(&rank(b.verdict))
@@ -2851,11 +2983,12 @@ pub async fn run_audit_immich_trash_with_limit(
             .finish_job(
                 "repair",
                 format!(
-                    "[{}] 완료 — 사진 {}건 · 동영상 {}건 스캔 · 중복 확인 {}건 · 확인 필요 {}건 · 유사본 없음(단독) {}건 · 기타 제외 {}건 (Smart Search {}건 / 폴백 {}건)",
+                    "[{}] 완료 — 사진 {}건 · 동영상 {}건 스캔 · 중복 확인 {}건 · 복원 권장 {}건 · 확인 필요 {}건 · 유사본 없음(단독) {}건 · 기타 제외 {}건 (Smart Search {}건 / 폴백 {}건)",
                     mode_tag,
                     s.total_trashed_images,
                     s.total_trashed_videos,
                     s.safe_duplicate,
+                    s.restore_recommended,
                     s.needs_review,
                     s.no_match,
                     s.skipped_videos,
@@ -2937,9 +3070,9 @@ pub async fn run_audit_immich_trash_with_limit(
                 && restored_live_video_ids.contains(&trashed_id)
             {
                 skipped_reverify += 1;
-                report.entries[entry_idx].verdict = TrashAuditVerdict::NeedsReview;
+                report.entries[entry_idx].verdict = TrashAuditVerdict::RestoreRecommended;
                 report.entries[entry_idx].reason =
-                    "삭제 직전 복원된 라이브포토에서 참조 중인 연결 영상이어서 자동 삭제를 보류했습니다"
+                    "삭제 직전 복원된 라이브포토에서 참조 중인 연결 영상(livePhotoVideoId) — 삭제 금지 · 복원 권장"
                         .to_string();
                 state.processed_files.fetch_add(1, Ordering::SeqCst);
                 continue;
@@ -3118,6 +3251,310 @@ pub async fn run_audit_immich_trash_with_limit(
     Ok(deleted_now)
 }
 
+/// Non-destructively restores pending `RestoreRecommended` items (Live Photo companion videos and
+/// pure quality/RAW/bitrate/truncation regressions) after verifying each item is still in Trash.
+pub async fn run_restore_recommended_trash_with_limit(
+    state: Arc<AppState>,
+    config: AppConfig,
+    dry_run: bool,
+    limit: Option<u64>,
+) -> Result<u64> {
+    if config.immich_url.trim().is_empty() || config.immich_api_key.trim().is_empty() {
+        return Err(anyhow!(
+            "Immich 서버 URL 또는 API Key가 설정되지 않았습니다."
+        ));
+    }
+
+    let mode_tag = if dry_run {
+        "휴지통 복원 권장 Dry-Run"
+    } else {
+        "휴지통 복원 권장 일괄 복원"
+    };
+
+    let target_limiter =
+        RateLimiter::new((config.rate_limit_rps * 10.0).max(50.0), config.max_retries);
+    let immich_target = Arc::new(ImmichTarget::new_with_client(
+        config.immich_url.clone(),
+        config.immich_api_key.clone(),
+        state.http_client.clone(),
+        target_limiter,
+    ));
+
+    let existing_reusable = if !dry_run && limit.is_none() {
+        let guard = state.trash_audit_report.read().await;
+        guard.as_ref().and_then(|r| {
+            let same_server = r
+                .immich_url
+                .trim()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(config.immich_url.trim().trim_end_matches('/'));
+            let policy_current = r.policy_version >= TRASH_AUDIT_POLICY_VERSION;
+            let has_pending_restore = r.entries.iter().any(|e| {
+                e.verdict == TrashAuditVerdict::RestoreRecommended
+                    && e.resolution == TrashAuditResolution::Pending
+            });
+            if same_server && policy_current && has_pending_restore {
+                Some(r.clone())
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let mut report = if let Some(rep) = existing_reusable {
+        state
+            .emit_event(
+                "repair",
+                JobState::Syncing,
+                None,
+                format!(
+                    "[{}] 저장된 역검증 리포트의 '복원 권장' 대기 항목 {}건을 대상으로 상태 재확인 후 일괄 복원을 진행합니다.",
+                    mode_tag, rep.summary.pending_restore_recommended
+                ),
+            )
+            .await;
+        rep
+    } else {
+        match scan_and_build_trash_audit_report(&state, &config, &immich_target, limit, mode_tag)
+            .await?
+        {
+            Some(rep) => rep,
+            None => return Ok(0),
+        }
+    };
+
+    let pending_indices: Vec<usize> = report
+        .entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| {
+            if e.verdict == TrashAuditVerdict::RestoreRecommended
+                && e.resolution == TrashAuditResolution::Pending
+            {
+                Some(idx)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if dry_run {
+        let count = pending_indices.len() as u64;
+        state
+            .finish_job(
+                "repair",
+                format!(
+                    "[{}] 완료 — 복원 권장 대기 항목 {}건 확인 (실제 복원 없음).",
+                    mode_tag, count
+                ),
+            )
+            .await;
+        return Ok(count);
+    }
+
+    if pending_indices.is_empty() {
+        state
+            .finish_job(
+                "repair",
+                format!(
+                    "[{}] 일괄 복원할 '복원 권장' 대기 항목이 없습니다.",
+                    mode_tag
+                ),
+            )
+            .await;
+        return Ok(0);
+    }
+
+    let total_targets = pending_indices.len() as u64;
+    state
+        .begin_phase("repair", JobState::Syncing, total_targets)
+        .await;
+
+    let mut restored_now = 0u64;
+    let mut skipped_reverify = 0u64;
+    let mut failed_batches = 0u64;
+    let report_path = config.trash_audit_report_path();
+
+    for idx_chunk in pending_indices.chunks(DELETE_CHUNK_SIZE) {
+        if state.is_stopping() {
+            state
+                .finish_job(
+                    "repair",
+                    format!(
+                        "[{}] 일괄 복원 중 안전 일시정지되었습니다 (복원 {}건, 상태 변경 보류 {}건).",
+                        mode_tag, restored_now, skipped_reverify
+                    ),
+                )
+                .await;
+            return Ok(restored_now);
+        }
+
+        let mut verified_indices: Vec<usize> = Vec::new();
+        let mut verified_ids: Vec<String> = Vec::new();
+        let mut chunk_restored_live_vids: Vec<String> = Vec::new();
+
+        for &entry_idx in idx_chunk {
+            if state.is_stopping() {
+                break;
+            }
+            let trashed_id = report.entries[entry_idx].trashed.id.clone();
+            match immich_target.get_asset_detail(&trashed_id).await {
+                Ok(Some(detail)) if detail.is_trashed => {
+                    verified_indices.push(entry_idx);
+                    verified_ids.push(trashed_id);
+                }
+                Ok(Some(detail)) => {
+                    if let Some(vid_id) = detail
+                        .live_photo_video_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        chunk_restored_live_vids.push(vid_id.to_string());
+                    }
+                    if let Some(ref vid_id) = report.entries[entry_idx].trashed.live_photo_video_id
+                    {
+                        chunk_restored_live_vids.push(vid_id.clone());
+                    }
+                    skipped_reverify += 1;
+                    report.entries[entry_idx].resolution = TrashAuditResolution::Restored;
+                    report.entries[entry_idx].reason =
+                        "복원 직전 재조회 결과 이미 사진첩으로 복원된 항목입니다".to_string();
+                    state.processed_files.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(None) => {
+                    skipped_reverify += 1;
+                    report.entries[entry_idx].resolution = TrashAuditResolution::Deleted;
+                    report.entries[entry_idx].reason =
+                        "복원 직전 재조회 결과 이미 Immich에서 영구 삭제된 항목입니다".to_string();
+                    state.processed_files.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(_) => {
+                    skipped_reverify += 1;
+                    state.processed_files.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let upgrade_companions = |entries: &mut [TrashAuditEntry], vid_ids: &[String]| {
+            for vid_id in vid_ids {
+                for companion in entries.iter_mut() {
+                    if companion.trashed.id == *vid_id
+                        && companion.verdict != TrashAuditVerdict::RestoreRecommended
+                        && companion.resolution == TrashAuditResolution::Pending
+                    {
+                        companion.verdict = TrashAuditVerdict::RestoreRecommended;
+                        companion.reason =
+                            "복원된 라이브포토에서 참조 중인 연결 영상(livePhotoVideoId) — 삭제 금지 · 복원 권장"
+                                .to_string();
+                    }
+                }
+            }
+        };
+
+        if state.is_stopping() {
+            upgrade_companions(&mut report.entries, &chunk_restored_live_vids);
+            report.recompute_summary();
+            if let Err(err) = save_report(&report_path, &report) {
+                state
+                    .emit_warn(
+                        "repair",
+                        JobState::Syncing,
+                        None,
+                        format!("[{}] 리포트 저장 경고: {}", mode_tag, err),
+                    )
+                    .await;
+            }
+            *state.trash_audit_report.write().await = Some(report.clone());
+            state
+                .finish_job(
+                    "repair",
+                    format!(
+                        "[{}] 일괄 복원 중 안전 일시정지되었습니다 (복원 {}건, 상태 변경 보류 {}건).",
+                        mode_tag, restored_now, skipped_reverify
+                    ),
+                )
+                .await;
+            return Ok(restored_now);
+        }
+
+        if !verified_ids.is_empty() {
+            match immich_target.restore_trashed_assets(&verified_ids).await {
+                Ok(()) => {
+                    let count = verified_indices.len() as u64;
+                    for entry_idx in verified_indices {
+                        report.entries[entry_idx].resolution = TrashAuditResolution::Restored;
+                        if let Some(ref vid_id) =
+                            report.entries[entry_idx].trashed.live_photo_video_id
+                        {
+                            chunk_restored_live_vids.push(vid_id.clone());
+                        }
+                    }
+                    restored_now += count;
+                    state.processed_files.fetch_add(count, Ordering::SeqCst);
+                }
+                Err(err) => {
+                    failed_batches += 1;
+                    state
+                        .emit_error(
+                            "repair",
+                            JobState::Syncing,
+                            None,
+                            format!(
+                                "[{}] 일괄 복원 배치 실패 ({}건): {}",
+                                mode_tag,
+                                verified_ids.len(),
+                                err
+                            ),
+                        )
+                        .await;
+                    state
+                        .processed_files
+                        .fetch_add(verified_ids.len() as u64, Ordering::SeqCst);
+                }
+            }
+        }
+
+        upgrade_companions(&mut report.entries, &chunk_restored_live_vids);
+
+        report.recompute_summary();
+        if let Err(err) = save_report(&report_path, &report) {
+            state
+                .emit_warn(
+                    "repair",
+                    JobState::Syncing,
+                    None,
+                    format!("[{}] 리포트 저장 경고: {}", mode_tag, err),
+                )
+                .await;
+        }
+        *state.trash_audit_report.write().await = Some(report.clone());
+
+        state
+            .emit_progress_throttled("repair", JobState::Syncing, None, || {
+                format!(
+                    "[{}] 복원 권장 항목 일괄 복원 진행 중... (복원 {}건 / 보류 {}건 / 대상 {}건)",
+                    mode_tag, restored_now, skipped_reverify, total_targets
+                )
+            })
+            .await;
+    }
+
+    state
+        .finish_job(
+            "repair",
+            format!(
+                "[{}] 완료 — 복원 권장 항목 {}건 사진첩으로 복원 (상태 변경 보류 {}건, 배치 실패 {}건)",
+                mode_tag, restored_now, skipped_reverify, failed_batches
+            ),
+        )
+        .await;
+
+    Ok(restored_now)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrashSingleAction {
@@ -3184,12 +3621,12 @@ pub async fn execute_single_trash_action(
             if let Some(vid_id) = restored_live_vid {
                 for companion in report.entries.iter_mut() {
                     if companion.trashed.id == vid_id
-                        && companion.verdict == TrashAuditVerdict::SafeDuplicate
+                        && companion.verdict != TrashAuditVerdict::RestoreRecommended
                         && companion.resolution == TrashAuditResolution::Pending
                     {
-                        companion.verdict = TrashAuditVerdict::NeedsReview;
+                        companion.verdict = TrashAuditVerdict::RestoreRecommended;
                         companion.reason =
-                            "복원된 라이브포토에서 참조 중인 연결 영상(livePhotoVideoId) — 자동 삭제 보호 보류"
+                            "복원된 라이브포토에서 참조 중인 연결 영상(livePhotoVideoId) — 삭제 금지 · 복원 권장"
                                 .to_string();
                     }
                 }
@@ -3554,7 +3991,7 @@ mod tests {
         let matched_lowres = dummy_summary("m1", "IMG_003_small.jpg", 800, 600);
         let (verdict, reason) =
             classify_candidate_match(&trashed_hires, &matched_lowres, sim, false);
-        assert_eq!(verdict, TrashAuditVerdict::NeedsReview);
+        assert_eq!(verdict, TrashAuditVerdict::RestoreRecommended);
         assert!(reason.contains("고해상도"));
     }
 
@@ -3567,7 +4004,7 @@ mod tests {
         let trashed_raw = dummy_summary("t1", "IMG_004.dng", 4032, 3024);
         let matched_jpg = dummy_summary("m1", "IMG_004.jpg", 4032, 3024);
         let (verdict, reason) = classify_candidate_match(&trashed_raw, &matched_jpg, sim, false);
-        assert_eq!(verdict, TrashAuditVerdict::NeedsReview);
+        assert_eq!(verdict, TrashAuditVerdict::RestoreRecommended);
         assert!(reason.contains("RAW"));
     }
 
@@ -3714,7 +4151,7 @@ mod tests {
             fullres_sim,
             false,
         );
-        assert_eq!(v_low, TrashAuditVerdict::NeedsReview);
+        assert_eq!(v_low, TrashAuditVerdict::RestoreRecommended);
         assert_eq!(v_full, TrashAuditVerdict::SafeDuplicate);
         assert!(is_better_candidate_match(
             v_full,
@@ -4391,6 +4828,41 @@ mod tests {
             &slightly_higher_sim,
             &lowres_meta,
         ));
+
+        // Burst-only NeedsReview MUST also outrank RestoreRecommended so the 2nd-pass preview
+        // check runs on the full-res burst candidate before falling back to a low-res copy.
+        assert!(is_better_candidate_match_with_burst_rank(
+            TrashAuditVerdict::NeedsReview,
+            true,
+            &perfect_sim,
+            &fullres_burst_meta,
+            TrashAuditVerdict::RestoreRecommended,
+            false,
+            &slightly_higher_sim,
+            &lowres_meta,
+        ));
+        assert!(!is_better_candidate_match_with_burst_rank(
+            TrashAuditVerdict::RestoreRecommended,
+            false,
+            &slightly_higher_sim,
+            &lowres_meta,
+            TrashAuditVerdict::NeedsReview,
+            true,
+            &perfect_sim,
+            &fullres_burst_meta,
+        ));
+
+        // RestoreRecommended MUST outrank non-burst NeedsReview.
+        assert!(is_better_candidate_match_with_burst_rank(
+            TrashAuditVerdict::RestoreRecommended,
+            false,
+            &perfect_sim,
+            &fullres_burst_meta,
+            TrashAuditVerdict::NeedsReview,
+            false,
+            &slightly_higher_sim,
+            &lowres_meta,
+        ));
     }
 
     #[test]
@@ -4456,8 +4928,21 @@ mod tests {
         assert_eq!(parsed_v4.policy_version, 4);
         assert!(parsed_v4.policy_version < TRASH_AUDIT_POLICY_VERSION);
         assert_eq!(parsed_v4.summary.total_trashed_videos, 0);
+        assert_eq!(parsed_v4.summary.restore_recommended, 0);
+        assert_eq!(parsed_v4.summary.pending_restore_recommended, 0);
         assert_eq!(parsed_v4.entries[0].trashed.media_kind, "IMAGE");
         assert_eq!(parsed_v4.entries[0].trashed.duration_secs, None);
+
+        let v5_json = legacy_json.replacen(
+            "\"immich_url\": \"http://localhost:2283\",",
+            "\"immich_url\": \"http://localhost:2283\",\n            \"policy_version\": 5,",
+            1,
+        );
+        let parsed_v5: TrashAuditReport = serde_json::from_str(&v5_json).unwrap();
+        assert_eq!(parsed_v5.policy_version, 5);
+        assert!(parsed_v5.policy_version < TRASH_AUDIT_POLICY_VERSION);
+        assert_eq!(parsed_v5.summary.restore_recommended, 0);
+        assert_eq!(parsed_v5.summary.pending_restore_recommended, 0);
     }
 
     #[test]
@@ -4480,7 +4965,7 @@ mod tests {
             CandidateSource::Checksum,
             true,
             true,
-            false,
+            LivePhotoVideoRef::None,
             false,
         );
         assert_eq!(verdict, TrashAuditVerdict::SafeDuplicate);
@@ -4508,12 +4993,36 @@ mod tests {
             CandidateSource::Checksum,
             true,
             true,
-            true,
+            LivePhotoVideoRef::ActiveOrRestoreRecommended,
             false,
         );
-        assert_eq!(verdict, TrashAuditVerdict::NeedsReview);
+        assert_eq!(verdict, TrashAuditVerdict::RestoreRecommended);
         assert!(reason.contains("라이브포토"));
         assert!(!skip_hires);
+
+        // Trashed NeedsReview/NoMatch Live Photo companion MUST stay in NeedsReview (protected from
+        // auto-delete, yet NOT bulk-restored as an orphaned video).
+        let (hold_verdict, hold_reason, _, hold_skip_hires) = classify_video_candidate_match(
+            &trashed,
+            None,
+            true,
+            None,
+            None,
+            &matched,
+            None,
+            true,
+            None,
+            None,
+            CandidateSource::Checksum,
+            true,
+            true,
+            LivePhotoVideoRef::TrashedHold,
+            false,
+        );
+        assert_eq!(hold_verdict, TrashAuditVerdict::NeedsReview);
+        assert!(hold_reason.contains("라이브포토"));
+        assert!(hold_reason.contains("자동 삭제 보호 보류"));
+        assert!(!hold_skip_hires);
     }
 
     #[test]
@@ -4538,10 +5047,10 @@ mod tests {
             CandidateSource::DuplicateId,
             false,
             true,
-            false,
+            LivePhotoVideoRef::None,
             true,
         );
-        assert_eq!(v_res, TrashAuditVerdict::NeedsReview);
+        assert_eq!(v_res, TrashAuditVerdict::RestoreRecommended);
         assert!(r_res.contains("고해상도"));
 
         // 2. Duration downgrade (trashed 30.0s > matched 28.5s -> exceeds +1.0s & +1%)
@@ -4561,10 +5070,10 @@ mod tests {
             CandidateSource::DuplicateId,
             false,
             true,
-            false,
+            LivePhotoVideoRef::None,
             true,
         );
-        assert_eq!(v_dur, TrashAuditVerdict::NeedsReview);
+        assert_eq!(v_dur, TrashAuditVerdict::RestoreRecommended);
         assert!(r_dur.contains("재생시간 역전"));
 
         // 3. Filesize/bitrate downgrade (trashed 40MB > matched 20MB * 1.5)
@@ -4584,10 +5093,10 @@ mod tests {
             CandidateSource::DuplicateId,
             false,
             true,
-            false,
+            LivePhotoVideoRef::None,
             true,
         );
-        assert_eq!(v_sz, TrashAuditVerdict::NeedsReview);
+        assert_eq!(v_sz, TrashAuditVerdict::RestoreRecommended);
         assert!(r_sz.contains("용량·비트레이트 역전"));
     }
 
@@ -4613,7 +5122,7 @@ mod tests {
             CandidateSource::DuplicateId,
             false,
             true,
-            false,
+            LivePhotoVideoRef::None,
             true,
         );
         assert_eq!(v_nd, TrashAuditVerdict::NeedsReview);
@@ -4636,7 +5145,7 @@ mod tests {
             CandidateSource::DuplicateId,
             false,
             true,
-            false,
+            LivePhotoVideoRef::None,
             true,
         );
         assert_eq!(v_mm, TrashAuditVerdict::NeedsReview);
@@ -4659,7 +5168,7 @@ mod tests {
             CandidateSource::DuplicateId,
             false,
             true,
-            false,
+            LivePhotoVideoRef::None,
             true,
         );
         assert_eq!(v_nm, TrashAuditVerdict::NoMatch);
@@ -4686,7 +5195,7 @@ mod tests {
             CandidateSource::DuplicateId,
             false,
             false,
-            false,
+            LivePhotoVideoRef::None,
             true,
         );
         assert_eq!(verdict, TrashAuditVerdict::NeedsReview);
@@ -4733,31 +5242,31 @@ mod tests {
         let img = make_colorful_pattern(160, 120);
         let sig = decode_image_signature(&encode_rgb(&img, ImageFormat::Png)).unwrap();
 
-        // 1. Short-clip truncation (2.0s vs 1.1s -> 45% missing) -> NeedsReview
+        // 1. Short-clip truncation (2.0s vs 1.1s -> 45% missing) -> RestoreRecommended
         let t_2s = dummy_video_summary("tv-2s", "VID_A.mp4", 1920, 1080, 2_000_000, Some(2.0));
         let m_1s = dummy_video_summary("mv-1s", "VID_A.mp4", 1920, 1080, 2_000_000, Some(1.1));
         let (v1, r1, _, _) = classify_video_candidate_match(
             &t_2s, None, true, None, Some(&sig), &m_1s, None, true, None, Some(&sig),
-            CandidateSource::DuplicateId, false, true, false, true,
+            CandidateSource::DuplicateId, false, true, LivePhotoVideoRef::None, true,
         );
-        assert_eq!(v1, TrashAuditVerdict::NeedsReview, "reason={}", r1);
+        assert_eq!(v1, TrashAuditVerdict::RestoreRecommended, "reason={}", r1);
         assert!(r1.contains("재생시간 역전"), "reason={}", r1);
 
-        // 2. Long-clip truncation (3600s vs 3565s -> 35s missing) -> NeedsReview
+        // 2. Long-clip truncation (3600s vs 3565s -> 35s missing) -> RestoreRecommended
         let t_hr = dummy_video_summary("tv-hr", "VID_B.mp4", 1920, 1080, 2_000_000_000, Some(3600.0));
         let m_hr = dummy_video_summary("mv-hr", "VID_B.mp4", 1920, 1080, 2_000_000_000, Some(3565.0));
         let (v2, r2, _, _) = classify_video_candidate_match(
             &t_hr, None, true, None, Some(&sig), &m_hr, None, true, None, Some(&sig),
-            CandidateSource::DuplicateId, false, true, false, true,
+            CandidateSource::DuplicateId, false, true, LivePhotoVideoRef::None, true,
         );
-        assert_eq!(v2, TrashAuditVerdict::NeedsReview, "reason={}", r2);
+        assert_eq!(v2, TrashAuditVerdict::RestoreRecommended, "reason={}", r2);
         assert!(r2.contains("재생시간 역전"), "reason={}", r2);
 
         // 3. Distinct short take (2.0s vs 3.9s) -> NeedsReview
         let m_39 = dummy_video_summary("mv-39", "VID_A.mp4", 1920, 1080, 2_000_000, Some(3.9));
         let (v3, r3, _, _) = classify_video_candidate_match(
             &t_2s, None, true, None, Some(&sig), &m_39, None, true, None, Some(&sig),
-            CandidateSource::DuplicateId, false, true, false, true,
+            CandidateSource::DuplicateId, false, true, LivePhotoVideoRef::None, true,
         );
         assert_eq!(v3, TrashAuditVerdict::NeedsReview, "reason={}", r3);
         assert!(r3.contains("재생시간 차이"), "reason={}", r3);
@@ -4767,7 +5276,7 @@ mod tests {
         let m_108 = dummy_video_summary("mv-108", "VID_C.mp4", 1920, 1080, 1_500_000, Some(1.08));
         let (v4, r4, _, _) = classify_video_candidate_match(
             &t_100, None, true, None, Some(&sig), &m_108, None, true, None, Some(&sig),
-            CandidateSource::DuplicateId, false, true, false, true,
+            CandidateSource::DuplicateId, false, true, LivePhotoVideoRef::None, true,
         );
         assert_eq!(v4, TrashAuditVerdict::SafeDuplicate, "reason={}", r4);
     }
@@ -4784,7 +5293,7 @@ mod tests {
         let (v_cap, r_cap, _, _) = classify_video_candidate_match(
             &trashed, None, false, Some(1_700_000_000), Some(&sig),
             &matched, None, false, Some(1_700_000_000), Some(&sig),
-            CandidateSource::CaptureTime, false, false, false, false,
+            CandidateSource::CaptureTime, false, false, LivePhotoVideoRef::None, false,
         );
         assert_eq!(v_cap, TrashAuditVerdict::NeedsReview, "reason={}", r_cap);
         assert!(r_cap.contains("단일 키프레임"), "reason={}", r_cap);
@@ -4793,7 +5302,7 @@ mod tests {
         let (v_smart, r_smart, _, _) = classify_video_candidate_match(
             &trashed, None, false, Some(1_700_000_000), Some(&sig),
             &matched, None, false, Some(1_700_000_000), Some(&sig),
-            CandidateSource::SmartSearch, false, false, false, false,
+            CandidateSource::SmartSearch, false, false, LivePhotoVideoRef::None, false,
         );
         assert_eq!(v_smart, TrashAuditVerdict::NeedsReview, "reason={}", r_smart);
         assert!(r_smart.contains("단일 키프레임"), "reason={}", r_smart);
@@ -4802,7 +5311,7 @@ mod tests {
         let (v_time, r_time, _, _) = classify_video_candidate_match(
             &trashed, None, false, Some(1_700_000_005), Some(&sig),
             &matched, None, false, Some(1_700_000_000), Some(&sig),
-            CandidateSource::DuplicateId, false, false, false, true,
+            CandidateSource::DuplicateId, false, false, LivePhotoVideoRef::None, true,
         );
         assert_eq!(v_time, TrashAuditVerdict::NeedsReview, "reason={}", r_time);
         assert!(r_time.contains("촬영시각 5초 차이"), "reason={}", r_time);
@@ -4936,5 +5445,71 @@ mod tests {
         );
         assert_eq!(v_sol, TrashAuditVerdict::SafeDuplicate, "reason={}", r_sol);
         assert_eq!(tag_sol, Some("동일 파일명 저대비 사본"));
+    }
+
+    #[test]
+    fn test_mixed_regression_with_ambiguity_stays_in_needs_review() {
+        let base = make_colorful_pattern(160, 120);
+        let sig = decode_image_signature(&encode_rgb(&base, ImageFormat::Png)).unwrap();
+        let sim = compare_signatures(&sig, &sig);
+
+        // 1. Image with BOTH resolution_downgrade AND sequential burst metadata -> NeedsReview (not RestoreRecommended)
+        let t_img = dummy_summary("t-mix-i", "IMG_9002.jpg", 4032, 3024);
+        let m_img = dummy_summary("m-mix-i", "IMG_9001.jpg", 800, 600);
+        let (v_img, r_img, _) = classify_candidate_match_detailed(
+            &t_img,
+            Some("2025-05-01T10:00:00Z"),
+            true,
+            &m_img,
+            Some("2025-05-01T10:00:00Z"),
+            true,
+            sim,
+            false,
+        );
+        assert_eq!(v_img, TrashAuditVerdict::NeedsReview, "reason={}", r_img);
+        assert!(r_img.contains("고해상도"));
+        assert!(r_img.contains("연번 파일명"));
+
+        // 2. Image with BOTH resolution_downgrade AND chroma_mae violation -> NeedsReview
+        let gray = make_grayscale_copy(&base);
+        let sig_gray = decode_image_signature(&encode_rgb(&gray, ImageFormat::Png)).unwrap();
+        let sim_gray = compare_signatures(&sig, &sig_gray);
+        let t_img_c = dummy_summary("t-mix-c", "IMG_9003.jpg", 4032, 3024);
+        let m_img_c = dummy_summary("m-mix-c", "IMG_9003_bw.jpg", 800, 600);
+        let (v_img_c, r_img_c, _) = classify_candidate_match_detailed(
+            &t_img_c,
+            Some("2025-05-01T10:00:00Z"),
+            true,
+            &m_img_c,
+            Some("2025-05-01T10:00:00Z"),
+            true,
+            sim_gray,
+            false,
+        );
+        assert_eq!(v_img_c, TrashAuditVerdict::NeedsReview, "reason={}", r_img_c);
+
+        // 3. Video with BOTH filesize regression AND CaptureTime-only (no corroboration) -> NeedsReview
+        let t_vid = dummy_video_summary("tv-mix", "clip_a.mp4", 1920, 1080, 40_000_000, Some(20.0));
+        let m_vid = dummy_video_summary("mv-mix", "clip_b.mp4", 1920, 1080, 15_000_000, Some(20.0));
+        let (v_vid, r_vid, _, _) = classify_video_candidate_match(
+            &t_vid,
+            None,
+            false,
+            Some(1_700_000_000),
+            Some(&sig),
+            &m_vid,
+            None,
+            false,
+            Some(1_700_000_000),
+            Some(&sig),
+            CandidateSource::CaptureTime,
+            false,
+            false,
+            LivePhotoVideoRef::None,
+            false,
+        );
+        assert_eq!(v_vid, TrashAuditVerdict::NeedsReview, "reason={}", r_vid);
+        assert!(r_vid.contains("용량·비트레이트 역전"));
+        assert!(r_vid.contains("단일 키프레임"));
     }
 }

@@ -136,10 +136,14 @@ async fn test_web_dashboard_connection_and_job_lifecycle() {
     assert!(html.contains("id=\"btnRestoreTrashedMovExecute\""));
     assert!(html.contains("id=\"btnAuditTrashDryRun\""));
     assert!(html.contains("id=\"btnAuditTrashExecute\""));
+    assert!(html.contains("id=\"btnAuditTrashRestoreRecommended\""));
     assert!(html.contains("id=\"btnOpenTrashAuditModal\""));
     assert!(html.contains("id=\"trashAuditModal\""));
     assert!(html.contains("id=\"trashAuditPanel\""));
     assert!(html.contains("id=\"btnModalAuditTrashExecute\""));
+    assert!(html.contains("id=\"btnModalAuditTrashRestoreRecommended\""));
+    assert!(html.contains("confirmBulkTrashRestore"));
+    assert!(html.contains("'repair:restore_recommended_trash'"));
     assert!(html.contains("id=\"btnCloseTrashAuditModal\""));
     assert!(html.contains("id=\"trashAuditModalBody\""));
     assert!(html.contains("role=\"dialog\""));

@@ -396,6 +396,20 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
             .unwrap_or(0)
     };
 
+    let group_max_dur: f64 = active_assets
+        .iter()
+        .filter(|a| !a.is_offline)
+        .filter_map(|a| parse_immich_duration_secs(a.duration.as_deref()))
+        .fold(0.0f64, f64::max);
+    let effective_max_dur = if group_max_dur > 0.0 {
+        group_max_dur
+    } else {
+        active_assets
+            .iter()
+            .filter_map(|a| parse_immich_duration_secs(a.duration.as_deref()))
+            .fold(0.0f64, f64::max)
+    };
+
     let asset_file_size = |a: &ImmichDuplicateAssetDto| -> i64 {
         a.exif_info
             .as_ref()
@@ -419,8 +433,16 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
             && (effective_max_px == 0
                 || px.saturating_mul(100) >= effective_max_px.saturating_mul(95));
         let tier_if_near = if near_max_res { tier } else { 0 };
-        let duration_ds = (parse_immich_duration_secs(a.duration.as_deref()).unwrap_or(0.0) * 10.0)
-            .round() as u64;
+        // Treat AAC-padded duration differences (<=0.25s, or <=0.5s & <=5%) as equivalent so
+        // compressed cloud re-encodes (+0.05..+0.07s) never beat higher-bitrate originals on duration.
+        let dur_opt = parse_immich_duration_secs(a.duration.as_deref());
+        let near_max_duration = match dur_opt {
+            Some(d) if effective_max_dur > 0.0 => {
+                let gap = (effective_max_dur - d).max(0.0);
+                gap <= 0.25 || (gap <= 0.5 && (gap / effective_max_dur) <= 0.05)
+            }
+            _ => effective_max_dur == 0.0,
+        };
         let cam = has_camera_exif(a);
         (
             online,
@@ -428,7 +450,7 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
             near_max_res,
             tier_if_near,
             px,
-            duration_ds,
+            near_max_duration,
             tier,
             cam,
         )
@@ -454,6 +476,9 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
         .zip(quality_keys.into_iter())
         .map(|(a, qk)| {
             let size = asset_file_size(a);
+            let duration_ds =
+                (parse_immich_duration_secs(a.duration.as_deref()).unwrap_or(0.0) * 10.0).round()
+                    as u64;
             let has_thumb = has_non_empty_thumbhash(a);
             let (peer_max_size, peer_has_thumb) =
                 peer_stats.get(&qk).copied().unwrap_or((0, false));
@@ -477,6 +502,7 @@ pub fn evaluate_duplicate_group(group: &ImmichDuplicateGroupDto) -> DuplicateGro
                 qk,
                 iphone_if_near_size,
                 size,
+                duration_ds,
                 has_thumb,
                 live,
                 a.is_favorite,

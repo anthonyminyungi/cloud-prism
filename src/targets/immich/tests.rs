@@ -1412,3 +1412,115 @@ async fn test_create_stack_rejects_fewer_than_two_assets() {
         .unwrap_err();
     assert!(err_dup.to_string().contains("최소 2개 이상"));
 }
+
+#[test]
+fn test_evaluate_duplicate_group_video_aac_padding_prefers_higher_bitrate_original_over_compressed_copy(
+) {
+    let make_video = |id: &str, name: &str, dur: &str, size: i64| ImmichDuplicateAssetDto {
+        id: id.to_string(),
+        original_file_name: name.to_string(),
+        asset_type: Some("VIDEO".to_string()),
+        duration: Some(dur.to_string()),
+        thumbhash: Some("thumb".to_string()),
+        exif_info: Some(ImmichExifInfoDto {
+            exif_image_width: Some(1920),
+            exif_image_height: Some(1080),
+            file_size_in_byte: Some(size),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    // 1. Long video: +0.064s AAC padding on 250MB re-encode must NOT beat 711MB original
+    let g1 = ImmichDuplicateGroupDto {
+        duplicate_id: "vid-aac-long".to_string(),
+        assets: vec![
+            make_video("compressed", "20180914_213538.mp4", "0:03:31.394", 250_000_000),
+            make_video("original", "20180914_213538.mp4", "0:03:31.330", 711_000_000),
+        ],
+    };
+    let DuplicateGroupEvaluation::Merge(p1) = evaluate_duplicate_group(&g1) else {
+        panic!("expected merge plan");
+    };
+    assert_eq!(p1.winner.id, "original");
+
+    // 2. Short video: +0.071s AAC padding on 0.9MB re-encode must NOT beat 1.96MB original
+    let g2 = ImmichDuplicateGroupDto {
+        duplicate_id: "vid-aac-short".to_string(),
+        assets: vec![
+            make_video("compressed", "20180610_224948.mp4", "0:00:01.207", 900_000),
+            make_video("original", "20180610_224948.mp4", "0:00:01.136", 1_960_000),
+        ],
+    };
+    let DuplicateGroupEvaluation::Merge(p2) = evaluate_duplicate_group(&g2) else {
+        panic!("expected merge plan");
+    };
+    assert_eq!(p2.winner.id, "original");
+
+    // 3. Genuinely longer video (60s vs 30s) still wins even with smaller file size
+    let g3 = ImmichDuplicateGroupDto {
+        duplicate_id: "vid-longer".to_string(),
+        assets: vec![
+            make_video("short", "VID_1.mp4", "0:00:30.000", 50_000_000),
+            make_video("full", "VID_1.mp4", "0:01:00.000", 30_000_000),
+        ],
+    };
+    let DuplicateGroupEvaluation::Merge(p3) = evaluate_duplicate_group(&g3) else {
+        panic!("expected merge plan");
+    };
+    assert_eq!(p3.winner.id, "full");
+
+    // 4. Short clip truncation (2.0s vs 1.1s -> gap 0.9s > 0.25s and > 5%) -> 2.0s still wins
+    let g4 = ImmichDuplicateGroupDto {
+        duplicate_id: "vid-short-trunc".to_string(),
+        assets: vec![
+            make_video("truncated", "VID_2.mp4", "0:00:01.100", 3_000_000),
+            make_video("full", "VID_2.mp4", "0:00:02.000", 2_000_000),
+        ],
+    };
+    let DuplicateGroupEvaluation::Merge(p4) = evaluate_duplicate_group(&g4) else {
+        panic!("expected merge plan");
+    };
+    assert_eq!(p4.winner.id, "full");
+
+    // 5. 0.25s < gap <= 0.5s within 5% relative (30.35s vs 30.0s -> 1.15% <= 5%) -> larger original wins
+    let g5 = ImmichDuplicateGroupDto {
+        duplicate_id: "vid-rel-within".to_string(),
+        assets: vec![
+            make_video("compressed", "VID_3.mp4", "0:00:30.350", 20_000_000),
+            make_video("original", "VID_3.mp4", "0:00:30.000", 50_000_000),
+        ],
+    };
+    let DuplicateGroupEvaluation::Merge(p5) = evaluate_duplicate_group(&g5) else {
+        panic!("expected merge plan");
+    };
+    assert_eq!(p5.winner.id, "original");
+
+    // 6. 0.25s < gap <= 0.5s exceeding 5% relative (3.35s vs 3.0s -> 10.4% > 5%) -> longer clip wins
+    let g6 = ImmichDuplicateGroupDto {
+        duplicate_id: "vid-rel-exceed".to_string(),
+        assets: vec![
+            make_video("full", "VID_4.mp4", "0:00:03.350", 2_000_000),
+            make_video("shorter", "VID_4.mp4", "0:00:03.000", 5_000_000),
+        ],
+    };
+    let DuplicateGroupEvaluation::Merge(p6) = evaluate_duplicate_group(&g6) else {
+        panic!("expected merge plan");
+    };
+    assert_eq!(p6.winner.id, "full");
+
+    // 7. Missing duration (None, 50MB) vs present duration (20s, 10MB) -> present duration wins
+    let mut no_dur = make_video("missing-dur", "VID_5.mp4", "0:00:00.000", 50_000_000);
+    no_dur.duration = None;
+    let g7 = ImmichDuplicateGroupDto {
+        duplicate_id: "vid-missing-dur".to_string(),
+        assets: vec![
+            no_dur,
+            make_video("has-dur", "VID_5.mp4", "0:00:20.000", 10_000_000),
+        ],
+    };
+    let DuplicateGroupEvaluation::Merge(p7) = evaluate_duplicate_group(&g7) else {
+        panic!("expected merge plan");
+    };
+    assert_eq!(p7.winner.id, "has-dur");
+}

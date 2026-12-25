@@ -20,7 +20,7 @@
 
     function buildTrashAuditSummaryKey(genAt, summary) {
       if (!summary) return '';
-      return `${genAt || ''}|${summary.deleted_count}|${summary.restored_count}|${summary.pending_safe_duplicate}|${summary.needs_review}|${summary.no_match}|${summary.total_trashed_images}|${summary.total_trashed_videos || 0}`;
+      return `${genAt || ''}|${summary.deleted_count}|${summary.restored_count}|${summary.pending_safe_duplicate}|${summary.needs_review}|${summary.no_match}|${summary.total_trashed_images}|${summary.total_trashed_videos || 0}|${summary.restore_recommended || 0}|${summary.pending_restore_recommended || 0}`;
     }
 
     function formatAuditTimestamp(iso) {
@@ -58,6 +58,8 @@
       const totalVidStr = totalVid.toLocaleString();
       const safe = Number(s.safe_duplicate || 0).toLocaleString();
       const pendingSafe = Number(s.pending_safe_duplicate || 0).toLocaleString();
+      const restoreRec = Number(s.restore_recommended || 0).toLocaleString();
+      const pendingRestoreRec = Number(s.pending_restore_recommended || 0).toLocaleString();
       const needsReview = Number(s.needs_review || 0).toLocaleString();
       const noMatch = Number(s.no_match || 0).toLocaleString();
       const skippedOther = Number(s.skipped_videos || 0);
@@ -70,6 +72,7 @@
 
       return `
         ${pill('all', 'num', `스캔 사진 ${total}건 · 동영상 ${totalVidStr}건`, '전체 비교 리포트 열기')}
+        ${pill('restore_recommended', 'info num', `복원 권장 ${restoreRec}건 (대기 ${pendingRestoreRec}건)`, '복원 권장(삭제 금지) 목록 열기')}
         ${pill('safe_duplicate', 'ok num', `중복 확인 ${safe}건 (대기 ${pendingSafe}건)`, '중복 확인됨 목록 열기')}
         ${pill('needs_review', 'warn num', `확인 필요 ${needsReview}건`, '확인 필요 목록 열기')}
         ${pill('no_match', 'muted num', `유사본 없음(단독) ${noMatch}건`, '유사본 없음 목록 열기')}
@@ -97,9 +100,24 @@
       const summary = latestTrashAuditSummary;
       const targetsReady = Boolean(latestReadiness && latestReadiness.targets_ready);
       const pendingSafe = summary ? Number(summary.pending_safe_duplicate || 0) : 0;
+      const pendingRestoreRec = summary ? Number(summary.pending_restore_recommended || 0) : 0;
       const execLabel = pendingSafe > 0
         ? `2. 중복 확인됨 ${pendingSafe.toLocaleString()}건 일괄 영구 삭제`
         : `2. 중복 확인됨 일괄 영구 삭제`;
+      const restoreLabel = pendingRestoreRec > 0
+        ? `복원 권장 ${pendingRestoreRec.toLocaleString()}건 일괄 복원`
+        : `복원 권장 일괄 복원`;
+
+      const btnRestore = document.getElementById('btnAuditTrashRestoreRecommended');
+      if (btnRestore) {
+        btnRestore.textContent = restoreLabel;
+        btnRestore.disabled = !isIdle || !targetsReady || pendingRestoreRec === 0;
+      }
+      const btnModalRestore = document.getElementById('btnModalAuditTrashRestoreRecommended');
+      if (btnModalRestore) {
+        btnModalRestore.textContent = isIdle ? restoreLabel : '일괄 작업 진행 중...';
+        btnModalRestore.disabled = !isIdle || !targetsReady || pendingRestoreRec === 0;
+      }
 
       const btnExec = document.getElementById('btnAuditTrashExecute');
       if (btnExec) {
@@ -188,7 +206,7 @@
 
     function openTrashAuditModal(initialFilter) {
       if (!latestTrashAuditSummary && !trashAuditReport) return;
-      const validFilters = ['needs_review', 'no_match', 'safe_duplicate', 'all'];
+      const validFilters = ['restore_recommended', 'needs_review', 'no_match', 'safe_duplicate', 'all'];
       const hasExplicitFilter = Boolean(initialFilter && validFilters.includes(initialFilter));
       const needsFetch = !trashAuditReport || trashAuditLoadedSummaryKey !== trashAuditSummaryKey || Boolean(trashAuditLoadError);
 
@@ -309,7 +327,8 @@
             trashAuditVisibleLimit = TRASH_AUDIT_PAGE_SIZE;
           } else if (!trashAuditFilterInitialized || prevGen !== trashAuditReport.generated_at) {
             trashAuditFilterInitialized = true;
-            if ((s.needs_review || 0) > 0) trashAuditFilter = 'needs_review';
+            if ((s.restore_recommended || 0) > 0) trashAuditFilter = 'restore_recommended';
+            else if ((s.needs_review || 0) > 0) trashAuditFilter = 'needs_review';
             else if ((s.no_match || 0) > 0) trashAuditFilter = 'no_match';
             else trashAuditFilter = 'safe_duplicate';
             trashAuditVisibleLimit = TRASH_AUDIT_PAGE_SIZE;
@@ -337,13 +356,22 @@
       }
     }
 
+    function confirmBulkTrashRestore() {
+      const summary = latestTrashAuditSummary || (trashAuditReport && trashAuditReport.summary);
+      const pendingRestore = summary ? Number(summary.pending_restore_recommended || 0) : 0;
+      if (pendingRestore <= 0) return;
+      const msg = `역검증에서 '복원 권장(라이브포토 연결 영상·원본 화질/용량 역전)'으로 판정된 휴지통 항목 ${pendingRestore.toLocaleString()}건을 사진첩으로 일괄 복원합니다.\n(비파괴 작업이며, 복원 직전 각 항목이 아직 휴지통에 있는지 재확인합니다.)\n계속하시겠습니까?`;
+      if (!window.confirm(msg)) return;
+      startRepairJob('restore_recommended_trash', false, null);
+    }
+
     function confirmBulkTrashDelete() {
       const summary = latestTrashAuditSummary || (trashAuditReport && trashAuditReport.summary);
       const pendingSafe = summary ? Number(summary.pending_safe_duplicate || 0) : 0;
       const sampleLimit = getSelectedSampleLimit();
       const scanScopeLabel = sampleLimit ? `최대 ${sampleLimit.toLocaleString()}건 샘플 역검증 스캔` : '전체 역검증 스캔';
       const msg = pendingSafe > 0
-        ? `역검증에서 '중복 확인됨'으로 판정된 휴지통 항목(사진·동영상) ${pendingSafe.toLocaleString()}건에 대해 매칭 보관본 생존을 최종 재확인한 뒤 영구 삭제(force: true)합니다.\n('확인 필요', '유사본 없음' 항목은 자동 삭제에서 제외됩니다.)\n계속하시겠습니까?`
+        ? `역검증에서 '중복 확인됨'으로 판정된 휴지통 항목(사진·동영상) ${pendingSafe.toLocaleString()}건에 대해 매칭 보관본 생존을 최종 재확인한 뒤 영구 삭제(force: true)합니다.\n('복원 권장', '확인 필요', '유사본 없음' 항목은 자동 삭제에서 제외됩니다.)\n계속하시겠습니까?`
         : `저장된 리포트가 없거나 대기 중인 '중복 확인됨' 항목이 없어 ${scanScopeLabel} 후 '중복 확인됨' 항목(사진·동영상)만 최종 생존 재확인을 거쳐 영구 삭제합니다.\n계속하시겠습니까?`;
       if (!window.confirm(msg)) return;
       // When confirmed against an existing report's pending safe duplicates, pass limit=null so the backend reuses the exact reviewed report
@@ -474,6 +502,7 @@
       const immichUrl = trashAuditReport.immich_url || '';
 
       const tabs = [
+        { key: 'restore_recommended', label: `복원 권장 (${Number(s.restore_recommended || 0).toLocaleString()})` },
         { key: 'needs_review', label: `확인 필요 (${Number(s.needs_review || 0).toLocaleString()})` },
         { key: 'no_match', label: `유사본 없음 (${Number(s.no_match || 0).toLocaleString()})` },
         { key: 'safe_duplicate', label: `중복 확인됨 (${Number(s.safe_duplicate || 0).toLocaleString()})` },
@@ -499,10 +528,14 @@
       listEl.innerHTML = slice.map(entry => {
         const verdictLabel = entry.verdict === 'safe_duplicate'
           ? '중복 확인됨'
-          : (entry.verdict === 'needs_review' ? '확인 필요' : '유사본 없음 · 단독 삭제본');
+          : (entry.verdict === 'restore_recommended'
+            ? '복원 권장 · 삭제 금지'
+            : (entry.verdict === 'needs_review' ? '확인 필요' : '유사본 없음 · 단독 삭제본'));
         const verdictClass = entry.verdict === 'safe_duplicate'
           ? 'ok'
-          : (entry.verdict === 'needs_review' ? 'warn' : 'muted');
+          : (entry.verdict === 'restore_recommended'
+            ? 'info'
+            : (entry.verdict === 'needs_review' ? 'warn' : 'muted'));
 
         const metricParts = [];
         if (entry.similarity_score !== null && entry.similarity_score !== undefined) {
@@ -595,6 +628,8 @@
           setTrashAuditAssetButtonsBusy(assetId, false);
           return;
         }
+        const restoredLivePhotoCompanion = action === 'restore'
+          && Boolean(data.entry && data.entry.trashed && data.entry.trashed.live_photo_video_id);
         if (trashAuditReport) {
           if (data.entry && Array.isArray(trashAuditReport.entries)) {
             const idx = trashAuditReport.entries.findIndex(e => e.trashed && e.trashed.id === assetId);
@@ -605,12 +640,17 @@
             latestTrashAuditSummary = data.summary;
             const nextKey = buildTrashAuditSummaryKey(trashAuditReport.generated_at, data.summary);
             trashAuditSummaryKey = nextKey;
-            trashAuditLoadedSummaryKey = nextKey;
+            if (!restoredLivePhotoCompanion) {
+              trashAuditLoadedSummaryKey = nextKey;
+            }
           }
           renderTrashAuditCardSummary(currentJobState === 'idle');
           if (trashAuditModalOpen) {
             renderTrashAuditModal();
           }
+        }
+        if (restoredLivePhotoCompanion) {
+          await loadTrashAuditReport(false);
         }
         fetchStatus();
       } catch (err) {

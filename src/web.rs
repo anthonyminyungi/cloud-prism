@@ -22,7 +22,7 @@ use crate::takeout_reconcile::{
 use crate::targets::immich::ImmichTarget;
 use crate::trash_audit::{
     execute_single_trash_action, is_valid_asset_id_param, run_audit_immich_trash_with_limit,
-    TrashSingleAction,
+    run_restore_recommended_trash_with_limit, TrashSingleAction,
 };
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
@@ -1524,6 +1524,7 @@ pub enum RepairMode {
     ImmichBrokenAssets,
     RestoreTrashedMovs,
     AuditImmichTrash,
+    RestoreRecommendedTrash,
     TakeoutReconcile,
     All,
 }
@@ -1541,6 +1542,7 @@ impl RepairMode {
             RepairMode::ImmichBrokenAssets => "immich_broken_assets",
             RepairMode::RestoreTrashedMovs => "restore_trashed_movs",
             RepairMode::AuditImmichTrash => "audit_trash",
+            RepairMode::RestoreRecommendedTrash => "restore_recommended_trash",
             RepairMode::TakeoutReconcile => "takeout_reconcile",
             RepairMode::All => "all",
         }
@@ -1593,6 +1595,7 @@ async fn start_repair_job(
             | RepairMode::ImmichBrokenAssets
             | RepairMode::RestoreTrashedMovs
             | RepairMode::AuditImmichTrash
+            | RepairMode::RestoreRecommendedTrash
             | RepairMode::TakeoutReconcile
     ) && (cfg.immich_url.trim().is_empty() || cfg.immich_api_key.trim().is_empty())
     {
@@ -1710,6 +1713,10 @@ async fn start_repair_job(
             }
             RepairMode::AuditImmichTrash => {
                 run_audit_immich_trash_with_limit(state_clone.clone(), cfg, dry_run, limit).await
+            }
+            RepairMode::RestoreRecommendedTrash => {
+                run_restore_recommended_trash_with_limit(state_clone.clone(), cfg, dry_run, limit)
+                    .await
             }
             RepairMode::TakeoutReconcile => {
                 run_takeout_reconcile_with_options(
@@ -2279,7 +2286,11 @@ mod tests {
         assert_eq!(resp6b.status(), StatusCode::BAD_REQUEST);
 
         // 6c. Check POST /api/jobs/repair rejects new Policy v7 modes when Immich is unconfigured
-        for mode in ["immich_similar_scene_stack", "immich_distinct_dismiss"] {
+        for mode in [
+            "immich_similar_scene_stack",
+            "immich_distinct_dismiss",
+            "restore_recommended_trash",
+        ] {
             let resp = app
                 .clone()
                 .oneshot(
