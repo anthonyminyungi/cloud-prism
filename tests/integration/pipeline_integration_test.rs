@@ -3709,6 +3709,14 @@ async fn test_merge_immich_duplicates_video_guards_stack_guard_and_report_api_ac
         .mount(&mock_server)
         .await;
 
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
     for (aid, ct, bytes) in [
         ("vid-win-ok", "image/png", scene_png.clone()),
         ("vid-lose-ok", "image/jpeg", scene_jpg.clone()),
@@ -9527,5 +9535,537 @@ async fn test_audit_immich_trash_bulk_restore_recommended_edge_cases_and_compani
         assert!(mov.reason.contains("라이브포토"));
         assert_eq!(updated.summary.needs_review, 0);
         assert_eq!(updated.summary.pending_restore_recommended, 1);
+    }
+}
+
+#[tokio::test]
+async fn test_merge_immich_duplicates_policy_v9_video_live_photo_strict_duration_and_burst_guards() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use mybox_immich_sync::duplicate_merge::{
+        DuplicateMergeVerdict, DUPLICATE_MERGE_POLICY_VERSION,
+    };
+    use mybox_immich_sync::pipeline::run_merge_immich_duplicates;
+    use std::io::Cursor;
+    use wiremock::matchers::{body_json, body_partial_json};
+
+    fn make_scene(w: u32, h: u32) -> Vec<u8> {
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w.max(1) as f32;
+                let fy = y as f32 / h.max(1) as f32;
+                let (r, g, b) = if fy < 0.4 {
+                    (40, (110.0 + fy * 140.0) as u8, 220)
+                } else if fx < 0.5 {
+                    (205, 65, 50)
+                } else {
+                    (45, 170, 75)
+                };
+                img.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, ImageFormat::Png).unwrap();
+        buf.into_inner()
+    }
+
+    let scene_png = make_scene(160, 120);
+
+    // Part A: Core Policy v9 guards + archive visibility + multi-page pagination + 3-video PartialHold
+    {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/duplicates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "duplicateId": "dup-aac-ok",
+                    "assets": [
+                        {
+                            "id": "aac-orig",
+                            "originalFileName": "20180914_213538.mp4",
+                            "type": "VIDEO",
+                            "duration": "0:03:31.330",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 711000000 }
+                        },
+                        {
+                            "id": "aac-reenc",
+                            "originalFileName": "20180914_213538.mp4",
+                            "type": "VIDEO",
+                            "duration": "0:03:31.394",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 250000000 }
+                        }
+                    ]
+                },
+                {
+                    "duplicateId": "dup-lp-protected",
+                    "assets": [
+                        {
+                            "id": "lp-win",
+                            "originalFileName": "LP_CLIP.MOV",
+                            "type": "VIDEO",
+                            "duration": "0:00:03.000",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1440, "fileSizeInByte": 5000000 }
+                        },
+                        {
+                            "id": "lp-lose",
+                            "originalFileName": "LP_CLIP.MOV",
+                            "type": "VIDEO",
+                            "duration": "0:00:03.000",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1440, "fileSizeInByte": 4000000 }
+                        }
+                    ]
+                },
+                {
+                    "duplicateId": "dup-partial-lp",
+                    "assets": [
+                        {
+                            "id": "ph-win",
+                            "originalFileName": "PH_CLIP.MOV",
+                            "type": "VIDEO",
+                            "duration": "0:00:15.000",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 20000000 }
+                        },
+                        {
+                            "id": "ph-lp-lose",
+                            "originalFileName": "PH_CLIP.MOV",
+                            "type": "VIDEO",
+                            "duration": "0:00:15.000",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 15000000 }
+                        },
+                        {
+                            "id": "ph-dup-lose",
+                            "originalFileName": "PH_CLIP.MOV",
+                            "type": "VIDEO",
+                            "duration": "0:00:15.000",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 10000000 }
+                        }
+                    ]
+                },
+                {
+                    "duplicateId": "dup-short-rel-dur",
+                    "assets": [
+                        {
+                            "id": "dur-win",
+                            "originalFileName": "CLIP_A.mp4",
+                            "type": "VIDEO",
+                            "duration": "0:00:02.952",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1440, "fileSizeInByte": 5000000 }
+                        },
+                        {
+                            "id": "dur-lose",
+                            "originalFileName": "CLIP_A.mp4",
+                            "type": "VIDEO",
+                            "duration": "0:00:02.318",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1440, "fileSizeInByte": 4000000 }
+                        }
+                    ]
+                },
+                {
+                    "duplicateId": "dup-seq-burst",
+                    "assets": [
+                        {
+                            "id": "seq-win",
+                            "originalFileName": "IMG_6101.MOV",
+                            "type": "VIDEO",
+                            "duration": "0:00:10.000",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 1440, "exifImageHeight": 1920, "fileSizeInByte": 13000000 }
+                        },
+                        {
+                            "id": "seq-lose",
+                            "originalFileName": "IMG_6102.MOV",
+                            "type": "VIDEO",
+                            "duration": "0:00:10.000",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 1440, "exifImageHeight": 1920, "fileSizeInByte": 11000000 }
+                        }
+                    ]
+                },
+                {
+                    "duplicateId": "dup-time-delta",
+                    "assets": [
+                        {
+                            "id": "td-win",
+                            "originalFileName": "clip_a.mp4",
+                            "type": "VIDEO",
+                            "duration": "0:00:10.000",
+                            "fileCreatedAt": "2025-05-01T10:00:00Z",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 12000000 }
+                        },
+                        {
+                            "id": "td-lose",
+                            "originalFileName": "clip_b.mp4",
+                            "type": "VIDEO",
+                            "duration": "0:00:10.000",
+                            "fileCreatedAt": "2025-05-01T10:00:15Z",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 10000000 }
+                        }
+                    ]
+                }
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/albums"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&mock_server)
+            .await;
+
+        // Archive visibility mock mounted first (more specific matcher)
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .and(body_partial_json(json!({
+                "isTrashed": false,
+                "type": "IMAGE",
+                "withStacked": true,
+                "visibility": "archive",
+                "page": 1
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "assets": {
+                    "items": [
+                        {
+                            "id": "lp-still-archive",
+                            "originalFileName": "IMG_ARCH.HEIC",
+                            "type": "IMAGE",
+                            "isTrashed": false,
+                            "livePhotoVideoId": "ph-lp-lose"
+                        }
+                    ],
+                    "nextPage": null
+                }
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        // Timeline page 2 carries the Live Photo reference to `lp-lose`
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .and(body_partial_json(json!({
+                "isTrashed": false,
+                "type": "IMAGE",
+                "withStacked": true,
+                "page": 2
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "assets": {
+                    "items": [
+                        {
+                            "id": "lp-still-timeline",
+                            "originalFileName": "IMG_6035.HEIC",
+                            "type": "IMAGE",
+                            "isTrashed": false,
+                            "livePhotoVideoId": "lp-lose"
+                        }
+                    ],
+                    "nextPage": null
+                }
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        // Timeline page 1 triggers pagination to page 2
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .and(body_partial_json(json!({
+                "isTrashed": false,
+                "type": "IMAGE",
+                "withStacked": true,
+                "page": 1
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "assets": {
+                    "items": [
+                        {
+                            "id": "regular-img-p1",
+                            "originalFileName": "IMG_0001.HEIC",
+                            "type": "IMAGE",
+                            "isTrashed": false
+                        }
+                    ],
+                    "nextPage": "2"
+                }
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        for aid in [
+            "aac-orig", "aac-reenc", "lp-win", "lp-lose", "ph-win", "ph-lp-lose", "ph-dup-lose",
+            "dur-win", "dur-lose", "seq-win", "seq-lose", "td-win", "td-lose",
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/assets/{}/thumbnail", aid)))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_raw(scene_png.clone(), "image/png"),
+                )
+                .mount(&mock_server)
+                .await;
+        }
+
+        Mock::given(method("DELETE"))
+            .and(path("/api/assets"))
+            .and(body_json(json!({ "ids": ["aac-reenc"], "force": false })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/api/assets"))
+            .and(body_json(json!({ "ids": ["ph-dup-lose"], "force": false })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let tmp = TempDir::new().unwrap();
+        let db = CheckpointDB::connect(":memory:").await.unwrap();
+        let cfg = AppConfig {
+            db_path: tmp.path().join("dup_v9.db").to_str().unwrap().to_string(),
+            immich_url: mock_server.uri(),
+            immich_api_key: "secret-key".to_string(),
+            rate_limit_rps: 200.0,
+            max_retries: 0,
+            ..AppConfig::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+
+        let merged = run_merge_immich_duplicates(state.clone(), cfg, false)
+            .await
+            .unwrap();
+        assert_eq!(merged, 2, "dup-aac-ok and partial dup-partial-lp should merge");
+
+        let rep = state.duplicate_merge_report.read().await.clone().unwrap();
+        assert_eq!(rep.policy_version, DUPLICATE_MERGE_POLICY_VERSION);
+        let find = |id: &str| rep.entries.iter().find(|e| e.duplicate_id == id).unwrap();
+
+        assert_eq!(find("dup-aac-ok").verdict, DuplicateMergeVerdict::ReadyToMerge);
+        assert_eq!(find("dup-aac-ok").winner.id, "aac-orig");
+
+        assert_eq!(find("dup-lp-protected").verdict, DuplicateMergeVerdict::HeldBack);
+        assert!(find("dup-lp-protected").reason.contains("라이브포토"));
+
+        let partial = find("dup-partial-lp");
+        assert_eq!(partial.verdict, DuplicateMergeVerdict::PartialHold);
+        let ph_lp = partial.losers.iter().find(|l| l.asset.id == "ph-lp-lose").unwrap();
+        assert!(!ph_lp.trashed);
+        assert!(ph_lp.reason.contains("라이브포토"));
+        let ph_dup = partial.losers.iter().find(|l| l.asset.id == "ph-dup-lose").unwrap();
+        assert!(ph_dup.trashed);
+
+        assert_eq!(find("dup-short-rel-dur").verdict, DuplicateMergeVerdict::HeldBack);
+        assert!(find("dup-short-rel-dur").reason.contains("재생시간 차이"));
+
+        assert_eq!(find("dup-seq-burst").verdict, DuplicateMergeVerdict::HeldBack);
+        assert!(find("dup-seq-burst").reason.contains("연번 파일명"));
+
+        assert_eq!(find("dup-time-delta").verdict, DuplicateMergeVerdict::HeldBack);
+        assert!(find("dup-time-delta").reason.contains("동영상 촬영시각 15초 차이"));
+    }
+
+    // Part B: Archive-pass HTTP 500 Fail-Closed (after timeline succeeds) skips video thumbnail fetches
+    {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/duplicates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "duplicateId": "dup-lp-fail-closed",
+                    "assets": [
+                        {
+                            "id": "fc-win",
+                            "originalFileName": "CLIP_FC.mp4",
+                            "type": "VIDEO",
+                            "duration": "0:00:20.000",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 20000000 }
+                        },
+                        {
+                            "id": "fc-lose",
+                            "originalFileName": "CLIP_FC.mp4",
+                            "type": "VIDEO",
+                            "duration": "0:00:20.000",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 10000000 }
+                        }
+                    ]
+                }
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/albums"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&mock_server)
+            .await;
+
+        // Archive pass fails with 500
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .and(body_partial_json(json!({ "visibility": "archive" })))
+            .respond_with(ResponseTemplate::new(500).set_body_string("archive boom"))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        // Timeline pass succeeds
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "assets": { "items": [], "nextPage": null }
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        for aid in ["fc-win", "fc-lose"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/assets/{}/thumbnail", aid)))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&mock_server)
+                .await;
+        }
+
+        Mock::given(method("DELETE"))
+            .and(path("/api/assets"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+
+        let tmp = TempDir::new().unwrap();
+        let db = CheckpointDB::connect(":memory:").await.unwrap();
+        let cfg = AppConfig {
+            db_path: tmp.path().join("dup_v9_fc.db").to_str().unwrap().to_string(),
+            immich_url: mock_server.uri(),
+            immich_api_key: "secret-key".to_string(),
+            rate_limit_rps: 200.0,
+            max_retries: 0,
+            ..AppConfig::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+
+        let merged = run_merge_immich_duplicates(state.clone(), cfg, false)
+            .await
+            .unwrap();
+        assert_eq!(merged, 0, "video auto-merge must fail closed on archive LP lookup error");
+
+        let rep = state.duplicate_merge_report.read().await.clone().unwrap();
+        let entry = rep
+            .entries
+            .iter()
+            .find(|e| e.duplicate_id == "dup-lp-fail-closed")
+            .unwrap();
+        assert_eq!(entry.verdict, DuplicateMergeVerdict::HeldBack);
+        assert!(entry.reason.contains("Fail-Closed"));
+        assert!(entry.fingerprint.is_none(), "transient lookup failure must not be fingerprinted");
+    }
+
+    // Part C: Image-only + mixed IMAGE-winner/VIDEO-loser run makes ZERO /api/search/metadata calls
+    {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/duplicates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "duplicateId": "dup-mixed-img-win",
+                    "assets": [
+                        {
+                            "id": "mix-img-win",
+                            "originalFileName": "MIX_1.HEIC",
+                            "type": "IMAGE",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 4032, "exifImageHeight": 3024, "fileSizeInByte": 3000000 }
+                        },
+                        {
+                            "id": "mix-vid-lose",
+                            "originalFileName": "MIX_1.MOV",
+                            "type": "VIDEO",
+                            "duration": "0:00:05.000",
+                            "isTrashed": false,
+                            "thumbhash": "th",
+                            "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1080, "fileSizeInByte": 1000000 }
+                        }
+                    ]
+                }
+            ])))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/albums"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/search/metadata"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+
+        for aid in ["mix-img-win", "mix-vid-lose"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/assets/{}/thumbnail", aid)))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_raw(scene_png.clone(), "image/png"),
+                )
+                .mount(&mock_server)
+                .await;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let db = CheckpointDB::connect(":memory:").await.unwrap();
+        let cfg = AppConfig {
+            db_path: tmp.path().join("dup_v9_img_only.db").to_str().unwrap().to_string(),
+            immich_url: mock_server.uri(),
+            immich_api_key: "secret-key".to_string(),
+            rate_limit_rps: 200.0,
+            max_retries: 0,
+            ..AppConfig::default()
+        };
+        let state = AppState::new(db, cfg.clone());
+
+        let merged = run_merge_immich_duplicates(state, cfg, true)
+            .await
+            .unwrap();
+        assert_eq!(merged, 0);
     }
 }

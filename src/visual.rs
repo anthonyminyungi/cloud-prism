@@ -71,6 +71,7 @@ const VIDEO_SAFE_MIN_RGB_CORRELATION: f32 = 0.90;
 const VIDEO_SAFE_MAX_CHROMA_MAE: f32 = 0.10;
 pub(crate) const VIDEO_MAX_DURATION_ABS_DIFF_SECS: f64 = 2.0;
 pub(crate) const VIDEO_MAX_DURATION_REL_DIFF: f64 = 0.05;
+pub(crate) const VIDEO_STRICT_ROUNDING_SECS: f64 = 0.25;
 
 const PATCH_LUMA_SIZE: usize = 128;
 const PATCH_BLOCK_SIZE: usize = 8; // 128x128 (16x16), 64x256 (8x32), 256x64 (32x8); 2x on high-res preview
@@ -3670,6 +3671,19 @@ pub fn verify_visual_duplicate_video_pair(
     }
 }
 
+/// Strict video duration parity check used by Smart Merge to close short-clip relative-gap
+/// holes (e.g. 2.95s vs 2.32s = 21.5% diff) and long-clip truncation holes (3600s vs 3565s)
+/// while still tolerating AAC priming padding (<= 0.25s) and normal rounding (<= 2.0s AND <= 5%).
+pub fn is_strict_video_duration_compatible(dw: f64, dl: f64) -> bool {
+    if !dw.is_finite() || !dl.is_finite() || dw <= 0.0 || dl <= 0.0 {
+        return false;
+    }
+    let abs_diff = (dw - dl).abs();
+    let rel_diff = abs_diff / dw.max(dl).max(1e-6);
+    abs_diff <= VIDEO_STRICT_ROUNDING_SECS
+        || (abs_diff <= VIDEO_MAX_DURATION_ABS_DIFF_SECS && rel_diff <= VIDEO_MAX_DURATION_REL_DIFF)
+}
+
 pub fn is_aspect_ratio_compatible(a: &ImageSignature, b: &ImageSignature) -> bool {
     let max_ar = a.aspect_ratio.max(b.aspect_ratio).max(1e-9);
     let diff = ((a.aspect_ratio - b.aspect_ratio).abs() / max_ar).clamp(0.0, 1.0);
@@ -4234,6 +4248,17 @@ mod tests {
         let ok =
             verify_visual_duplicate_video_pair(Some(&sig_a), Some(&sig_b), Some(60.0), Some(59.5));
         assert!(ok.is_ok());
+
+        // 5. Strict duration parity helper for Smart Merge Policy v9
+        assert!(is_strict_video_duration_compatible(211.33, 211.394));
+        assert!(is_strict_video_duration_compatible(1.136, 1.207));
+        assert!(is_strict_video_duration_compatible(60.0, 59.5));
+        assert!(!is_strict_video_duration_compatible(2.952, 2.318));
+        assert!(!is_strict_video_duration_compatible(10.913, 9.845));
+        assert!(!is_strict_video_duration_compatible(3600.0, 3565.0));
+        assert!(!is_strict_video_duration_compatible(0.0, 1.0));
+        assert!(!is_strict_video_duration_compatible(-1.0, 1.0));
+        assert!(!is_strict_video_duration_compatible(f64::NAN, 10.0));
     }
 
     #[test]

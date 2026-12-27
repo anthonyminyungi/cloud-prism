@@ -9,7 +9,7 @@ use crate::immich_db::{ImmichDbClient, ImmichDbRenameError, ImmichFilenameUpdate
 use crate::limiter::RateLimiter;
 use crate::state::{AppState, JobState};
 use crate::targets::immich::{
-    asset_capture_iso, asset_exif_capture_iso, asset_stack_id,
+    asset_capture_epoch_secs, asset_capture_iso, asset_exif_capture_iso, asset_stack_id,
     build_duplicate_merge_plan_with_winner, decode_immich_checksum_to_hex,
     evaluate_duplicate_group, has_camera_exif, normalized_asset_media_kind,
     parse_immich_duration_secs, DuplicateGroupEvaluation, DuplicateMergePlan,
@@ -20,10 +20,10 @@ use crate::visual::{
     detect_burst_metadata_mismatch_with_exif, detect_partial_edit_pair,
     evaluate_distinct_group_candidate, evaluate_stack_sequence_candidate,
     extract_trusted_capture_epoch_ms, find_longest_stackable_subrun,
-    is_same_unique_asset_stem_pair, parse_capture_iso_epoch_ms, verify_duplicate_pair_advanced,
-    verify_ultra_strict_burst_override, verify_visual_duplicate_video_pair, BurstFrameInput,
-    DuplicatePairContext, HighResPreviewOutcome, ImageSignature, StackCandidateKind,
-    VisualSimilarity,
+    is_same_unique_asset_stem_pair, is_strict_video_duration_compatible,
+    parse_capture_iso_epoch_ms, verify_duplicate_pair_advanced, verify_ultra_strict_burst_override,
+    verify_visual_duplicate_video_pair, BurstFrameInput, DuplicatePairContext,
+    HighResPreviewOutcome, ImageSignature, StackCandidateKind, VisualSimilarity,
 };
 use anyhow::{anyhow, Result};
 use futures::stream::{self, StreamExt};
@@ -35,6 +35,7 @@ use std::sync::Arc;
 const DUP_MERGE_VERIFY_CHUNK_SIZE: usize = 8;
 const DUP_MERGE_VERIFY_CONCURRENCY: usize = 4;
 const DUP_MERGE_HIRES_RETRY_DELAY_MS: u64 = 500;
+const DUP_MERGE_LIVE_PHOTO_PAGE_SIZE: u32 = 1000;
 
 /// Per-asset 2nd-pass high-res (`size=preview`) signature, fetched once per chunk and shared by
 /// every pair that needs it (a winner is no longer re-downloaded for each of its losers).
@@ -1452,6 +1453,81 @@ async fn run_merge_immich_duplicates_core(
         albums_preloaded = all_ok;
     }
 
+    // Collect active Live Photo companion video IDs only when at least one video group can reach
+    // Guard #1 (online video winner + at least one unstacked video loser).
+    // Fail-closed: if the lookup fails, video auto-merges are held with transient state so no
+    // companion `.MOV` can be trashed without checking Live Photo references.
+    let has_video_plans = plans.iter().any(|p| {
+        !p.winner.is_offline
+            && normalized_asset_media_kind(&p.winner) == "VIDEO"
+            && p.losers.iter().any(|l| {
+                normalized_asset_media_kind(l) == "VIDEO" && asset_stack_id(l).is_none()
+            })
+    });
+    let mut referenced_live_video_ids: HashSet<String> = HashSet::new();
+    let mut live_photo_lookup_failed = false;
+    if has_video_plans {
+        let mut scanned_lp_images: u64 = 0;
+        'lp_scan: for vis in [None, Some("archive")] {
+            let mut page: u32 = 1;
+            loop {
+                if state.is_stopping() {
+                    break 'lp_scan;
+                }
+                match immich_target
+                    .search_active_images_page(page, DUP_MERGE_LIVE_PHOTO_PAGE_SIZE, vis)
+                    .await
+                {
+                    Ok((items, next_page)) => {
+                        scanned_lp_images += items.len() as u64;
+                        for asset in items {
+                            if asset.is_trashed {
+                                continue;
+                            }
+                            if let Some(vid_id) = asset
+                                .live_photo_video_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                referenced_live_video_ids.insert(vid_id.to_string());
+                            }
+                        }
+                        state
+                            .emit_progress_throttled("repair", JobState::Syncing, None, || {
+                                format!(
+                                    "[{}] 활성 라이브포토 연결 영상 조회 중... (사진 {}장 스캔, 연결 영상 {}건 확인)",
+                                    mode_tag,
+                                    scanned_lp_images,
+                                    referenced_live_video_ids.len()
+                                )
+                            })
+                            .await;
+                        match next_page {
+                            Some(np) => page = np,
+                            None => break,
+                        }
+                    }
+                    Err(err) => {
+                        live_photo_lookup_failed = true;
+                        state
+                            .emit_warn(
+                                "repair",
+                                JobState::Syncing,
+                                None,
+                                format!(
+                                    "[{}] 활성 라이브포토 연결 영상 조회 실패로 동영상 자동 병합을 보류합니다(Fail-Closed): {}",
+                                    mode_tag, err
+                                ),
+                            )
+                            .await;
+                        break 'lp_scan;
+                    }
+                }
+            }
+        }
+    }
+
     let total_plans = (plans.len() + carried_entries.len()) as u64;
     let mut merged_groups = 0u64;
     let mut trashed_assets = 0u64;
@@ -1485,6 +1561,9 @@ async fn run_merge_immich_duplicates_core(
                 continue;
             }
             let winner_kind = normalized_asset_media_kind(&p.winner);
+            if winner_kind == "VIDEO" && live_photo_lookup_failed {
+                continue;
+            }
             let group_prefers_preview = winner_kind == "IMAGE"
                 && (should_prefer_preview_for_asset(&p.winner)
                     || p.losers.iter().any(should_prefer_preview_for_asset));
@@ -2026,6 +2105,68 @@ async fn run_merge_immich_duplicates_core(
                         continue;
                     }
 
+                    // Guard #1: Live Photo companion video protection (Fail-Closed on lookup error)
+                    if winner_kind == "VIDEO" && live_photo_lookup_failed {
+                        had_transient_hold = true;
+                        skipped_visual_losers += 1;
+                        let reason =
+                            "활성 라이브포토 연결 영상 조회 실패(Fail-Closed)로 동영상 자동 병합 보류"
+                                .to_string();
+                        hold_reasons.push(reason.clone());
+                        loser_reports.push(loser_entry_from_sim(
+                            loser,
+                            false,
+                            None,
+                            reason.clone(),
+                        ));
+                        state
+                            .emit_warn(
+                                "repair",
+                                JobState::Syncing,
+                                Some(loser.original_file_name.clone()),
+                                format!(
+                                    "[{}] 동영상 보호 가드로 병합 보류 ({} ↔ {}): {}",
+                                    mode_tag,
+                                    loser.original_file_name,
+                                    initial_plan.winner.original_file_name,
+                                    reason
+                                ),
+                            )
+                            .await;
+                        continue;
+                    }
+                    if winner_kind == "VIDEO" && referenced_live_video_ids.contains(loser.id.trim())
+                    {
+                        // Intentionally leaves `had_transient_hold = false` so the hold fails safe
+                        // and carries over until the next Dry-Run re-checks Live Photo references.
+                        skipped_visual_losers += 1;
+                        let reason =
+                            "활성 라이브포토(Live Photo)에서 참조 중인 연결 영상(livePhotoVideoId) — 삭제 금지 · 병합 보류"
+                                .to_string();
+                        hold_reasons.push(reason.clone());
+                        loser_reports.push(loser_entry_from_sim(
+                            loser,
+                            false,
+                            None,
+                            reason.clone(),
+                        ));
+                        state
+                            .emit_warn(
+                                "repair",
+                                JobState::Syncing,
+                                Some(loser.original_file_name.clone()),
+                                format!(
+                                    "[{}] 동영상 보호 가드로 병합 보류 ({} ↔ {}): {}",
+                                    mode_tag,
+                                    loser.original_file_name,
+                                    initial_plan.winner.original_file_name,
+                                    reason
+                                ),
+                            )
+                            .await;
+                        continue;
+                    }
+
                     let loser_sig = chunk_sigs.get(&loser.id).and_then(|(s, _, _)| s.as_ref());
                     if winner_sig.is_none() || loser_sig.is_none() {
                         had_transient_hold = true;
@@ -2038,17 +2179,91 @@ async fn run_merge_immich_duplicates_core(
                         loser_duration,
                     ) {
                         Ok(sim) => {
-                            verified_losers.push(loser.clone());
-                            loser_reports.push(loser_entry_from_sim(
-                                loser,
-                                true,
-                                Some(sim),
-                                format!(
-                                    "동영상 썸네일·비율·재생시간 검증 통과 (유사도 {:.1}%, dHash {}/64)",
-                                    sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
-                                    sim.dhash_distance
-                                ),
-                            ));
+                            let mut video_guard_reasons: Vec<String> = Vec::new();
+
+                            // Guard #2: Strict relative/rounding duration gate
+                            if let (Some(dw), Some(dl)) = (winner_duration, loser_duration) {
+                                if !is_strict_video_duration_compatible(dw, dl) {
+                                    video_guard_reasons.push(format!(
+                                        "영상 재생시간 차이 ({:.1}초 ↔ {:.1}초)",
+                                        dw, dl
+                                    ));
+                                }
+                            }
+
+                            // Guard #3: Sequential filename / EXIF capture-time / EXIF-missing epoch burst guard
+                            let loser_exif_capture_iso = asset_exif_capture_iso(loser);
+                            let loser_has_camera_exif = has_camera_exif(loser);
+                            let mut has_time_delta_reason = false;
+                            if let Some(burst_reason) = detect_burst_metadata_mismatch_with_exif(
+                                &initial_plan.winner.original_file_name,
+                                winner_exif_capture_iso.as_deref(),
+                                winner_has_camera_exif,
+                                &loser.original_file_name,
+                                loser_exif_capture_iso.as_deref(),
+                                loser_has_camera_exif,
+                            ) {
+                                if burst_reason.contains("촬영시각") {
+                                    has_time_delta_reason = true;
+                                }
+                                video_guard_reasons.push(burst_reason);
+                            }
+
+                            let same_unique_stem = is_same_unique_asset_stem_pair(
+                                &initial_plan.winner.original_file_name,
+                                &loser.original_file_name,
+                            );
+                            if !same_unique_stem && !has_time_delta_reason {
+                                let winner_epoch = asset_capture_epoch_secs(&initial_plan.winner);
+                                let loser_epoch = asset_capture_epoch_secs(loser);
+                                if let (Some(we), Some(le)) = (winner_epoch, loser_epoch) {
+                                    let delta = we.abs_diff(le);
+                                    if (2..=600).contains(&delta) {
+                                        video_guard_reasons.push(format!(
+                                            "동영상 촬영시각 {}초 차이(연속 촬영 의심)",
+                                            delta
+                                        ));
+                                    }
+                                }
+                            }
+
+                            if !video_guard_reasons.is_empty() {
+                                skipped_visual_losers += 1;
+                                let reason = video_guard_reasons.join(" · ");
+                                hold_reasons.push(reason.clone());
+                                loser_reports.push(loser_entry_from_sim(
+                                    loser,
+                                    false,
+                                    Some(sim),
+                                    reason.clone(),
+                                ));
+                                state
+                                    .emit_warn(
+                                        "repair",
+                                        JobState::Syncing,
+                                        Some(loser.original_file_name.clone()),
+                                        format!(
+                                            "[{}] 동영상 보호 가드로 병합 보류 ({} ↔ {}): {}",
+                                            mode_tag,
+                                            loser.original_file_name,
+                                            initial_plan.winner.original_file_name,
+                                            reason
+                                        ),
+                                    )
+                                    .await;
+                            } else {
+                                verified_losers.push(loser.clone());
+                                loser_reports.push(loser_entry_from_sim(
+                                    loser,
+                                    true,
+                                    Some(sim),
+                                    format!(
+                                        "동영상 썸네일·비율·재생시간 검증 통과 (유사도 {:.1}%, dHash {}/64)",
+                                        sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+                                        sim.dhash_distance
+                                    ),
+                                ));
+                            }
                         }
                         Err((sim_opt, reason)) => {
                             skipped_visual_losers += 1;

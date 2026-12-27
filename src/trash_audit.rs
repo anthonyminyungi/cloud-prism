@@ -20,7 +20,7 @@ use crate::visual::{
     extract_trusted_capture_epoch_ms, is_same_unique_asset_stem_pair, parse_capture_iso_epoch_ms,
     verify_duplicate_pair_advanced, DuplicatePairContext, SecondaryVisualGuardViolation,
     SAFE_MAX_DHASH_DISTANCE, SAFE_MIN_RGB_CORRELATION, VIDEO_MAX_DURATION_ABS_DIFF_SECS,
-    VIDEO_MAX_DURATION_REL_DIFF,
+    VIDEO_MAX_DURATION_REL_DIFF, VIDEO_STRICT_ROUNDING_SECS,
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -50,7 +50,6 @@ const TRASH_AUDIT_HIRES_RETRY_DELAY_MS: u64 = 500;
 const MAX_HIRES_CACHE_ENTRIES: usize = 256;
 const VIDEO_DURATION_DOWNGRADE_ABS_SECS: f64 = 1.0;
 const VIDEO_DURATION_DOWNGRADE_REL: f64 = 0.01;
-const VIDEO_STRICT_ROUNDING_SECS: f64 = 0.25;
 const VIDEO_FILESIZE_DOWNGRADE_RATIO: f64 = 1.5;
 const VIDEO_PREVIEW_MAX_COLOR_MAE: f32 = 0.08;
 const VIDEO_PREVIEW_MAX_PATCH_MAE: f32 = 0.12;
@@ -828,7 +827,7 @@ async fn get_or_fetch_active_hires_signature(
     result
 }
 
-/// Builds `DuplicatePairContext` in exact Smart-Merge Policy v8 semantics with
+/// Builds `DuplicatePairContext` in exact Smart-Merge Policy v9 semantics with
 /// `winner` = surviving active asset and `loser` = trashed asset (preserving crop directionality).
 fn build_trash_pair_context(
     winner_meta: &ActiveImageMeta,
@@ -895,7 +894,7 @@ fn build_trash_pair_context(
     }
 }
 
-/// Classifies an image candidate pair using Smart-Merge Policy v8's `verify_duplicate_pair_advanced`
+/// Classifies an image candidate pair using Smart-Merge Policy v9's `verify_duplicate_pair_advanced`
 /// while preserving reverse-audit's `check_quality_regression` guard and existing fallback messages.
 #[allow(clippy::too_many_arguments)]
 fn classify_image_candidate_with_signatures(
