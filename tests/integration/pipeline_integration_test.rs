@@ -10069,3 +10069,245 @@ async fn test_merge_immich_duplicates_policy_v9_video_live_photo_strict_duration
         assert_eq!(merged, 0);
     }
 }
+
+#[tokio::test]
+async fn test_audit_immich_trash_policy_v7_video_keyframe_drift_relaxation() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use mybox_immich_sync::trash_audit::{
+        run_audit_immich_trash_with_limit, TrashAuditVerdict, TRASH_AUDIT_POLICY_VERSION,
+    };
+    use mybox_immich_sync::visual::{compare_signatures, decode_high_res_image_signature};
+    use std::io::Cursor;
+    use wiremock::matchers::{body_partial_json, query_param};
+
+    fn make_base_and_drift_frames(w: u32, h: u32) -> (Vec<u8>, Vec<u8>) {
+        let mut base = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w.max(1) as f32;
+                let fy = y as f32 / h.max(1) as f32;
+                let (r, g, b) = (
+                    (40.0 + fx * 180.0) as u8,
+                    (70.0 + fy * 140.0) as u8,
+                    (200.0 - fx * 120.0) as u8,
+                );
+                base.put_pixel(x, y, Rgb([r, g, b]));
+            }
+        }
+        // Simulate 1-2 frame localized motion drift with a small neutral luminance block:
+        // drives max_patch_mae > 0.12 while keeping chroma_mae ~ 0, rgb_corr >= 0.95, dHash <= 6.
+        let mut drifted = base.clone();
+        for y in 8..22 {
+            for x in 8..28 {
+                drifted.put_pixel(x, y, Rgb([235, 235, 235]));
+            }
+        }
+        let mut b1 = Cursor::new(Vec::new());
+        base.write_to(&mut b1, ImageFormat::Png).unwrap();
+        let mut b2 = Cursor::new(Vec::new());
+        drifted.write_to(&mut b2, ImageFormat::Png).unwrap();
+        (b1.into_inner(), b2.into_inner())
+    }
+
+    let (base_png, drift_png) = make_base_and_drift_frames(160, 120);
+    let sig_base = decode_high_res_image_signature(&base_png).unwrap();
+    let sig_drift = decode_high_res_image_signature(&drift_png).unwrap();
+    let sim = compare_signatures(&sig_base, &sig_drift);
+    assert!(
+        sim.max_patch_mae > 0.12,
+        "fixture must exceed strict patch threshold to test drift relaxation: max_patch_mae={}",
+        sim.max_patch_mae
+    );
+    assert!(
+        sim.dhash_distance <= 6 && sim.rgb_correlation >= 0.95 && sim.chroma_mae <= 0.03 && sim.color_mae <= 0.08,
+        "fixture must satisfy global drift thresholds: {:?}",
+        sim
+    );
+
+    let mock_server = MockServer::start().await;
+    let temp_dir = TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("trash_v7_drift.db");
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "withDeleted": true, "visibility": "archive" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "withDeleted": true })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "v-drift-pass",
+                        "originalFileName": "IMG_7753.MOV",
+                        "isTrashed": true,
+                        "type": "VIDEO",
+                        "duplicateId": "dup-drift-pass",
+                        "duration": "0:01:35.527",
+                        "fileCreatedAt": "2024-06-01T10:00:00Z",
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1440, "fileSizeInByte": 59000000 }
+                    },
+                    {
+                        "id": "v-drift-larger",
+                        "originalFileName": "IMG_6101.MOV",
+                        "isTrashed": true,
+                        "type": "VIDEO",
+                        "duplicateId": "dup-drift-larger",
+                        "duration": "0:00:10.842",
+                        "fileCreatedAt": "2024-06-02T10:00:00Z",
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1440, "fileSizeInByte": 13860000 }
+                    },
+                    {
+                        "id": "v-drift-diff-stem",
+                        "originalFileName": "V20220101_073039000_UUID.mp4",
+                        "isTrashed": true,
+                        "type": "VIDEO",
+                        "duplicateId": "dup-drift-diff-stem",
+                        "duration": "0:00:20.354",
+                        "fileCreatedAt": "2024-06-03T10:00:00Z",
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1440, "fileSizeInByte": 7460000 }
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "isTrashed": false, "type": "IMAGE" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "isTrashed": false, "type": "VIDEO", "visibility": "archive" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": { "items": [], "nextPage": null }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/metadata"))
+        .and(body_partial_json(json!({ "isTrashed": false, "type": "VIDEO" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "assets": {
+                "items": [
+                    {
+                        "id": "v-active-orig",
+                        "originalFileName": "IMG_7753.MOV",
+                        "isTrashed": false,
+                        "type": "VIDEO",
+                        "duplicateId": "dup-drift-pass",
+                        "duration": "0:01:35.458",
+                        "fileCreatedAt": "2024-06-01T10:00:00Z",
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1440, "fileSizeInByte": 212000000 }
+                    },
+                    {
+                        "id": "v-active-small",
+                        "originalFileName": "IMG_6101.MOV",
+                        "isTrashed": false,
+                        "type": "VIDEO",
+                        "duplicateId": "dup-drift-larger",
+                        "duration": "0:00:10.913",
+                        "fileCreatedAt": "2024-06-02T10:00:00Z",
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1440, "fileSizeInByte": 13090000 }
+                    },
+                    {
+                        "id": "v-active-orig2",
+                        "originalFileName": "IMG_6072.MOV",
+                        "isTrashed": false,
+                        "type": "VIDEO",
+                        "duplicateId": "dup-drift-diff-stem",
+                        "duration": "0:00:20.350",
+                        "fileCreatedAt": "2024-06-03T10:00:00Z",
+                        "exifInfo": { "exifImageWidth": 1920, "exifImageHeight": 1440, "fileSizeInByte": 25860000 }
+                    }
+                ],
+                "nextPage": null
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/search/smart"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&mock_server)
+        .await;
+
+    // 1st-pass thumbnails match identically; 2nd-pass previews carry the localized keyframe drift.
+    for aid in [
+        "v-drift-pass",
+        "v-drift-larger",
+        "v-drift-diff-stem",
+        "v-active-orig",
+        "v-active-small",
+        "v-active-orig2",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "thumbnail"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(base_png.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+    }
+    for aid in ["v-active-orig", "v-active-small", "v-active-orig2"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "preview"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(base_png.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+    }
+    for aid in ["v-drift-pass", "v-drift-larger", "v-drift-diff-stem"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/assets/{}/thumbnail", aid)))
+            .and(query_param("size", "preview"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(drift_png.clone(), "image/png"))
+            .mount(&mock_server)
+            .await;
+    }
+
+    let db = CheckpointDB::connect(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    let cfg = AppConfig {
+        db_path: db_path.to_str().unwrap().to_string(),
+        immich_url: mock_server.uri(),
+        immich_api_key: "test-key".to_string(),
+        rate_limit_rps: 200.0,
+        max_retries: 0,
+        ..AppConfig::default()
+    };
+    let state = AppState::new(db, cfg.clone());
+
+    let safe_found = run_audit_immich_trash_with_limit(state.clone(), cfg, true, None)
+        .await
+        .unwrap();
+    assert_eq!(safe_found, 1);
+
+    let rep = state.trash_audit_report.read().await.clone().unwrap();
+    assert_eq!(rep.policy_version, TRASH_AUDIT_POLICY_VERSION);
+    let find = |id: &str| rep.entries.iter().find(|e| e.trashed.id == id).unwrap();
+
+    assert_eq!(find("v-drift-pass").verdict, TrashAuditVerdict::SafeDuplicate);
+    assert!(find("v-drift-pass").reason.contains("키프레임 오차 허용 통과"));
+
+    assert_eq!(find("v-drift-larger").verdict, TrashAuditVerdict::NeedsReview);
+    assert!(find("v-drift-larger").reason.contains("국소 세부 차이"));
+
+    assert_eq!(find("v-drift-diff-stem").verdict, TrashAuditVerdict::NeedsReview);
+    assert!(find("v-drift-diff-stem").reason.contains("국소 세부 차이"));
+}

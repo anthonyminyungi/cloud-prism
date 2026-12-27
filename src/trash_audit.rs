@@ -19,8 +19,8 @@ use crate::visual::{
     classify_content_domain, collect_secondary_visual_guard_violations,
     extract_trusted_capture_epoch_ms, is_same_unique_asset_stem_pair, parse_capture_iso_epoch_ms,
     verify_duplicate_pair_advanced, DuplicatePairContext, SecondaryVisualGuardViolation,
-    SAFE_MAX_DHASH_DISTANCE, SAFE_MIN_RGB_CORRELATION, VIDEO_MAX_DURATION_ABS_DIFF_SECS,
-    VIDEO_MAX_DURATION_REL_DIFF, VIDEO_STRICT_ROUNDING_SECS,
+    SAFE_MAX_ASPECT_RATIO_DIFF, SAFE_MAX_DHASH_DISTANCE, SAFE_MIN_RGB_CORRELATION,
+    VIDEO_MAX_DURATION_ABS_DIFF_SECS, VIDEO_MAX_DURATION_REL_DIFF, VIDEO_STRICT_ROUNDING_SECS,
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -54,8 +54,14 @@ const VIDEO_FILESIZE_DOWNGRADE_RATIO: f64 = 1.5;
 const VIDEO_PREVIEW_MAX_COLOR_MAE: f32 = 0.08;
 const VIDEO_PREVIEW_MAX_PATCH_MAE: f32 = 0.12;
 const VIDEO_PREVIEW_MAX_P98_LUMA_DIFF: f32 = 0.20;
+const VIDEO_PREVIEW_KEYFRAME_DRIFT_MAX_DUR_DIFF_SECS: f64 = 0.15;
+const VIDEO_PREVIEW_KEYFRAME_DRIFT_MAX_CAPTURE_DELTA_SECS: u64 = 1;
+const VIDEO_PREVIEW_KEYFRAME_DRIFT_MAX_DHASH: u32 = 6;
+const VIDEO_PREVIEW_KEYFRAME_DRIFT_MIN_RGB_CORR: f32 = 0.95;
+const VIDEO_PREVIEW_KEYFRAME_DRIFT_MAX_CHROMA_MAE: f32 = 0.03;
+const VIDEO_PREVIEW_KEYFRAME_DRIFT_MAX_COLOR_MAE: f32 = VIDEO_PREVIEW_MAX_COLOR_MAE;
 
-pub const TRASH_AUDIT_POLICY_VERSION: u32 = 6;
+pub const TRASH_AUDIT_POLICY_VERSION: u32 = 7;
 
 fn default_media_kind_image() -> String {
     "IMAGE".to_string()
@@ -1977,6 +1983,61 @@ async fn evaluate_single_trashed_image(
     }
 }
 
+/// Returns true when a video pair's 2nd-pass high-res preview failed ONLY the pixel-aligned
+/// local patch / p98 thresholds (1-2 frame keyframe extraction drift between original and
+/// re-encoded copy), while strong identity & quality-non-regression evidence holds:
+/// - Identical unique normalized filename stem (`is_same_unique_asset_stem_pair`)
+/// - Capture timestamps within 1 second (`|dt| <= 1s`, both present)
+/// - Duration difference within AAC priming drift (`<= 0.15s`, both present)
+/// - Trashed file size does NOT exceed active surviving file size (`ts <= ms`, both present)
+/// - Strong global structural & color agreement (`dHash <= 6`, `rgb_correlation >= 0.95`,
+///   `chroma_mae <= 0.03`, `color_mae <= 0.08`, `!low_variance_warning`)
+fn is_video_preview_keyframe_drift_safe(
+    trashed: &TrashAuditAssetSummary,
+    trashed_epoch: Option<i64>,
+    matched: &TrashAuditAssetSummary,
+    matched_epoch: Option<i64>,
+    hi_sim: &VisualSimilarity,
+) -> bool {
+    if hi_sim.low_variance_warning {
+        return false;
+    }
+    if !is_same_unique_asset_stem_pair(&trashed.original_file_name, &matched.original_file_name) {
+        return false;
+    }
+    let time_ok = matches!(
+        (trashed_epoch, matched_epoch),
+        (Some(te), Some(me)) if te.abs_diff(me) <= VIDEO_PREVIEW_KEYFRAME_DRIFT_MAX_CAPTURE_DELTA_SECS
+    );
+    if !time_ok {
+        return false;
+    }
+    let dur_ok = matches!(
+        (trashed.duration_secs, matched.duration_secs),
+        (Some(td), Some(md))
+            if td.is_finite()
+                && md.is_finite()
+                && td > 0.0
+                && md > 0.0
+                && (td - md).abs() <= VIDEO_PREVIEW_KEYFRAME_DRIFT_MAX_DUR_DIFF_SECS
+    );
+    if !dur_ok {
+        return false;
+    }
+    let size_ok = matches!(
+        (trashed.file_size, matched.file_size),
+        (Some(ts), Some(ms)) if ts > 0 && ms > 0 && ts <= ms
+    );
+    if !size_ok {
+        return false;
+    }
+    hi_sim.aspect_ratio_diff <= SAFE_MAX_ASPECT_RATIO_DIFF
+        && hi_sim.dhash_distance <= VIDEO_PREVIEW_KEYFRAME_DRIFT_MAX_DHASH
+        && hi_sim.rgb_correlation >= VIDEO_PREVIEW_KEYFRAME_DRIFT_MIN_RGB_CORR
+        && hi_sim.chroma_mae <= VIDEO_PREVIEW_KEYFRAME_DRIFT_MAX_CHROMA_MAE
+        && hi_sim.color_mae <= VIDEO_PREVIEW_KEYFRAME_DRIFT_MAX_COLOR_MAE
+}
+
 fn duration_sort_key_ms(trashed_duration: Option<f64>, cand_duration: Option<f64>) -> u64 {
     match (trashed_duration, cand_duration) {
         (Some(td), Some(cd)) if td.is_finite() && cd.is_finite() => {
@@ -2402,34 +2463,51 @@ async fn evaluate_single_trashed_video(
                     trashed_summary.duration_secs,
                 ) {
                     Ok(hi_sim) => {
-                        let mut hi_extra_reasons = Vec::new();
+                        let mut hi_hard_reasons = Vec::new();
+                        let mut hi_drift_reasons = Vec::new();
                         if hi_sim.color_mae > VIDEO_PREVIEW_MAX_COLOR_MAE {
-                            hi_extra_reasons.push(format!("밝기·노출 차이 {:.3}", hi_sim.color_mae));
+                            hi_hard_reasons.push(format!("밝기·노출 차이 {:.3}", hi_sim.color_mae));
                         }
                         if hi_sim.max_patch_mae > VIDEO_PREVIEW_MAX_PATCH_MAE {
-                            hi_extra_reasons.push(format!(
+                            hi_drift_reasons.push(format!(
                                 "국소 세부 차이 {:.1}%",
                                 hi_sim.max_patch_mae * 100.0
                             ));
                         }
                         if hi_sim.p98_luma_diff > VIDEO_PREVIEW_MAX_P98_LUMA_DIFF {
-                            hi_extra_reasons.push(format!(
+                            hi_drift_reasons.push(format!(
                                 "상위2% 변화 {:.1}%",
                                 hi_sim.p98_luma_diff * 100.0
                             ));
                         }
                         final_sim_opt = Some(hi_sim);
-                        if hi_extra_reasons.is_empty() {
+                        if hi_hard_reasons.is_empty() && hi_drift_reasons.is_empty() {
                             reason = format!(
                                 "활성 사진첩에 동등 이상 화질·재생시간의 동일 동영상 보관본 생존 확인 · 고해상도 프리뷰 정밀 검증 통과 (유사도 {:.1}%, dHash {}/64)",
                                 hi_sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
                                 hi_sim.dhash_distance
                             );
+                        } else if hi_hard_reasons.is_empty()
+                            && is_video_preview_keyframe_drift_safe(
+                                &trashed_summary,
+                                trashed_epoch,
+                                &matched_summary,
+                                best_meta.capture_epoch,
+                                &hi_sim,
+                            )
+                        {
+                            reason = format!(
+                                "활성 사진첩에 동등 이상 화질·재생시간의 동일 동영상 보관본 생존 확인 · 동일 파일명/촬영시각/재생시간 키프레임 오차 허용 통과 (유사도 {:.1}%, dHash {}/64)",
+                                hi_sim.rgb_correlation.clamp(0.0, 1.0) * 100.0,
+                                hi_sim.dhash_distance
+                            );
                         } else {
+                            let mut all_reasons = hi_hard_reasons;
+                            all_reasons.extend(hi_drift_reasons);
                             verdict = TrashAuditVerdict::NeedsReview;
                             reason = format!(
                                 "1차 썸네일 통과 후 고해상도 프리뷰 정밀 비교에서 미세 차이 감지 — 수동 확인 필요: {}",
-                                hi_extra_reasons.join(" · ")
+                                all_reasons.join(" · ")
                             );
                         }
                     }
@@ -3676,9 +3754,7 @@ pub async fn execute_single_trash_action(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::visual::{
-        SAFE_MAX_ASPECT_RATIO_DIFF, SAFE_MAX_CHROMA_MAE, SAFE_MAX_COLOR_MAE, SAFE_MAX_PATCH_MAE,
-    };
+    use crate::visual::{SAFE_MAX_CHROMA_MAE, SAFE_MAX_COLOR_MAE, SAFE_MAX_PATCH_MAE};
     use image::{ImageFormat, Rgb, RgbImage};
     use std::io::Cursor;
     fn encode_rgb(img: &RgbImage, fmt: ImageFormat) -> Vec<u8> {
@@ -4942,6 +5018,15 @@ mod tests {
         assert!(parsed_v5.policy_version < TRASH_AUDIT_POLICY_VERSION);
         assert_eq!(parsed_v5.summary.restore_recommended, 0);
         assert_eq!(parsed_v5.summary.pending_restore_recommended, 0);
+
+        let v6_json = legacy_json.replacen(
+            "\"immich_url\": \"http://localhost:2283\",",
+            "\"immich_url\": \"http://localhost:2283\",\n            \"policy_version\": 6,",
+            1,
+        );
+        let parsed_v6: TrashAuditReport = serde_json::from_str(&v6_json).unwrap();
+        assert_eq!(parsed_v6.policy_version, 6);
+        assert!(parsed_v6.policy_version < TRASH_AUDIT_POLICY_VERSION);
     }
 
     #[test]
@@ -5510,5 +5595,77 @@ mod tests {
         assert_eq!(v_vid, TrashAuditVerdict::NeedsReview, "reason={}", r_vid);
         assert!(r_vid.contains("용량·비트레이트 역전"));
         assert!(r_vid.contains("단일 키프레임"));
+    }
+
+    #[test]
+    fn test_video_preview_keyframe_drift_safe_boundaries() {
+        let base_sim = VisualSimilarity {
+            dhash_distance: 4,
+            rgb_correlation: 0.976,
+            color_mae: 0.02,
+            chroma_mae: 0.011,
+            max_patch_chroma_mae: 0.02,
+            max_patch_mae: 0.37,
+            p98_luma_diff: 0.41,
+            aspect_ratio_diff: 0.0,
+            low_variance_warning: false,
+        };
+        let t_ok = dummy_video_summary("t1", "IMG_5913(1).MOV", 1920, 1080, 59_000_000, Some(77.113));
+        let m_ok = dummy_video_summary("m1", "IMG_5913.MOV", 1920, 1080, 118_000_000, Some(77.047));
+        let ep = Some(1_700_000_000i64);
+
+        // 1. Valid AAC-padded same-stem/same-time smaller or equal-size copy passes even with high patch/p98 drift
+        assert!(is_video_preview_keyframe_drift_safe(&t_ok, ep, &m_ok, Some(1_700_000_001), &base_sim));
+        let mut t_eq = t_ok.clone();
+        t_eq.file_size = m_ok.file_size;
+        assert!(is_video_preview_keyframe_drift_safe(&t_eq, ep, &m_ok, ep, &base_sim));
+
+        // 2. Larger trashed file size -> false
+        let t_bigger = dummy_video_summary("t2", "IMG_5913.MOV", 1920, 1080, 120_000_000, Some(77.113));
+        assert!(!is_video_preview_keyframe_drift_safe(&t_bigger, ep, &m_ok, ep, &base_sim));
+
+        // 3. Different filename stem or date-only identical stem -> false
+        let t_diff = dummy_video_summary("t3", "V20220101_073039000_UUID.mp4", 1920, 1080, 50_000_000, Some(77.113));
+        assert!(!is_video_preview_keyframe_drift_safe(&t_diff, ep, &m_ok, ep, &base_sim));
+        let t_date = dummy_video_summary("t3d", "20240601.MOV", 1920, 1080, 50_000_000, Some(77.113));
+        let m_date = dummy_video_summary("m3d", "20240601.MOV", 1920, 1080, 100_000_000, Some(77.113));
+        assert!(!is_video_preview_keyframe_drift_safe(&t_date, ep, &m_date, ep, &base_sim));
+
+        // 4. Capture time delta > 1s or missing epoch -> false
+        assert!(!is_video_preview_keyframe_drift_safe(&t_ok, ep, &m_ok, Some(1_700_000_002), &base_sim));
+        assert!(!is_video_preview_keyframe_drift_safe(&t_ok, None, &m_ok, ep, &base_sim));
+        assert!(!is_video_preview_keyframe_drift_safe(&t_ok, ep, &m_ok, None, &base_sim));
+
+        // 5. Duration diff > 0.15s or non-finite -> false
+        let t_dur = dummy_video_summary("t5", "IMG_5913.MOV", 1920, 1080, 59_000_000, Some(77.25));
+        assert!(!is_video_preview_keyframe_drift_safe(&t_dur, ep, &m_ok, ep, &base_sim));
+        let mut t_nan_dur = t_ok.clone();
+        t_nan_dur.duration_secs = Some(f64::NAN);
+        assert!(!is_video_preview_keyframe_drift_safe(&t_nan_dur, ep, &m_ok, ep, &base_sim));
+
+        // 6. Visual threshold / aspect-ratio / low-variance failures -> false
+        assert!(!is_video_preview_keyframe_drift_safe(&t_ok, ep, &m_ok, ep, &VisualSimilarity { aspect_ratio_diff: 0.2, ..base_sim }));
+        assert!(!is_video_preview_keyframe_drift_safe(&t_ok, ep, &m_ok, ep, &VisualSimilarity { dhash_distance: 7, ..base_sim }));
+        assert!(!is_video_preview_keyframe_drift_safe(&t_ok, ep, &m_ok, ep, &VisualSimilarity { rgb_correlation: 0.94, ..base_sim }));
+        assert!(!is_video_preview_keyframe_drift_safe(&t_ok, ep, &m_ok, ep, &VisualSimilarity { chroma_mae: 0.04, ..base_sim }));
+        assert!(!is_video_preview_keyframe_drift_safe(&t_ok, ep, &m_ok, ep, &VisualSimilarity { color_mae: 0.09, ..base_sim }));
+        assert!(!is_video_preview_keyframe_drift_safe(&t_ok, ep, &m_ok, ep, &VisualSimilarity { low_variance_warning: true, ..base_sim }));
+
+        // 7. Missing or zero file size / missing duration on either side -> false
+        let mut t_no_sz = t_ok.clone();
+        t_no_sz.file_size = None;
+        assert!(!is_video_preview_keyframe_drift_safe(&t_no_sz, ep, &m_ok, ep, &base_sim));
+        let mut m_no_sz = m_ok.clone();
+        m_no_sz.file_size = None;
+        assert!(!is_video_preview_keyframe_drift_safe(&t_ok, ep, &m_no_sz, ep, &base_sim));
+        let mut t_zero_sz = t_ok.clone();
+        t_zero_sz.file_size = Some(0);
+        assert!(!is_video_preview_keyframe_drift_safe(&t_zero_sz, ep, &m_ok, ep, &base_sim));
+        let mut t_no_dur = t_ok.clone();
+        t_no_dur.duration_secs = None;
+        assert!(!is_video_preview_keyframe_drift_safe(&t_no_dur, ep, &m_ok, ep, &base_sim));
+        let mut m_no_dur = m_ok.clone();
+        m_no_dur.duration_secs = None;
+        assert!(!is_video_preview_keyframe_drift_safe(&t_ok, ep, &m_no_dur, ep, &base_sim));
     }
 }
