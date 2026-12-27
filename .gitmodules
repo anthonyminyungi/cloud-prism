@@ -1,0 +1,3 @@
+[submodule "ios/cloud-prism-checker"]
+	path = ios/cloud-prism-checker
+	url = https://github.com/anthonyminyungi/cloud-prism-checker.git
